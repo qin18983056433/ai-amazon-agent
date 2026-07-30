@@ -1,0 +1,402 @@
+from __future__ import annotations
+
+import json
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.request import Request, urlopen
+
+from app.core.config import get_settings
+
+PRIMARY_MODEL = 'gpt-image-2'
+FALLBACK_MODEL = 'gpt-image-2-dev'
+FLUX2_API_URL = 'http://192.168.10.14:7866/predict'
+FLUX2_CANCEL_URL = 'http://192.168.10.14:7866/cancel'
+FLUX2_FILE_BASE_URL = 'http://192.168.10.14:7866'
+
+
+def _request_json(url: str, payload: dict | None, api_key: str, timeout_seconds: int, method: str = 'POST') -> dict:
+    body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    request = Request(
+        url,
+        data=body,
+        headers={
+            'Authorization': f'Bearer {api_key}',
+            'Content-Type': 'application/json',
+        },
+        method=method,
+    )
+    try:
+        with urlopen(request, timeout=timeout_seconds) as response:
+            raw_body = response.read().decode('utf-8', errors='ignore')
+            try:
+                return json.loads(raw_body)
+            except json.JSONDecodeError:
+                return {'raw': raw_body}
+    except HTTPError as exc:
+        detail = exc.read().decode('utf-8', errors='ignore')
+        raise RuntimeError(f'Image agent {method} {url} HTTP {exc.code}: {detail}') from exc
+    except URLError as exc:
+        raise RuntimeError(f'Image agent {method} {url} connection failed: {exc.reason}') from exc
+
+
+def _extract_task_id(data: dict) -> str:
+    return str(data.get('id', '') or data.get('task_id', '') or '').strip()
+
+
+def _extract_status(data: dict) -> str:
+    return str(data.get('status', '') or '').strip().lower()
+
+
+def _extract_image_urls(data: dict) -> list[str]:
+    outputs = data.get('outputs') or data.get('data') or []
+
+    def collect_urls(value: object) -> list[str]:
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return []
+            if text.startswith('http://') or text.startswith('https://'):
+                return [text]
+            return []
+        if isinstance(value, list):
+            urls: list[str] = []
+            for item in value:
+                urls.extend(collect_urls(item))
+            return urls
+        if isinstance(value, dict):
+            urls: list[str] = []
+            for key in ('url', 'image_url', 'image', 'src', 'images', 'image_urls', 'output', 'outputs', 'data'):
+                if key in value:
+                    urls.extend(collect_urls(value.get(key)))
+            return urls
+        return []
+
+    unique_urls: list[str] = []
+    for url in collect_urls(outputs):
+        if url not in unique_urls:
+            unique_urls.append(url)
+    return unique_urls
+
+
+def _build_payload(
+    prompt: str,
+    reference_image_url: str | None = None,
+    style_hint: str | None = None,
+    model: str = PRIMARY_MODEL,
+    n: int = 4,
+    quality: str = 'auto',
+    size: str = 'auto',
+) -> dict:
+    final_prompt = prompt
+    if style_hint:
+        final_prompt = f'{prompt}\n\n风格偏好：{style_hint}'
+    return {
+        'model': model,
+        'input': {
+            'prompt': final_prompt,
+            'images': [reference_image_url] if reference_image_url else [],
+            'quality': quality,
+            'size': size,
+            'n': int(max(1, min(10, n))),
+        },
+    }
+
+
+def _submit_task(payload: dict, base_url: str, api_key: str, timeout_seconds: int) -> str:
+    submit_url = f"{base_url.rstrip('/')}/task/submit"
+    data = _request_json(submit_url, payload, api_key, timeout_seconds, 'POST')
+    task_id = _extract_task_id(data)
+    if not task_id:
+        raise RuntimeError(f'Image submit response missing task id: {json.dumps(data, ensure_ascii=False)}')
+    return task_id
+
+
+def _poll_task(
+    task_id: str,
+    base_url: str,
+    api_key: str,
+    timeout_seconds: int,
+    max_attempts: int = 180,
+    sleep_seconds: int = 5,
+    total_wait_timeout_seconds: int = 900,
+) -> tuple[str, list[str], dict]:
+    last_data: dict = {}
+    started_at = time.monotonic()
+    for attempt in range(1, max_attempts + 1):
+        if time.monotonic() - started_at >= total_wait_timeout_seconds:
+            return 'timeout', [], last_data
+        data = _request_json(f"{base_url.rstrip('/')}/task/{task_id}", None, api_key, timeout_seconds, 'GET')
+        last_data = data
+        status = _extract_status(data)
+        if status == 'completed':
+            image_urls = _extract_image_urls(data)
+            return status, image_urls, data
+        if status == 'failed':
+            return status, [], data
+        if attempt < max_attempts:
+            remaining_seconds = total_wait_timeout_seconds - (time.monotonic() - started_at)
+            if remaining_seconds <= 0:
+                return 'timeout', [], last_data
+            time.sleep(min(sleep_seconds, max(0, remaining_seconds)))
+    return 'timeout', [], last_data
+
+
+def _generate_with_model(
+    prompt: str,
+    reference_image_url: str | None,
+    style_hint: str | None,
+    model: str,
+    n: int = 4,
+    quality: str = 'auto',
+    size: str = 'auto',
+) -> tuple[list[str], str, dict, str, str]:
+    settings = get_settings()
+    base_url = settings.image_agent_base_url.rstrip('/')
+    payload = _build_payload(prompt, reference_image_url, style_hint, model=model, n=n, quality=quality, size=size)
+    task_id = _submit_task(payload, base_url, settings.image_agent_api_key, settings.image_agent_timeout_seconds)
+    status, image_urls, raw = _poll_task(
+        task_id,
+        base_url,
+        settings.image_agent_api_key,
+        settings.image_agent_poll_timeout_seconds,
+        max_attempts=settings.image_agent_poll_max_attempts,
+        sleep_seconds=settings.image_agent_poll_interval_seconds,
+        total_wait_timeout_seconds=settings.image_agent_total_wait_timeout_seconds,
+    )
+    if status != 'completed':
+        raise RuntimeError(f'Image task not completed: {status} {json.dumps(raw, ensure_ascii=False)}')
+    if not image_urls:
+        raise RuntimeError(f'Image task completed without outputs: {json.dumps(raw, ensure_ascii=False)}')
+    actual_count = len(image_urls)
+    return image_urls, model, raw, task_id, f'requested={n}, actual={actual_count}'
+
+
+def _normalize_flux2_size(size: str) -> tuple[int, int, str]:
+    normalized_size = size if size and size != 'auto' else '1024x1024'
+    if normalized_size == '2048x2048':
+        normalized_size = '1024x1024'
+    try:
+        width_text, height_text = normalized_size.lower().split('x', 1)
+        width = int(width_text)
+        height = int(height_text)
+    except (ValueError, AttributeError):
+        width = 1024
+        height = 1024
+        normalized_size = '1024x1024'
+    return width, height, normalized_size
+
+
+def _build_flux2_url(path: str) -> str:
+    cleaned = path.strip()
+    if cleaned.startswith('http://') or cleaned.startswith('https://'):
+        parsed = urlsplit(cleaned)
+        if 'file=' in parsed.path:
+            prefix, suffix = parsed.path.split('file=', 1)
+            safe_path = f'{prefix}file={quote(suffix, safe="/:._-")}'
+            return urlunsplit((parsed.scheme, parsed.netloc, safe_path, parsed.query, parsed.fragment))
+        return cleaned
+    if cleaned.startswith('/file='):
+        return f'{FLUX2_FILE_BASE_URL}{cleaned[:6]}{quote(cleaned[6:], safe="/:._-")}'
+    if cleaned.startswith('/file/'):
+        return f'{FLUX2_FILE_BASE_URL}{cleaned}'
+    if cleaned.startswith('file='):
+        return f'{FLUX2_FILE_BASE_URL}/{cleaned[:5]}{quote(cleaned[5:], safe="/:._-")}'
+    return f'{FLUX2_FILE_BASE_URL}/file={quote(cleaned, safe="/:._-")}'
+
+
+def _extract_flux2_urls(data: object) -> list[str]:
+    urls: list[str] = []
+
+    def collect(value: object) -> None:
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return
+            if text.startswith('http://') or text.startswith('https://') or text.startswith('/file') or text.startswith('file=') or text.endswith(('.png', '.jpg', '.jpeg', '.webp')):
+                urls.append(_build_flux2_url(text))
+            return
+        if isinstance(value, list):
+            for item in value:
+                collect(item)
+            return
+        if isinstance(value, dict):
+            for key in ('url', 'image_url', 'image', 'path', 'name', 'images', 'image_urls', 'output', 'outputs', 'data', 'result', 'results'):
+                if key in value:
+                    collect(value.get(key))
+
+    collect(data)
+    unique_urls: list[str] = []
+    for url in urls:
+        if url not in unique_urls:
+            unique_urls.append(url)
+    return unique_urls
+
+
+def cancel_flux2_agent(job_id: str) -> dict:
+    request = Request(
+        FLUX2_CANCEL_URL,
+        data=json.dumps({'job_id': job_id}).encode('utf-8'),
+        headers={
+            'Content-Type': 'application/json',
+        },
+        method='POST',
+    )
+    try:
+        with urlopen(request, timeout=10) as response:
+            raw_body = response.read().decode('utf-8', errors='ignore')
+            raw = json.loads(raw_body)
+            status_text = str(raw.get('status') or '').strip().lower()
+            if status_text in {'cancelled', 'no_match'}:
+                return {'status': status_text}
+            return {'status': status_text or 'cancelled'}
+    except HTTPError as exc:
+        detail = exc.read().decode('utf-8', errors='ignore')
+        raise RuntimeError(f'FLUX2 cancel HTTP {exc.code}: {detail}') from exc
+    except URLError as exc:
+        raise RuntimeError(f'FLUX2 cancel connection failed: {exc.reason}') from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f'FLUX2 cancel returned invalid JSON: {exc}') from exc
+
+
+def call_flux2_agent(
+    prompt: str,
+    n: int = 1,
+    size: str = '1024x1024',
+    image_url: str | None = None,
+    job_id: str | None = None,
+) -> str:
+    settings = get_settings()
+    normalized_n = int(max(1, min(4, n)))
+    width, height, _normalized_size = _normalize_flux2_size(size)
+    
+    # Download and encode reference image if provided
+    image_data = None
+    if image_url:
+        try:
+            img_resp = urlopen(image_url, timeout=30)
+            import base64
+            image_data = 'data:image/png;base64,' + base64.b64encode(img_resp.read()).decode()
+        except Exception as exc:
+            print(f'[flux2] failed to download reference image: {exc}', file=sys.stderr)
+    
+    payload = {
+        "data": [prompt, image_data, width, height, 28, 3.5, -1, normalized_n]
+    }
+    if job_id:
+        payload['job_id'] = job_id
+
+    request = Request(
+        FLUX2_API_URL,
+        data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+        headers={
+            'Content-Type': 'application/json',
+        },
+        method='POST',
+    )
+
+    try:
+        with urlopen(request, timeout=settings.image_agent_timeout_seconds) as response:
+            raw_body = response.read().decode('utf-8', errors='ignore')
+            raw = json.loads(raw_body)
+    except HTTPError as exc:
+        detail = exc.read().decode('utf-8', errors='ignore')
+        raise RuntimeError(f'FLUX2 HTTP {exc.code}: {detail}') from exc
+    except URLError as exc:
+        raise RuntimeError(f'FLUX2 connection failed: {exc.reason}') from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f'FLUX2 returned invalid JSON: {exc}') from exc
+
+    if str(raw.get('status') or '').strip().lower() == 'cancelled':
+        return json.dumps({'success': False, 'cancelled': True, 'model': 'FLUX2', 'image_urls': [], 'flux_job_id': job_id}, ensure_ascii=False)
+
+    image_urls = _extract_flux2_urls(raw)
+    if not image_urls:
+        raise RuntimeError(f'FLUX2 returned no images: {json.dumps(raw, ensure_ascii=False)}')
+
+    return json.dumps(
+        {
+            'success': True,
+            'model': 'FLUX2',
+            'image_urls': image_urls,
+            'answer': '\n'.join([f'![生成图片 {index + 1}]({url})' for index, url in enumerate(image_urls)]),
+            'raw': raw,
+            'count_info': f'requested={normalized_n}, actual={len(image_urls)}',
+            'submitted_payload': payload,
+            'flux_job_id': job_id,
+        },
+        ensure_ascii=False,
+    )
+
+
+def call_image_agent(
+    prompt: str,
+    reference_image_url: str | None = None,
+    style_hint: str | None = None,
+    n: int = 4,
+    quality: str = 'auto',
+    size: str = 'auto',
+) -> str:
+    settings = get_settings()
+    if not settings.image_agent_api_key:
+        raise RuntimeError('Image agent API key is empty')
+
+    normalized_n = int(max(1, min(10, n)))
+    last_error: RuntimeError | None = None
+    primary_task_id = ''
+    fallback_task_id = ''
+
+    for model in (PRIMARY_MODEL, FALLBACK_MODEL):
+        try:
+            image_urls, used_model, raw, task_id, count_info = _generate_with_model(
+                prompt,
+                reference_image_url,
+                style_hint,
+                model,
+                n=normalized_n,
+                quality=quality,
+                size=size,
+            )
+            if used_model == PRIMARY_MODEL:
+                primary_task_id = task_id
+            else:
+                fallback_task_id = task_id
+            print('[image-agent] submitted_payload=', json.dumps(_build_payload(
+                prompt,
+                reference_image_url,
+                style_hint,
+                model=used_model,
+                n=normalized_n,
+                quality=quality,
+                size=size,
+            ), ensure_ascii=False))
+            print('[image-agent] raw_response=', json.dumps(raw, ensure_ascii=False))
+            print('[image-agent] extracted_image_count=', len(image_urls))
+            return json.dumps(
+                {
+                    'success': True,
+                    'model': used_model,
+                    'image_urls': image_urls,
+                    'answer': '\n'.join([f'![生成图片 {index + 1}]({url})' for index, url in enumerate(image_urls)]),
+                    'raw': raw,
+                    'task_id_primary': primary_task_id,
+                    'task_id_fallback': fallback_task_id,
+                    'count_info': count_info,
+                    'submitted_payload': _build_payload(
+                        prompt,
+                        reference_image_url,
+                        style_hint,
+                        model=used_model,
+                        n=normalized_n,
+                        quality=quality,
+                        size=size,
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        except RuntimeError as exc:
+            last_error = exc
+            continue
+
+    raise RuntimeError(str(last_error) if last_error else 'Image agent request failed')

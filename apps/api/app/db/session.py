@@ -1,0 +1,139 @@
+from collections.abc import Generator
+
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import get_settings
+from app.db.base import Base
+
+settings = get_settings()
+connect_args = {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
+engine = create_engine(settings.database_url, pool_pre_ping=True, connect_args=connect_args)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def init_db() -> None:
+    from app.models import image_history  # noqa: F401
+    from app.models import image_template  # noqa: F401
+    from app.models import listing_workflow  # noqa: F401
+    from app.models import user  # noqa: F401
+    from app.models import video_generation  # noqa: F401
+    from app.models import image_workspace  # noqa: F401
+
+    Base.metadata.create_all(bind=engine)
+    ensure_user_columns()
+    ensure_owner_columns()
+    ensure_listing_workflow_columns()
+    ensure_image_workspace_columns()
+
+
+def ensure_user_columns() -> None:
+    inspector = inspect(engine)
+    if not inspector.has_table("users"):
+        return
+
+    columns = {column["name"] for column in inspector.get_columns("users")}
+
+    with engine.begin() as conn:
+        if "is_superuser" not in columns:
+            if settings.database_url.startswith("sqlite"):
+                conn.execute(text("ALTER TABLE users ADD COLUMN is_superuser BOOLEAN NOT NULL DEFAULT 0"))
+            else:
+                conn.execute(text("ALTER TABLE users ADD COLUMN is_superuser BOOLEAN NOT NULL DEFAULT false"))
+        if "current_session_token" not in columns:
+            conn.execute(text("ALTER TABLE users ADD COLUMN current_session_token VARCHAR(512)"))
+        if "session_updated_at" not in columns:
+            if settings.database_url.startswith("sqlite"):
+                conn.execute(text("ALTER TABLE users ADD COLUMN session_updated_at DATETIME"))
+            else:
+                conn.execute(text("ALTER TABLE users ADD COLUMN session_updated_at TIMESTAMPTZ"))
+
+
+def ensure_owner_columns() -> None:
+    inspector = inspect(engine)
+    if inspector.has_table("video_generation_jobs"):
+        columns = {column["name"] for column in inspector.get_columns("video_generation_jobs")}
+        if "created_by" not in columns:
+            with engine.begin() as conn:
+                if settings.database_url.startswith("sqlite"):
+                    conn.execute(text("ALTER TABLE video_generation_jobs ADD COLUMN created_by INTEGER"))
+                else:
+                    conn.execute(text("ALTER TABLE video_generation_jobs ADD COLUMN created_by INTEGER"))
+    if inspector.has_table("image_templates"):
+        columns = {column["name"] for column in inspector.get_columns("image_templates")}
+        if "created_by" not in columns:
+            with engine.begin() as conn:
+                if settings.database_url.startswith("sqlite"):
+                    conn.execute(text("ALTER TABLE image_templates ADD COLUMN created_by INTEGER"))
+                else:
+                    conn.execute(text("ALTER TABLE image_templates ADD COLUMN created_by INTEGER"))
+    if inspector.has_table("prompt_templates"):
+        columns = {column["name"] for column in inspector.get_columns("prompt_templates")}
+        if "created_by" not in columns:
+            with engine.begin() as conn:
+                if settings.database_url.startswith("sqlite"):
+                    conn.execute(text("ALTER TABLE prompt_templates ADD COLUMN created_by INTEGER"))
+                else:
+                    conn.execute(text("ALTER TABLE prompt_templates ADD COLUMN created_by INTEGER"))
+    if inspector.has_table("image_history"):
+        columns = {column["name"] for column in inspector.get_columns("image_history")}
+        if "created_by" not in columns:
+            with engine.begin() as conn:
+                if settings.database_url.startswith("sqlite"):
+                    conn.execute(text("ALTER TABLE image_history ADD COLUMN created_by INTEGER NOT NULL DEFAULT 1"))
+                else:
+                    conn.execute(text("ALTER TABLE image_history ADD COLUMN created_by INTEGER NOT NULL DEFAULT 1"))
+
+
+def ensure_listing_workflow_columns() -> None:
+    inspector = inspect(engine)
+    if inspector.has_table("listing_workflows"):
+        columns = {column["name"] for column in inspector.get_columns("listing_workflows")}
+        with engine.begin() as conn:
+            if "status" not in columns:
+                conn.execute(text("ALTER TABLE listing_workflows ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'draft'"))
+            if "current_step" not in columns:
+                conn.execute(text("ALTER TABLE listing_workflows ADD COLUMN current_step VARCHAR(32) NOT NULL DEFAULT 'basic'"))
+            if "market" not in columns:
+                conn.execute(text("ALTER TABLE listing_workflows ADD COLUMN market VARCHAR(32) NOT NULL DEFAULT 'US'"))
+            if "created_by" not in columns:
+                conn.execute(text("ALTER TABLE listing_workflows ADD COLUMN created_by INTEGER NOT NULL DEFAULT 1"))
+    if inspector.has_table("listing_workflow_steps"):
+        columns = {column["name"] for column in inspector.get_columns("listing_workflow_steps")}
+        with engine.begin() as conn:
+            if "status" not in columns:
+                conn.execute(text("ALTER TABLE listing_workflow_steps ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'pending'"))
+
+
+def ensure_image_workspace_columns() -> None:
+    inspector = inspect(engine)
+    if inspector.has_table("image_jobs"):
+        columns = {column["name"] for column in inspector.get_columns("image_jobs")}
+        with engine.begin() as conn:
+            if "task_id_primary" not in columns:
+                conn.execute(text("ALTER TABLE image_jobs ADD COLUMN task_id_primary VARCHAR(128)"))
+            if "task_id_fallback" not in columns:
+                conn.execute(text("ALTER TABLE image_jobs ADD COLUMN task_id_fallback VARCHAR(128)"))
+            if "error_message" not in columns:
+                conn.execute(text("ALTER TABLE image_jobs ADD COLUMN error_message TEXT"))
+            if "nas_archived" not in columns:
+                if settings.database_url.startswith("sqlite"):
+                    conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archived BOOLEAN NOT NULL DEFAULT 0"))
+                else:
+                    conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archived BOOLEAN NOT NULL DEFAULT false"))
+            if "nas_archive_status" not in columns:
+                conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archive_status VARCHAR(32) NOT NULL DEFAULT 'pending'"))
+            if "nas_archive_path" not in columns:
+                conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archive_path VARCHAR(512)"))
+            if "nas_archive_error" not in columns:
+                conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archive_error TEXT"))
+            if "nas_archive_retry_count" not in columns:
+                conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archive_retry_count INTEGER NOT NULL DEFAULT 0"))
+
+
+def get_db() -> Generator[Session, None, None]:
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
