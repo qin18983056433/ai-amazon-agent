@@ -15,12 +15,13 @@ import time
 import requests
 
 from app.core.config import get_settings
-from app.integrations.image_agent import call_flux2_agent, call_image_agent
+from app.integrations.image_agent import ImageAgentCompletedOutputError, ImageAgentPollingError, ImageAgentSubmissionError, call_flux2_agent, call_image_agent
 from app.integrations.image_upload import upload_image_from_url
 from app.models.image_workspace import ImageJob
 from app.models.user import User
 from app.schemas.image_workspace import ImageJobCreate, ImageJobResponse
 from app.services.image_quota import consume_gpt_image_2_quota
+from app.services.image_size import inspect_image_size
 
 
 def build_image_job_response(job: ImageJob, folder_name: str | None = None) -> ImageJobResponse:
@@ -167,11 +168,16 @@ def generate_image_job(db: Session, current_user: User, payload: ImageJobCreate)
     reference_image_url = payload.images[0] if payload.images else None
     selected_model = (payload.model or 'gpt-image-2').strip() or 'gpt-image-2'
     try:
+        size_info = inspect_image_size(payload.size)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    normalized_size = size_info.normalized
+    try:
         if selected_model.upper() == 'FLUX2':
             raw = call_flux2_agent(
                 payload.prompt,
                 n=payload.n,
-                size=payload.size,
+                size=normalized_size,
                 image_url=reference_image_url,
                 job_id=payload.flux_job_id,
             )
@@ -182,9 +188,28 @@ def generate_image_job(db: Session, current_user: User, payload: ImageJobCreate)
                 style_hint=None,
                 n=payload.n,
                 quality=payload.quality,
-                size=payload.size,
+                size=normalized_size,
             )
         parsed = json.loads(raw)
+    except ImageAgentSubmissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='图像任务提交时连接中断，无法确认上游是否已接收。为避免重复生成，系统没有自动重试，请稍后再试。',
+        ) from exc
+    except ImageAgentPollingError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f'图像任务已提交，但上游状态查询连续中断。系统没有重复提交兜底模型，请稍后再试。任务信息：{exc}',
+        ) from exc
+    except ImageAgentCompletedOutputError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                '主模型任务已经成功完成，但系统未能解析返回图片地址。'
+                '为避免重复计费，系统没有请求兜底模型。'
+                f'任务信息：{exc}'
+            ),
+        ) from exc
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
@@ -198,14 +223,13 @@ def generate_image_job(db: Session, current_user: User, payload: ImageJobCreate)
     fallback_used = model_used == 'gpt-image-2-dev'
     task_id_primary = str(parsed.get('task_id_primary') or '') or None
     task_id_fallback = str(parsed.get('task_id_fallback') or '') or None
-
-    if output_images and selected_model == 'gpt-image-2':
+    if output_images and selected_model == 'gpt-image-2' and model_used == 'gpt-image-2':
         consume_gpt_image_2_quota(db, current_user)
 
     job = ImageJob(
         prompt=payload.prompt,
         quality=payload.quality,
-        size=payload.size,
+        size=normalized_size,
         n=payload.n,
         input_images_json=json.dumps(payload.images, ensure_ascii=False),
         output_images_json=json.dumps(output_images, ensure_ascii=False),

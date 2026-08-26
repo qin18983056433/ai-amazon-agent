@@ -33,9 +33,9 @@ const mode = ref<'single' | 'queue'>('single')
 const prompt = ref('')
 const selectedModel = ref('gpt-image-2')
 const quality = ref('auto')
-const size = ref('1024x1024')
+const size = ref('1600x1600')
 const n = ref(4)
-const sizeOptions = ['1024x1024', '1024x1536', '1536x1024', '2048x2048']
+const sizeOptions = ['1600x1600', '1920x1088', '1088x1920', '2048x2048']
 const loading = ref(false)
 const uploading = ref(false)
 const error = ref('')
@@ -50,6 +50,80 @@ const resultImages = ref<string[]>([])
 const resultCountInfo = ref('')
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const lightboxUrl = ref('')
+
+type SizeInspection = {
+  normalized: string
+  error: string
+  gptImage2Compatible: boolean
+  incompatibilityReason: string
+  suggestion: string
+}
+
+function inspectSizeInput(value: string): SizeInspection {
+  const text = value.trim()
+  if (!text) {
+    return { normalized: '', error: '请输入图片尺寸', gptImage2Compatible: false, incompatibilityReason: '', suggestion: '' }
+  }
+  if (text.toLowerCase() === 'auto') {
+    return { normalized: 'auto', error: '', gptImage2Compatible: true, incompatibilityReason: '', suggestion: '' }
+  }
+
+  const match = text.match(/^\s*(\d+)\s*[xX×*]\s*(\d+)\s*$/)
+  if (!match) {
+    return {
+      normalized: '',
+      error: '尺寸格式错误，请输入“宽x高”，例如 1600x1600',
+      gptImage2Compatible: false,
+      incompatibilityReason: '',
+      suggestion: '',
+    }
+  }
+
+  const width = Number(match[1])
+  const height = Number(match[2])
+  const normalized = `${width}x${height}`
+  if (width <= 0 || height <= 0) {
+    return { normalized, error: '图片宽度和高度必须大于 0', gptImage2Compatible: false, incompatibilityReason: '', suggestion: '' }
+  }
+  if (width > 3840 || height > 3840) {
+    return { normalized, error: '图片最大边长不能超过 3840px', gptImage2Compatible: false, incompatibilityReason: '', suggestion: '' }
+  }
+  if (width * height > 8294400) {
+    return { normalized, error: '图片总像素不能超过 8,294,400', gptImage2Compatible: false, incompatibilityReason: '', suggestion: '' }
+  }
+
+  if (width % 16 !== 0 || height % 16 !== 0) {
+    const suggestedWidth = Math.max(16, Math.round(width / 16) * 16)
+    const suggestedHeight = Math.max(16, Math.round(height / 16) * 16)
+    return {
+      normalized,
+      error: '',
+      gptImage2Compatible: false,
+      incompatibilityReason: '宽度和高度必须都是 16 的倍数',
+      suggestion: `${suggestedWidth}x${suggestedHeight}`,
+    }
+  }
+  if (width * height < 655360) {
+    return { normalized, error: '', gptImage2Compatible: false, incompatibilityReason: '总像素不能低于 655,360', suggestion: '' }
+  }
+  if (Math.max(width, height) / Math.min(width, height) > 3) {
+    return { normalized, error: '', gptImage2Compatible: false, incompatibilityReason: '长短边比例不能超过 3:1', suggestion: '' }
+  }
+
+  return { normalized, error: '', gptImage2Compatible: true, incompatibilityReason: '', suggestion: '' }
+}
+
+const sizeInspection = computed(() => inspectSizeInput(size.value))
+const sizeRoutingWarning = computed(() => {
+  if (selectedModel.value !== 'gpt-image-2' || sizeInspection.value.error || sizeInspection.value.gptImage2Compatible) return ''
+  const suggestion = sizeInspection.value.suggestion ? ` 如需使用 GPT Image 2，可改为 ${sizeInspection.value.suggestion}。` : ''
+  return `${sizeInspection.value.normalized} 不符合 GPT Image 2 要求（${sizeInspection.value.incompatibilityReason}），本次将直接使用 GPT Image 2 Develop。${suggestion}`
+})
+
+function normalizeSizeField() {
+  const inspection = inspectSizeInput(size.value)
+  if (inspection.normalized) size.value = inspection.normalized
+}
 
 const promptTemplateModalOpen = ref(false)
 const imageTemplateModalOpen = ref(false)
@@ -174,11 +248,17 @@ async function loadQuota() {
 
 async function submitJob() {
   if (!prompt.value.trim() || loading.value) return
-  loading.value = true
   error.value = ''
+  const inspectedSize = inspectSizeInput(size.value)
+  if (inspectedSize.error) {
+    error.value = inspectedSize.error
+    return
+  }
+  size.value = inspectedSize.normalized
+  loading.value = true
   try {
     const requestedCount = Math.min(4, Math.max(1, Number(n.value) || 1))
-    if (selectedModel.value === 'gpt-image-2' && !quotaUnlimited.value && (quotaRemaining.value ?? 0) <= 0) {
+    if (selectedModel.value === 'gpt-image-2' && inspectedSize.gptImage2Compatible && !quotaUnlimited.value && (quotaRemaining.value ?? 0) <= 0) {
       error.value = '本月 gpt-image-2 请求次数已用完，请切换 FLUX2 或等待下月刷新'
       return
     }
@@ -197,15 +277,15 @@ async function submitJob() {
       prompt: prompt.value.trim(),
       images: uploadedImages.value,
       quality: selectedModel.value === 'FLUX2' ? 'auto' : quality.value.trim() || 'auto',
-      size: size.value.trim() || '1024x1024',
+      size: inspectedSize.normalized,
       model: selectedModel.value,
       flux_job_id: fluxJobId.value || undefined,
       n: requestedCount,
       folder_id: null,
     }, controller?.signal)
     resultImages.value = job.output_images
-    resultCountInfo.value = `请求 ${requestedCount} 张，实际返回 ${job.output_images.length} 张`
-    if (selectedModel.value === 'gpt-image-2' && !quotaUnlimited.value && quotaRemaining.value !== null) {
+    resultCountInfo.value = `请求 ${requestedCount} 张，实际返回 ${job.output_images.length} 张；使用模型：${job.model_used}`
+    if (job.model_used === 'gpt-image-2' && !quotaUnlimited.value && quotaRemaining.value !== null) {
       quotaRemaining.value = Math.max(0, quotaRemaining.value - 1)
     }
     if (selectedModel.value === 'gpt-image-2') {
@@ -377,7 +457,7 @@ function resetForm() {
   prompt.value = ''
   selectedModel.value = 'gpt-image-2'
   quality.value = 'auto'
-  size.value = '1024x1024'
+  size.value = '1600x1600'
   n.value = 4
   uploadedImages.value = []
   resultImages.value = []
@@ -863,15 +943,17 @@ onUnmounted(() => {
           <div class="field">
             <span>尺寸</span>
             <small v-if="selectedModel === 'FLUX2'" class="field-tip">FLUX2 建议使用 1024x1024 左右尺寸</small>
-            <small class="field-tip subtle-tip">提醒：上传的参数长宽都必须能被 16 整除</small>
+            <small class="field-tip subtle-tip">支持 x、X、×、* 分隔符，输入后会自动统一为“宽x高”格式。</small>
             <div class="size-picker">
               <div class="size-chips">
                 <button v-for="option in sizeOptions" :key="option" type="button" class="size-chip" :class="{ active: size === option }" @click="applySizeOption(option)">
                   {{ option }}
                 </button>
               </div>
-              <input v-model="size" type="text" placeholder="支持自定义尺寸，例如 1792x1024" />
+              <input v-model="size" type="text" placeholder="支持自定义尺寸，例如 1792x1024" :class="{ 'input-invalid': sizeInspection.error }" @blur="normalizeSizeField" @keyup.enter="normalizeSizeField" />
             </div>
+            <small v-if="sizeInspection.error" class="size-message size-error">{{ sizeInspection.error }}</small>
+            <small v-else-if="sizeRoutingWarning" class="size-message size-warning">{{ sizeRoutingWarning }}</small>
           </div>
         </div>
 
@@ -911,7 +993,7 @@ onUnmounted(() => {
               <span class="stop-icon">◉</span>
               {{ fluxCancelling ? '停止中…' : '停止' }}
             </button>
-            <button class="primary-btn" type="button" :disabled="loading || !prompt.trim()" @click="submitJob">{{ loading ? '生成中…' : '开始生成' }}</button>
+            <button class="primary-btn" type="button" :disabled="loading || !prompt.trim() || !!sizeInspection.error" @click="submitJob">{{ loading ? '生成中…' : '开始生成' }}</button>
           </div>
         </div>
         <p v-if="error" class="error">{{ error }}</p>
@@ -1305,6 +1387,10 @@ textarea { resize: vertical; min-height: 160px; }
 .size-chips { display: flex; flex-wrap: wrap; gap: .55rem; }
 .size-chip { border: 1px solid rgba(148,163,184,.18); border-radius: 999px; padding: .55rem .85rem; background: rgba(15,23,42,.82); color: #e2e8f0; }
 .size-chip.active { background: rgba(96,165,250,.18); border-color: rgba(96,165,250,.45); color: #dbeafe; }
+.input-invalid { border-color: rgba(248,113,113,.75); }
+.size-message { display: block; font-size: .8rem; line-height: 1.55; }
+.size-error { color: #fca5a5; }
+.size-warning { color: #fde68a; }
 .upload-box { border: 1px dashed rgba(148,163,184,.2); border-radius: 18px; padding: 1rem; background: rgba(2,6,23,.24); min-height: 128px; box-sizing: border-box; }
 .upload-template-box { display: grid; gap: .75rem; }
 .upload-head, .action-row, .template-actions, .template-form-actions, .template-pagination, .queue-toolbar, .queue-control-row, .queue-submit-row { display: flex; gap: .75rem; align-items: center; justify-content: space-between; }

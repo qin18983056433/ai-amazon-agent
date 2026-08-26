@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     image_agent_poll_interval_seconds: int = 5
     image_agent_poll_max_attempts: int = 180
     image_agent_total_wait_timeout_seconds: int = 900
+    minimax_h3_timeout_seconds: int = 60
 
     image_upload_base_url: str = "http://192.168.10.12:8899"
     image_upload_timeout_seconds: int = 120

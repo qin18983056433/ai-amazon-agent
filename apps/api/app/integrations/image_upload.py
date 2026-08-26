@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import json
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
 
 import requests
 
@@ -13,34 +10,23 @@ from app.core.config import get_settings
 def upload_image_bytes(filename: str, content: bytes, content_type: str = 'application/octet-stream') -> str:
     settings = get_settings()
     url = f"{settings.image_upload_base_url.rstrip('/')}/upload"
-    boundary = '----LepingBoundary7MA4YWxkTrZu0gW'
-
-    body = []
-    body.append(f'--{boundary}\r\n'.encode('utf-8'))
-    body.append(
-        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'.encode('utf-8')
-    )
-    body.append(f'Content-Type: {content_type}\r\n\r\n'.encode('utf-8'))
-    body.append(content)
-    body.append(f'\r\n--{boundary}--\r\n'.encode('utf-8'))
-    payload = b''.join(body)
-
-    request = Request(
-        url,
-        data=payload,
-        headers={
-            'Content-Type': f'multipart/form-data; boundary={boundary}',
-        },
-        method='POST',
-    )
     try:
-        with urlopen(request, timeout=settings.image_upload_timeout_seconds) as response:
-            data = json.loads(response.read().decode('utf-8'))
-    except HTTPError as exc:
-        detail = exc.read().decode('utf-8', errors='ignore')
-        raise RuntimeError(f'Image upload HTTP {exc.code}: {detail}') from exc
-    except URLError as exc:
-        raise RuntimeError(f'Image upload connection failed: {exc.reason}') from exc
+        response = requests.post(
+            url,
+            files={'file': (filename, content, content_type)},
+            timeout=settings.image_upload_timeout_seconds,
+        )
+        response.raise_for_status()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise RuntimeError(f'Image upload returned invalid JSON: {response.text[:300]}') from exc
+    except requests.HTTPError as exc:
+        status_code = exc.response.status_code if exc.response is not None else 'unknown'
+        detail = exc.response.text[:1000] if exc.response is not None else str(exc)
+        raise RuntimeError(f'Image upload HTTP {status_code}: {detail}') from exc
+    except requests.RequestException as exc:
+        raise RuntimeError(f'Image upload connection failed: {exc}') from exc
 
     for key in ('url', 'public_url', 'image_url', 'data'):
         value = data.get(key) if isinstance(data, dict) else None

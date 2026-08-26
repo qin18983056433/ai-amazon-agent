@@ -15,6 +15,7 @@ from app.schemas.image_queue import ImageTaskBatchControl, ImageTaskBatchCreate,
 from app.schemas.image_workspace import ImageJobCreate
 from app.services.image_generation import generate_image_job
 from app.services.image_quota import get_gpt_image_2_quota
+from app.services.image_size import inspect_image_size
 
 router = APIRouter(prefix='/image-queue', tags=['image-queue'])
 
@@ -179,7 +180,17 @@ def _run_next_items(db: Session, batch: ImageTaskBatch, current_user: User) -> N
             db.commit()
             break
 
-        if next_item.model == 'gpt-image-2':
+        try:
+            size_info = inspect_image_size(next_item.size)
+        except ValueError as exc:
+            next_item.status = 'failed'
+            next_item.error_message = str(exc)
+            next_item.finished_at = _utcnow()
+            db.add(next_item)
+            db.commit()
+            continue
+
+        if next_item.model == 'gpt-image-2' and size_info.gpt_image_2_compatible:
             quota = get_gpt_image_2_quota(db, current_user)
             if not quota['unlimited'] and int(quota['remaining_count'] or 0) <= 0:
                 next_item.status = 'failed'

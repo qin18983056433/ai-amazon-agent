@@ -312,13 +312,14 @@ GET  {IMAGE_AGENT_BASE_URL}/task/{task_id}
   "model": "gpt-image-2",
   "input": {
     "prompt": "...",
-    "images": [],
     "quality": "auto",
     "size": "auto",
     "n": 4
   }
 }
 ```
+
+纯文生图不发送 `images` 字段；存在参考图时才发送 `"images": ["https://..."]`。
 
 任务状态预期：
 
@@ -348,7 +349,11 @@ GET  {IMAGE_AGENT_BASE_URL}/task/{task_id}
 | 主模型 | `gpt-image-2` |
 | 备选模型 | `gpt-image-2-dev` |
 
-如果主模型失败，会尝试备选模型。
+尺寸输入会先统一为 `宽x高` 格式，支持将 `X`、`×`、`*` 等分隔符规范化为 `x`。
+
+- 尺寸满足 `gpt-image-2` 约束时，先调用主模型，失败后尝试备选模型。
+- 尺寸不满足主模型约束但格式有效时，跳过主模型并直接调用 `gpt-image-2-dev`，避免等待必然失败的上游任务。
+- 格式错误、最大边超过 3840px 或总像素超过 8,294,400 时，在调用上游前直接拒绝请求。
 
 ## 7.6 常见故障
 
@@ -359,6 +364,7 @@ GET  {IMAGE_AGENT_BASE_URL}/task/{task_id}
 | 轮询超时 | 生成时间超过配置上限 | 调整 poll 参数或看上游负载 |
 | completed 但无图片 | 上游 outputs 格式变化 | 调整 `_extract_image_urls` |
 | HTTP 401/403 | key 无效或权限不足 | 检查 key |
+| GET 轮询出现 WinError 10054 / connection reset | 上游临时关闭连接 | GET 自动重试最多 5 次；状态仍不确定时不重复提交兜底任务 |
 | 生成慢 | 上游模型排队或图片数量过多 | 降低 `n` 或延长等待 |
 
 ## 7.7 注意事项

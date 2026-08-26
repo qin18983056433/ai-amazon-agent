@@ -8,12 +8,33 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from app.core.config import get_settings
+from app.services.image_size import inspect_image_size
 
 PRIMARY_MODEL = 'gpt-image-2'
 FALLBACK_MODEL = 'gpt-image-2-dev'
 FLUX2_API_URL = 'http://192.168.10.14:7866/predict'
 FLUX2_CANCEL_URL = 'http://192.168.10.14:7866/cancel'
 FLUX2_FILE_BASE_URL = 'http://192.168.10.14:7866'
+
+
+class ImageAgentTransientRequestError(RuntimeError):
+    """A temporary upstream transport/server error that is safe to retry for GET requests."""
+
+
+class ImageAgentSubmissionError(RuntimeError):
+    """The submit response is unknown, so automatically submitting again could duplicate a task."""
+
+
+class ImageAgentPollingError(RuntimeError):
+    """The task was submitted, but its final status could not be confirmed."""
+
+
+class ImageAgentCompletedOutputError(RuntimeError):
+    """The upstream task completed, so submitting a fallback would duplicate a paid generation."""
+
+
+class ImageAgentTaskFailedError(RuntimeError):
+    """The upstream explicitly marked the task failed; a fallback model may be attempted."""
 
 
 def _request_json(url: str, payload: dict | None, api_key: str, timeout_seconds: int, method: str = 'POST') -> dict:
@@ -36,9 +57,13 @@ def _request_json(url: str, payload: dict | None, api_key: str, timeout_seconds:
                 return {'raw': raw_body}
     except HTTPError as exc:
         detail = exc.read().decode('utf-8', errors='ignore')
+        if exc.code in {408, 425, 429, 500, 502, 503, 504}:
+            raise ImageAgentTransientRequestError(f'Image agent {method} {url} HTTP {exc.code}: {detail}') from exc
         raise RuntimeError(f'Image agent {method} {url} HTTP {exc.code}: {detail}') from exc
     except URLError as exc:
-        raise RuntimeError(f'Image agent {method} {url} connection failed: {exc.reason}') from exc
+        raise ImageAgentTransientRequestError(f'Image agent {method} {url} connection failed: {exc.reason}') from exc
+    except (TimeoutError, ConnectionResetError) as exc:
+        raise ImageAgentTransientRequestError(f'Image agent {method} {url} connection failed: {exc}') from exc
 
 
 def _extract_task_id(data: dict) -> str:
@@ -50,7 +75,7 @@ def _extract_status(data: dict) -> str:
 
 
 def _extract_image_urls(data: dict) -> list[str]:
-    outputs = data.get('outputs') or data.get('data') or []
+    outputs = data.get('outputs') or data.get('data') or data
 
     def collect_urls(value: object) -> list[str]:
         if isinstance(value, str):
@@ -67,9 +92,16 @@ def _extract_image_urls(data: dict) -> list[str]:
             return urls
         if isinstance(value, dict):
             urls: list[str] = []
-            for key in ('url', 'image_url', 'image', 'src', 'images', 'image_urls', 'output', 'outputs', 'data'):
+            for key in (
+                'url', 'image_url', 'image', 'src', 'href', 'download_url',
+                'file_url', 'fileUrl', 'uri', 'images', 'image_urls',
+                'output', 'outputs', 'result', 'results', 'data',
+            ):
                 if key in value:
                     urls.extend(collect_urls(value.get(key)))
+            if not urls:
+                for nested_value in value.values():
+                    urls.extend(collect_urls(nested_value))
             return urls
         return []
 
@@ -92,21 +124,27 @@ def _build_payload(
     final_prompt = prompt
     if style_hint:
         final_prompt = f'{prompt}\n\n风格偏好：{style_hint}'
+    input_payload = {
+        'prompt': final_prompt,
+        'quality': quality,
+        'size': size,
+        'n': int(max(1, min(10, n))),
+    }
+    if reference_image_url:
+        input_payload['images'] = [reference_image_url]
+
     return {
         'model': model,
-        'input': {
-            'prompt': final_prompt,
-            'images': [reference_image_url] if reference_image_url else [],
-            'quality': quality,
-            'size': size,
-            'n': int(max(1, min(10, n))),
-        },
+        'input': input_payload,
     }
 
 
 def _submit_task(payload: dict, base_url: str, api_key: str, timeout_seconds: int) -> str:
     submit_url = f"{base_url.rstrip('/')}/task/submit"
-    data = _request_json(submit_url, payload, api_key, timeout_seconds, 'POST')
+    try:
+        data = _request_json(submit_url, payload, api_key, timeout_seconds, 'POST')
+    except ImageAgentTransientRequestError as exc:
+        raise ImageAgentSubmissionError(f'Image task submit connection interrupted; submission status is unknown: {exc}') from exc
     task_id = _extract_task_id(data)
     if not task_id:
         raise RuntimeError(f'Image submit response missing task id: {json.dumps(data, ensure_ascii=False)}')
@@ -124,10 +162,33 @@ def _poll_task(
 ) -> tuple[str, list[str], dict]:
     last_data: dict = {}
     started_at = time.monotonic()
+    consecutive_transient_errors = 0
+    max_consecutive_transient_errors = 5
     for attempt in range(1, max_attempts + 1):
         if time.monotonic() - started_at >= total_wait_timeout_seconds:
             return 'timeout', [], last_data
-        data = _request_json(f"{base_url.rstrip('/')}/task/{task_id}", None, api_key, timeout_seconds, 'GET')
+        try:
+            data = _request_json(f"{base_url.rstrip('/')}/task/{task_id}", None, api_key, timeout_seconds, 'GET')
+            consecutive_transient_errors = 0
+        except ImageAgentTransientRequestError as exc:
+            consecutive_transient_errors += 1
+            last_data = {
+                'status': 'poll_retry',
+                'task_id': task_id,
+                'attempt': attempt,
+                'consecutive_errors': consecutive_transient_errors,
+                'error': str(exc),
+            }
+            if consecutive_transient_errors >= max_consecutive_transient_errors:
+                raise ImageAgentPollingError(
+                    f'Image task {task_id} status query connection failed after '
+                    f'{consecutive_transient_errors} retries: {exc}'
+                ) from exc
+            remaining_seconds = total_wait_timeout_seconds - (time.monotonic() - started_at)
+            if remaining_seconds <= 0:
+                return 'timeout', [], last_data
+            time.sleep(min(sleep_seconds, max(0, remaining_seconds)))
+            continue
         last_data = data
         status = _extract_status(data)
         if status == 'completed':
@@ -166,9 +227,19 @@ def _generate_with_model(
         total_wait_timeout_seconds=settings.image_agent_total_wait_timeout_seconds,
     )
     if status != 'completed':
-        raise RuntimeError(f'Image task not completed: {status} {json.dumps(raw, ensure_ascii=False)}')
+        if status == 'timeout':
+            raise ImageAgentPollingError(
+                f'Image task {task_id} status query timed out; task may still be running upstream'
+            )
+        raise ImageAgentTaskFailedError(
+            f'Image task not completed: {status} {json.dumps(raw, ensure_ascii=False)}'
+        )
     if not image_urls:
-        raise RuntimeError(f'Image task completed without outputs: {json.dumps(raw, ensure_ascii=False)}')
+        raise ImageAgentCompletedOutputError(
+            f'Image task {task_id} completed but its output URL could not be parsed; '
+            'fallback was not submitted to avoid duplicate billing: '
+            f'{json.dumps(raw, ensure_ascii=False)}'
+        )
     actual_count = len(image_urls)
     return image_urls, model, raw, task_id, f'requested={n}, actual={actual_count}'
 
@@ -343,12 +414,18 @@ def call_image_agent(
         raise RuntimeError('Image agent API key is empty')
 
     normalized_n = int(max(1, min(10, n)))
+    size_info = inspect_image_size(size)
+    normalized_size = size_info.normalized
     last_error: RuntimeError | None = None
     primary_task_id = ''
     fallback_task_id = ''
+    primary_attempted = False
 
-    for model in (PRIMARY_MODEL, FALLBACK_MODEL):
+    models = (PRIMARY_MODEL, FALLBACK_MODEL) if size_info.gpt_image_2_compatible else (FALLBACK_MODEL,)
+    for model in models:
         try:
+            if model == PRIMARY_MODEL:
+                primary_attempted = True
             image_urls, used_model, raw, task_id, count_info = _generate_with_model(
                 prompt,
                 reference_image_url,
@@ -356,7 +433,7 @@ def call_image_agent(
                 model,
                 n=normalized_n,
                 quality=quality,
-                size=size,
+                size=normalized_size,
             )
             if used_model == PRIMARY_MODEL:
                 primary_task_id = task_id
@@ -369,7 +446,7 @@ def call_image_agent(
                 model=used_model,
                 n=normalized_n,
                 quality=quality,
-                size=size,
+                size=normalized_size,
             ), ensure_ascii=False))
             print('[image-agent] raw_response=', json.dumps(raw, ensure_ascii=False))
             print('[image-agent] extracted_image_count=', len(image_urls))
@@ -382,6 +459,8 @@ def call_image_agent(
                     'raw': raw,
                     'task_id_primary': primary_task_id,
                     'task_id_fallback': fallback_task_id,
+                    'primary_attempted': primary_attempted,
+                    'size_routing_reason': size_info.incompatibility_reason,
                     'count_info': count_info,
                     'submitted_payload': _build_payload(
                         prompt,
@@ -390,13 +469,19 @@ def call_image_agent(
                         model=used_model,
                         n=normalized_n,
                         quality=quality,
-                        size=size,
+                        size=normalized_size,
                     ),
                 },
                 ensure_ascii=False,
             )
-        except RuntimeError as exc:
+        except (ImageAgentSubmissionError, ImageAgentPollingError, ImageAgentCompletedOutputError):
+            raise
+        except ImageAgentTaskFailedError as exc:
             last_error = exc
             continue
+        except RuntimeError:
+            # Transport, parsing and local runtime errors do not prove that the paid
+            # upstream task failed. Never submit a second model in an ambiguous state.
+            raise
 
     raise RuntimeError(str(last_error) if last_error else 'Image agent request failed')

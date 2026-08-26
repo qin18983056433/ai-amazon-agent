@@ -381,6 +381,17 @@ onMounted(async () => {
       </div>
     </section>
 
+    <section class="model-switch">
+      <button class="model-card active" type="button">
+        <span>当前模型</span>
+        <strong>ComfyUI 工作流</strong>
+      </button>
+      <RouterLink class="model-card" to="/workspace/video-generation/minimax-h3">
+        <span>新模型</span>
+        <strong>MiniMax-H3</strong>
+      </RouterLink>
+    </section>
+
     <section class="workflow-grid">
       <button v-for="workflow in WORKFLOWS" :key="workflow.value" class="workflow-card" :class="{ active: workflow.value === currentWorkflow }" type="button" @click="currentWorkflow = workflow.value">
         <p class="chip" :style="{ '--chip': workflow.accent }">{{ workflow.label }}</p>
@@ -658,7 +669,11 @@ onMounted(async () => {
 
 <style scoped>
 .video-shell { min-height: calc(100vh - 84px); padding: 32px 24px 64px; color: #f8fafc; background: radial-gradient(circle at top, rgba(59, 130, 246, 0.16), transparent 36%), linear-gradient(180deg, #07111f 0%, #0f172a 56%, #08111f 100%); }
-.hero, .workflow-grid, .content-grid, .history-panel { width: min(1400px, 100%); margin: 0 auto 1rem; }
+.hero, .model-switch, .workflow-grid, .content-grid, .history-panel { width: min(1400px, 100%); margin: 0 auto 1rem; }
+.model-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.85rem; }
+.model-card { display: grid; gap: 0.3rem; padding: 1rem; text-align: left; text-decoration: none; cursor: pointer; color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.18); background: rgba(15, 23, 42, 0.82); border-radius: 18px; }
+.model-card span { color: #94a3b8; font-size: 0.8rem; }
+.model-card.active { border-color: rgba(96, 165, 250, 0.7); box-shadow: 0 0 0 4px rgba(96, 165, 250, 0.12); }
 .hero { display: flex; justify-content: space-between; gap: 1rem; align-items: end; padding-bottom: 0.5rem; }
 .hero-card, .panel, .workflow-card, .history-card { border: 1px solid rgba(148, 163, 184, 0.18); background: rgba(15, 23, 42, 0.82); border-radius: 22px; }
 .hero-card { min-width: 260px; padding: 1rem; }
@@ -758,5 +773,5 @@ textarea { min-height: 120px; }
 .fade-enter-active, .fade-leave-active { transition: opacity 0.2s ease; }
 .fade-enter-from, .fade-leave-to { opacity: 0; }
 @media (max-width: 1180px) { .workflow-grid, .history-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .content-grid { grid-template-columns: 1fr; } .param-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 720px) { .hero { flex-direction: column; align-items: start; } .workflow-grid, .history-grid, .conditional-grid, .param-grid, .template-modal-tools, .template-row { grid-template-columns: 1fr; } .video-shell { padding: 24px 14px 48px; } .inline-head, .modal-head { flex-direction: column; } }
+@media (max-width: 720px) { .hero { flex-direction: column; align-items: start; } .model-switch, .workflow-grid, .history-grid, .conditional-grid, .param-grid, .template-modal-tools, .template-row { grid-template-columns: 1fr; } .video-shell { padding: 24px 14px 48px; } .inline-head, .modal-head { flex-direction: column; } }
 </style>

@@ -6,6 +6,8 @@ const cards = [
   { title: '文生图', description: '生成或整理视觉内容，支持参考图与风格提示。', to: '/workspace/text-to-image', accent: 'Vision' },
   { title: '视频生成', description: '基于 4 份 ComfyUI 工作流进行文生视频、图生视频、首尾帧和图文音频合成。', to: '/workspace/video-generation', accent: 'Motion' },
   { title: '广告优化', description: '围绕目标指标给出投放与优化建议。', to: '/workspace/ad-optimizer', accent: 'Ads' },
+  { title: '市场调研', description: '汇总市场趋势、竞品动态与消费者洞察，为业务决策提供调研入口。', to: '/workspace/market-research', accent: 'Research' },
+  { title: '财务分析', description: '聚合经营数据、成本利润与财务指标，为经营复盘提供分析入口。', to: '/workspace/financial-analysis', accent: 'Finance' },
 ]
 </script>
 
@@ -26,7 +28,7 @@ const cards = [
         </div>
         <div class="hero-metrics">
           <div>
-            <b>06</b>
+            <b>08</b>
             <span>核心入口</span>
           </div>
           <div>
