@@ -71,7 +71,7 @@ services:
     restart: unless-stopped
     init: true
     ports:
-      - 127.0.0.1:18080:8080
+      - ${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-18080}:8080
     extra_hosts:
       - host.docker.internal:host-gateway
     depends_on:
