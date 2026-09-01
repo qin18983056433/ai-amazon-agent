@@ -3,6 +3,7 @@ FROM ${DOCKER_REGISTRY}/library/node:22-alpine AS web-build
 
 WORKDIR /build
 COPY apps/web/package*.json ./
+COPY apps/web/vendor ./vendor
 RUN npm ci
 COPY apps/web/ ./
 RUN npm run build
