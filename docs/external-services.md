@@ -224,6 +224,7 @@ Hermes Agent 是通用智能体 / LLM 推理服务，主要用于：
 | `apps/api/app/services/hermes_validation.py` | Hermes 结果校验相关逻辑 |
 | `apps/api/app/services/listing_analysis_service.py` | Listing 分析可能间接依赖 Hermes |
 | `apps/api/app/services/market_research_service.py` | 创建后台任务、构造 Skill 输入并持久化结果 |
+| `apps/api/app/services/market_research_contract.py` | 校验两阶段状态、产物类型和最终缺失单元格审计 |
 | `apps/api/app/services/market_research_artifacts.py` | 映射并校验 Hermes 生成的 Excel/Markdown 原始产物 |
 | `apps/api/app/services/market_research_uploads.py` | 上传文件安全校验、归档、归属验证与跨主机路径映射 |
 | `apps/api/app/integrations/market_research_cos.py` | 请求临时签名、上传输入、验证 COS 报告和生成下载 URL |

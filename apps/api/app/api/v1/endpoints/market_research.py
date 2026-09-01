@@ -13,10 +13,11 @@ from app.schemas.market_research import (
     MarketResearchJobListResponse,
     MarketResearchJobResponse,
     MarketResearchUploadResponse,
+    OperationsResearchContinue,
     OperationsResearchCreate,
     ProductSelectionResearchCreate,
 )
-from app.services.market_research_service import create_job, job_to_dict
+from app.services.market_research_service import continue_operations_job, create_job, job_to_dict
 from app.integrations.market_research_cos import MarketResearchCosError, create_cos_download_url
 from app.services.market_research_artifacts import ArtifactUnavailableError, cos_artifact, ensure_artifact
 from app.services.market_research_uploads import MAX_FILE_SIZE, public_upload_metadata, resolve_job_uploads, save_upload
@@ -61,6 +62,28 @@ def create_operations_job(
     return MarketResearchJobResponse(**job_to_dict(job))
 
 
+@router.post('/operations/jobs/{job_id}/continue', response_model=MarketResearchJobResponse, status_code=status.HTTP_202_ACCEPTED)
+def continue_operations_research_job(
+    job_id: str,
+    payload: OperationsResearchContinue,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MarketResearchJobResponse:
+    job = db.query(MarketResearchJob).filter(
+        MarketResearchJob.id == job_id,
+        MarketResearchJob.created_by == current_user.id,
+    ).first()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='调研任务不存在')
+    data = payload.model_dump()
+    try:
+        data['input_files'] = resolve_job_uploads(current_user.id, data.get('input_files') or [])
+        job = continue_operations_job(db, job, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return MarketResearchJobResponse(**job_to_dict(job))
+
+
 @router.post('/product-selection/jobs', response_model=MarketResearchJobResponse, status_code=status.HTTP_202_ACCEPTED)
 def create_product_selection_job(
     payload: ProductSelectionResearchCreate,
@@ -89,7 +112,7 @@ def read_job(
 @router.get('/jobs/{job_id}/download/{format_name}')
 def download_job_report(
     job_id: str,
-    format_name: Literal['xlsx', 'md'],
+    format_name: Literal['xlsx', 'md', 'cleaned_xlsx'],
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -99,7 +122,8 @@ def download_job_report(
     ).first()
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='调研任务不存在')
-    if job.status not in {'completed', 'partial'} or not job.result_json:
+    allowed = job.status in {'completed', 'partial'} or (job.status == 'awaiting_review' and format_name == 'cleaned_xlsx')
+    if not allowed or not job.result_json:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='调研结果尚未完成，暂时无法导出')
     cos_item = cos_artifact(job, format_name)
     if cos_item is not None:
@@ -113,14 +137,14 @@ def download_job_report(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f'报告生成失败：{exc}') from exc
-    media_type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' if format_name == 'xlsx' else 'text/markdown; charset=utf-8'
+    media_type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' if format_name in {'xlsx', 'cleaned_xlsx'} else 'text/markdown; charset=utf-8'
     return FileResponse(path=path, filename=path.name, media_type=media_type)
 
 
 @router.get('/jobs/{job_id}/download-link/{format_name}')
 def create_job_report_download_link(
     job_id: str,
-    format_name: Literal['xlsx', 'md'],
+    format_name: Literal['xlsx', 'md', 'cleaned_xlsx'],
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
@@ -130,7 +154,8 @@ def create_job_report_download_link(
     ).first()
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='调研任务不存在')
-    if job.status not in {'completed', 'partial'} or not job.result_json:
+    allowed = job.status in {'completed', 'partial'} or (job.status == 'awaiting_review' and format_name == 'cleaned_xlsx')
+    if not allowed or not job.result_json:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='调研结果尚未完成，暂时无法导出')
     item = cos_artifact(job, format_name)
     if item is None:

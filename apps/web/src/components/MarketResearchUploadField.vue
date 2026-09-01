@@ -9,6 +9,7 @@ import {
 const props = defineProps<{
   modelValue: UploadedResearchFile[]
   researchType: 'operations' | 'product_selection'
+  compact?: boolean
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: UploadedResearchFile[]] }>()
 
@@ -55,15 +56,15 @@ function remove(index: number) { emit('update:modelValue', props.modelValue.filt
 </script>
 
 <template>
-  <section class="upload-field">
+  <section class="upload-field" :class="{ 'compact-upload-field': compact }">
     <div class="upload-heading">
-      <div><strong>上传原始市场数据（可选）</strong><span>.xlsx / .csv · 单文件不超过 20MB · 最多 5 个</span></div>
-      <button type="button" :disabled="uploading || modelValue.length >= 5" @click="chooseFiles">{{ uploading ? '正在校验上传…' : '选择文件' }}</button>
+      <div v-if="!compact"><strong>上传原始市场数据（可选）</strong><span>.xlsx / .csv · 单文件不超过 20MB · 最多 5 个</span></div>
+      <button type="button" :disabled="uploading || modelValue.length >= 5" @click="chooseFiles">{{ uploading ? '正在上传…' : compact ? '＋ 添加文件' : '选择文件' }}</button>
     </div>
     <input ref="input" class="hidden-file-input" type="file" accept=".xlsx,.csv" multiple @change="onFiles" />
-    <div class="upload-guidance">
+    <div v-if="!compact" class="upload-guidance">
       <template v-if="researchType === 'operations'">
-        <b>运营调研建议：</b>上传卖家精灵或西柚导出的类目、关键词、竞品数据。至少包含站点，以及关键词或 ASIN；建议同时包含品牌、价格、销量、销售额、评分、Review 和统计月份。未上传时继续通过 MCP 获取数据。
+        <b>运营调研流程：</b>上传卖家精灵原始商品数据后必须填写“数据清洗关键词”。智能体只先完成清洗并保留B列图片，等待人工审核通过后才会获取市场数据和生成最终报告。未上传文件时可直接通过参数和 MCP 调研。
       </template>
       <template v-else>
         <b>选品分析建议：</b>上传卖家精灵或西柚导出的市场商品明细，至少包含 ASIN；建议包含品牌、价格、月销量、Review 数量、评分、上架日期、Parent ASIN 和 BuyBox Seller，缺失字段由 MCP 补充。
@@ -73,10 +74,10 @@ function remove(index: number) { emit('update:modelValue', props.modelValue.filt
     <div v-if="modelValue.length" class="upload-list">
       <article v-for="(item, index) in modelValue" :key="item.file_id">
         <div><strong>{{ item.original_name }}</strong><span>{{ readableSize(item.size_bytes) }} · 已通过 SHA-256 校验</span></div>
-        <select :value="item.role" @change="onRoleChange(index, $event)">
+        <select v-if="!compact" :value="item.role" @change="onRoleChange(index, $event)">
           <option v-for="role in roles" :key="role.value" :value="role.value">{{ role.label }}</option>
         </select>
-        <button type="button" class="remove-upload" @click="remove(index)">移除</button>
+        <button type="button" class="remove-upload" @click="remove(index)">{{ compact ? '×' : '移除' }}</button>
       </article>
     </div>
     <p v-if="error" class="form-error">{{ error }}</p>

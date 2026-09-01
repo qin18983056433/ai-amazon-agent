@@ -46,6 +46,8 @@ class OperationsResearchCreate(BaseModel):
     output_formats: list[Literal['xlsx', 'md']] = Field(default_factory=lambda: ['xlsx', 'md'])
     input_mode: Literal['mcp_only', 'upload_only', 'hybrid'] | None = None
     input_files: list[MarketResearchInputFile] = Field(default_factory=list, max_length=5)
+    cleaning_keywords: list[str] = Field(default_factory=list, max_length=20)
+    user_message: str = Field(default='', max_length=4000)
 
     @field_validator('product_name')
     @classmethod
@@ -56,6 +58,27 @@ class OperationsResearchCreate(BaseModel):
     @classmethod
     def clean_markets(cls, value: list[str]) -> list[str]:
         return list(dict.fromkeys(_clean_market(item) for item in value))
+
+    @field_validator('cleaning_keywords')
+    @classmethod
+    def clean_cleaning_keywords(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(item.strip() for item in value if item.strip()))
+
+    @model_validator(mode='after')
+    def require_cleaning_keywords_for_upload(self) -> 'OperationsResearchCreate':
+        if self.input_files and not self.cleaning_keywords:
+            raise ValueError('上传文件时必须填写数据清洗关键词')
+        return self
+
+
+class OperationsResearchContinue(BaseModel):
+    message: str = Field(..., min_length=1, max_length=1000)
+    input_files: list[MarketResearchInputFile] = Field(default_factory=list, max_length=5)
+
+    @field_validator('message')
+    @classmethod
+    def clean_message(cls, value: str) -> str:
+        return value.strip()
 
 
 class ProductSelectionResearchCreate(BaseModel):

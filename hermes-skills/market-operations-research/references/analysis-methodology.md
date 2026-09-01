@@ -19,6 +19,8 @@ For each marketplace calculate, when supported:
 - Rating and review-count distributions.
 - Organic and advertising traffic structure only when provider fields are present.
 - Attribute-value ASIN count, sales, revenue, share, average price, and recognition coverage.
+- Large specification-segment sales and share using an auditable combination such as length × shape, plus detailed length × shape × diameter × quantity combinations.
+- Company-brand sales/share overall and inside every large specification segment.
 
 Use the provider's price bands when valid. Otherwise use documented quantiles within that marketplace and mark them `generated`. Do not reuse numeric price boundaries across currencies or sites.
 
@@ -54,6 +56,24 @@ Each conclusion must follow:
 4. Next verification step.
 
 Label direct measurements as `fact` and interpretations as `inference`. Use cautious wording for sample-based data. Never assert causation from correlation.
+
+## Report priority and actions
+
+Put these sections before general market trend, brand, and price analysis:
+
+1. Applicable company brands and overall sample share.
+2. The largest current-task specification segments and their market shares.
+3. Company ASIN count, sales, and share inside each large segment.
+4. An action recommendation for each important segment.
+
+Use these decision rules:
+
+- If the company has an existing SKU but low share, recommend operations diagnosis first: stock continuity, price position, Review/rating base, main-image/detail conversion, promotion, and variation traffic. Do not automatically recommend a new SKU.
+- If a large segment has no company SKU, recommend a product-validation project covering supply chain, cost, target price, patents, manufacturability, and exact specification confirmation. Do not describe it as an automatic launch decision.
+- If company share is already material, recommend defending availability and price stability, then add a SKU only when a verified diameter/quantity gap remains.
+- If any segment-defining value is `AI图片识别，待复核`, do not make a new-product recommendation until a human confirms the exact ASIN/variation and specification.
+
+Use a prominent warning near the report title for third-party sample scope, AI-image uncertainty, incomplete periods, and any recommendation blocked by missing evidence.
 
 ## Cross-market rules
 

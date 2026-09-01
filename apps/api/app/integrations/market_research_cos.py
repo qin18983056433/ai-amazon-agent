@@ -78,6 +78,7 @@ def prepare_cos_transport(
     research_type: str,
     product_name: str,
     input_files: list[dict[str, Any]],
+    phase: str = 'final',
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not re.fullmatch(r'mr-[0-9a-f]{32}', job_id):
         raise MarketResearchCosError('Invalid market research job id')
@@ -99,16 +100,21 @@ def prepare_cos_transport(
         ])
         input_specs.append((item, object_key, put_id, get_id))
 
+    if phase not in {'clean', 'final'}:
+        raise MarketResearchCosError('Unsupported market research artifact phase')
     report_label = '运营市场调研' if research_type == 'operations' else '选品市场准入分析'
-    report_names = {
-        'xlsx': f'{product_name}_{report_label}.xlsx',
-        'md': f'{product_name}_{report_label}.md',
-    }
-    report_types = {'xlsx': XLSX_CONTENT_TYPE, 'md': MD_CONTENT_TYPE}
-    for format_name in ('xlsx', 'md'):
+    if phase == 'clean':
+        report_names = {'cleaned_xlsx': f'{product_name}_清洗后数据.xlsx'}
+        report_types = {'cleaned_xlsx': XLSX_CONTENT_TYPE}
+        object_names = {'cleaned_xlsx': 'cleaned.xlsx'}
+    else:
+        report_names = {'xlsx': f'{product_name}_{report_label}.xlsx', 'md': f'{product_name}_{report_label}.md'}
+        report_types = {'xlsx': XLSX_CONTENT_TYPE, 'md': MD_CONTENT_TYPE}
+        object_names = {'xlsx': 'report.xlsx', 'md': 'report.md'}
+    for format_name in report_names:
         sign_requests.append({
             'id': f'report-put:{format_name}',
-            'object_key': f'market-research/{job_id}/reports/report.{format_name}',
+            'object_key': f'market-research/{job_id}/reports/{object_names[format_name]}',
             'method': 'PUT',
             'content_type': report_types[format_name],
         })
@@ -149,7 +155,7 @@ def prepare_cos_transport(
         })
 
     upload_targets = []
-    for format_name in ('xlsx', 'md'):
+    for format_name in report_names:
         target = signed[f'report-put:{format_name}']
         upload_targets.append({
             'type': format_name,
@@ -163,7 +169,7 @@ def prepare_cos_transport(
     return hermes_files, upload_targets
 
 
-def verify_cos_artifacts(job_id: str, result: dict[str, Any]) -> None:
+def verify_cos_artifacts(job_id: str, result: dict[str, Any], phase: str = 'final') -> None:
     def reject_sensitive_transport_fields(value: Any) -> None:
         if isinstance(value, dict):
             for key, nested in value.items():
@@ -176,12 +182,13 @@ def verify_cos_artifacts(job_id: str, result: dict[str, Any]) -> None:
 
     reject_sensitive_transport_fields(result)
     manifest = result.get('artifacts') or result.get('artifact_manifest')
-    if not isinstance(manifest, list) or len(manifest) != 2:
-        raise MarketResearchCosError('Hermes must return exactly one xlsx and one md COS artifact')
-    expected_keys = {
-        'xlsx': f'market-research/{job_id}/reports/report.xlsx',
-        'md': f'market-research/{job_id}/reports/report.md',
-    }
+    expected_keys = (
+        {'cleaned_xlsx': f'market-research/{job_id}/reports/cleaned.xlsx'}
+        if phase == 'clean'
+        else {'xlsx': f'market-research/{job_id}/reports/report.xlsx', 'md': f'market-research/{job_id}/reports/report.md'}
+    )
+    if not isinstance(manifest, list) or len(manifest) != len(expected_keys):
+        raise MarketResearchCosError('Hermes returned an incomplete COS artifact set for the current workflow stage')
     normalized: dict[str, dict[str, Any]] = {}
     for item in manifest:
         if not isinstance(item, dict):
@@ -206,7 +213,7 @@ def verify_cos_artifacts(job_id: str, result: dict[str, Any]) -> None:
             'size_bytes': int(normalized[format_name]['size_bytes']),
             'sha256': str(normalized[format_name]['sha256']).lower(),
         }
-        for format_name in ('xlsx', 'md')
+        for format_name in expected_keys
     ]})
 
 

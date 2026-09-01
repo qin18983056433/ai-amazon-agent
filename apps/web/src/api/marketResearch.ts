@@ -1,7 +1,7 @@
 import { getToken, notifyAuthExpired } from './auth'
 
 export type ResearchType = 'operations' | 'product_selection'
-export type ResearchStatus = 'queued' | 'running' | 'completed' | 'partial' | 'needs_input' | 'failed'
+export type ResearchStatus = 'queued' | 'running' | 'awaiting_review' | 'completed' | 'partial' | 'needs_input' | 'failed'
 export type ResearchFileRole = 'market_dataset' | 'keyword_dataset' | 'competitor_dataset' | 'product_definition'
 
 export interface UploadedResearchFile {
@@ -33,7 +33,7 @@ export interface MarketResearchJob {
   finished_at: string | null
   created_at: string
   updated_at: string
-  downloads: { xlsx?: string; md?: string }
+  downloads: { xlsx?: string; md?: string; cleaned_xlsx?: string }
 }
 
 export interface OperationsResearchPayload {
@@ -48,6 +48,13 @@ export interface OperationsResearchPayload {
   max_asins_per_market: number
   trend_months: number
   input_mode?: 'mcp_only' | 'upload_only' | 'hybrid'
+  input_files?: ResearchInputFileRef[]
+  cleaning_keywords: string[]
+  user_message?: string
+}
+
+export interface OperationsResearchContinuePayload {
+  message: string
   input_files?: ResearchInputFileRef[]
 }
 
@@ -83,6 +90,14 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
 
 export function createOperationsResearch(payload: OperationsResearchPayload): Promise<MarketResearchJob> {
   return requestJson('/api/v1/market-research/operations/jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function continueOperationsResearch(jobId: string, payload: OperationsResearchContinuePayload): Promise<MarketResearchJob> {
+  return requestJson(`/api/v1/market-research/operations/jobs/${encodeURIComponent(jobId)}/continue`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -152,6 +167,35 @@ export async function downloadMarketResearchReport(job: MarketResearchJob, forma
   const anchor = document.createElement('a')
   anchor.href = blobUrl
   anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  URL.revokeObjectURL(blobUrl)
+}
+
+export async function downloadCleanedResearchFile(job: MarketResearchJob): Promise<void> {
+  const token = getToken()
+  if (!token) throw new Error('请先登录')
+  const manifest = (job.result?.artifacts || job.result?.artifact_manifest) as Array<Record<string, unknown>> | undefined
+  const cosArtifact = manifest?.find((item) => String(item.type || '').toLowerCase() === 'cleaned_xlsx' && String(item.storage || '').toLowerCase() === 'cos')
+  if (cosArtifact) {
+    const link = await requestJson<{ url: string; filename: string }>(`/api/v1/market-research/jobs/${encodeURIComponent(job.id)}/download-link/cleaned_xlsx`)
+    const anchor = document.createElement('a')
+    anchor.href = link.url
+    anchor.download = link.filename
+    anchor.rel = 'noreferrer'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    return
+  }
+  const url = job.downloads.cleaned_xlsx || `/api/v1/market-research/jobs/${encodeURIComponent(job.id)}/download/cleaned_xlsx`
+  const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+  if (!response.ok) throw new Error('清洗文件下载失败')
+  const blobUrl = URL.createObjectURL(await response.blob())
+  const anchor = document.createElement('a')
+  anchor.href = blobUrl
+  anchor.download = `${job.product_name}_清洗后数据.xlsx`
   document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()

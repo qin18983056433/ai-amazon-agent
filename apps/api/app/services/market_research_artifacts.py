@@ -12,8 +12,10 @@ class ArtifactUnavailableError(RuntimeError):
     pass
 
 
-def download_urls(job_id: str) -> dict[str, str]:
+def download_urls(job_id: str, include_cleaned: bool = False) -> dict[str, str]:
     base = f'/api/v1/market-research/jobs/{job_id}/download'
+    if include_cleaned:
+        return {'cleaned_xlsx': f'{base}/cleaned_xlsx'}
     return {'xlsx': f'{base}/xlsx', 'md': f'{base}/md'}
 
 
@@ -31,17 +33,18 @@ def _manifest_items(result: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def cos_artifact(job: MarketResearchJob, format_name: str) -> dict[str, Any] | None:
-    if format_name not in {'xlsx', 'md'}:
+    if format_name not in {'xlsx', 'md', 'cleaned_xlsx'}:
         raise ValueError('Unsupported market research artifact format')
     result = job.result_json if isinstance(job.result_json, dict) else {}
-    expected_types = {'xlsx'} if format_name == 'xlsx' else {'md', 'markdown'}
+    expected_types = {'xlsx'} if format_name == 'xlsx' else ({'cleaned_xlsx'} if format_name == 'cleaned_xlsx' else {'md', 'markdown'})
+    expected_names = {'xlsx': 'report.xlsx', 'md': 'report.md', 'cleaned_xlsx': 'cleaned.xlsx'}
     for item in _manifest_items(result):
         if str(item.get('type') or '').lower() not in expected_types:
             continue
         if str(item.get('storage') or '').lower() != 'cos':
             continue
         object_key = str(item.get('object_key') or '')
-        expected_key = f'market-research/{job.id}/reports/report.{format_name}'
+        expected_key = f'market-research/{job.id}/reports/{expected_names[format_name]}'
         if object_key != expected_key:
             continue
         if int(item.get('size_bytes') or 0) <= 0:
@@ -55,7 +58,7 @@ def cos_artifact(job: MarketResearchJob, format_name: str) -> dict[str, Any] | N
 
 def _verified_hermes_artifact(job: MarketResearchJob, format_name: str) -> Path | None:
     result = job.result_json if isinstance(job.result_json, dict) else {}
-    expected_types = {'xlsx'} if format_name == 'xlsx' else {'md', 'markdown'}
+    expected_types = {'xlsx'} if format_name == 'xlsx' else ({'cleaned_xlsx'} if format_name == 'cleaned_xlsx' else {'md', 'markdown'})
     settings = get_settings()
     remote_root = settings.market_research_hermes_artifact_dir.rstrip('/\\')
     mirror_root = settings.market_research_artifact_mirror_dir.strip()
@@ -97,7 +100,7 @@ def _verified_hermes_artifact(job: MarketResearchJob, format_name: str) -> Path 
 
 
 def ensure_artifact(job: MarketResearchJob, format_name: str) -> Path:
-    if format_name not in {'xlsx', 'md'}:
+    if format_name not in {'xlsx', 'md', 'cleaned_xlsx'}:
         raise ValueError('Unsupported market research artifact format')
     if not isinstance(job.result_json, dict) or not job.result_json:
         raise ArtifactUnavailableError('调研结果尚未生成，无法下载报告。')

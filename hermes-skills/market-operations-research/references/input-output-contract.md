@@ -1,150 +1,59 @@
 # Input and output contract
 
-## Input
-
-Accept a JSON object after the explicit instruction to execute `market-operations-research`.
+## Input envelope
 
 ```json
 {
-  "action": "research",
-  "request_id": "mr-20260826-001",
-  "product_name": "办公椅轮",
-  "marketplaces": ["US", "JP"],
+  "action": "clean | research_after_review | research | capability_check",
+  "request_id": "mr-...",
+  "product_name": "钢筋钉",
+  "marketplaces": ["US"],
   "period_end": "latest",
-  "keywords": {"US": ["office chair casters"], "JP": ["オフィスチェア キャスター"]},
+  "cleaning_keywords": ["stakes"],
+  "user_message": "请清洗并开始",
+  "review_approved": false,
+  "review_message": null,
+  "input_files": [],
+  "artifact_upload_targets": [],
+  "keywords": {},
   "category_ids": {},
   "competitor_asins": {},
-  "attribute_dimensions": [],
+  "attribute_dimensions": ["颜色", "形状", "尺寸（ft）", "直径", "数量（pcs）"],
   "exclusion_rules": [],
-  "coverage_target": {"max_asins_per_market": 500, "trend_months": 24},
+  "coverage_target": {"max_asins_per_market": 300, "trend_months": 19},
   "cache_policy": "reuse_first",
-  "output_language": "zh-CN"
+  "report_language": "zh-CN"
 }
 ```
 
-Required fields are `request_id`, `product_name`, and `marketplaces`. Default `period_end` to the latest complete month, `coverage_target.max_asins_per_market` to 500, `trend_months` to 24, `cache_policy` to `reuse_first`, and `output_language` to `zh-CN`.
+`request_id`, `product_name`, and at least one marketplace are required. When `input_files` is non-empty, `cleaning_keywords` is required for `clean`; `research_after_review` additionally requires `review_approved: true`.
 
-Reject unsupported marketplace codes and invalid ASINs. Treat blank optional objects or arrays as absent.
+### HTTP-layer validation boundary
 
-## Research response
+The FastAPI caller validates uploaded operations requests before creating a job. An upload without `cleaning_keywords` returns HTTP 422, creates no job, and must not call Hermes. `needs_input` is reserved for business ambiguity discovered after a valid job was created; it is not the response for a missing mandatory upload field.
 
-Return one JSON object with these top-level keys:
+## Common response envelope
 
-```json
-{
-  "schema_version": "1.0",
-  "request_id": "mr-20260826-001",
-  "skill": "market-operations-research",
-  "status": "completed",
-  "progress": {"stage": "completed", "completed_steps": 7, "total_steps": 7},
-  "scope": {},
-  "summary": {},
-  "marketplaces": [],
-  "cross_market_comparison": {},
-  "attribute_spec": [],
-  "conclusions": [],
-  "data_quality": {},
-  "evidence_index": [],
-  "artifact_manifest": [],
-  "warnings": [],
-  "errors": [],
-  "needs_input": []
-}
-```
+Return one JSON object only with these keys: `schema_version`, `request_id`, `skill`, `status`, `stage`, `progress`, `assistant_message`, `summary`, `marketplaces`, `conclusions`, `data_quality`, `cleaning_audit`, `status_cell_audit`, `evidence_index`, `artifacts`, `warnings`, `errors`, and `needs_input`.
 
-### Status rules
+Allowed statuses are `completed`, `partial`, `awaiting_review`, `needs_input`, and `failed`.
 
-- `completed`: all requested marketplaces have sufficient evidence.
-- `partial`: at least one marketplace succeeded and at least one requested section or marketplace failed.
-- `needs_input`: a user decision is required, usually category selection or missing keywords.
-- `failed`: no requested marketplace produced usable evidence.
+## Cleaning response
 
-### Marketplace object
+`action: clean` must return `status: awaiting_review`, one `cleaned_xlsx` COS artifact, and a `cleaning_audit` with input/output row counts, duplicate/irrelevant/invalid removal counts, Unknown-brand count, outlier count, image-preservation result, and row-level removal reasons.
 
-Each item in `marketplaces` must include:
+The response message must be:
 
-```json
-{
-  "code": "US",
-  "label": "美国站",
-  "currency": "USD",
-  "period": "2026-07",
-  "provider": "xiyou",
-  "sample_scope": "category_complete",
-  "sample_count": 629,
-  "market_size": {
-    "unit_sales": 129486,
-    "revenue": 1951704.13,
-    "active_asins": 629,
-    "average_price": 19.0,
-    "mom": -0.341,
-    "yoy": 0.006,
-    "metric_ids": ["US.market.2026-07"]
-  },
-  "trend": [],
-  "seasonality": {},
-  "competition": {
-    "top10_asin_sales_share": 0.317,
-    "top_brands": [],
-    "brand_concentration": {}
-  },
-  "price_bands": [],
-  "rating_distribution": [],
-  "review_distribution": [],
-  "traffic_structure": {},
-  "attribute_distribution": [],
-  "top_asins": [],
-  "limitations": []
-}
-```
+`人工审核标准：根据图片列的内容判断是否是同类产品，相同类做保留，不相关就删除。\n请审核当前已清洗完成的表格，审核通过没有修改请回复：继续执行。如果需要修改请直接上传修改后的文件回复：已修改，继续执行`
 
-Use decimal fractions for ratios. Use null for unavailable values. Include a `metric_ids` or `evidence_ids` field on every aggregate section used by a conclusion.
+The artifact record must use `type: cleaned_xlsx`, `storage: cos`, the assigned object key, original filename metadata, positive `size_bytes`, and a lowercase 64-character SHA-256.
 
-### Conclusion object
+## Final response
 
-```json
-{
-  "id": "C-001",
-  "dimension": "competition",
-  "type": "inference",
-  "confidence": "medium",
-  "evidence": "US Top10 ASIN sales share is 31.7% in 2026-07.",
-  "operational_meaning": "Head concentration is moderate within the observed category.",
-  "risk_or_opportunity": "Share changes among leading ASINs are worth monthly monitoring.",
-  "next_verification": "Verify the leading ten listings and brand ownership on Amazon.",
-  "metric_ids": ["US.competition.top10_share"],
-  "manual_review_required": true
-}
-```
+The final response must contain exactly one `xlsx` and one `md` artifact. The `xlsx` is the approved five-sheet data-summary workbook; the `md` is the operations report. Do not return a market-access workbook or selection report.
 
-Do not emit generic conclusions that cannot be traced to current-task evidence.
+Every final response must include `status_cell_audit` with zero unexplained blanks and the exact four-status vocabulary from the data-summary contract. `summary.status_cell_counts` must reconcile with it. The summary must also break out status counts for monthly sales, quarterly price, and product attributes. `conclusions` may contain operational observations only and must cite current-task metric/evidence IDs.
 
-### Needs-input object
+## Capability check
 
-For ambiguous category selection, return:
-
-```json
-{
-  "field": "category_ids.US",
-  "reason": "Multiple plausible categories would materially change the market sample.",
-  "candidates": [
-    {"id": "candidate-id", "label": "Candidate category", "evidence": "matched keyword and sample titles"}
-  ]
-}
-```
-
-Do not create a paid category resource before this decision.
-
-## Capability-check response
-
-Return the same envelope keys and set `status` from the discovery result. Put the following under `summary.capabilities`:
-
-- Exact SellerSprite MCP server and tool identifiers.
-- Exact Xiyou MCP server and tool identifiers.
-- Input schema and required fields for every mapped tool.
-- Pagination, batching, timeout, and credit behavior when observable.
-- Whether tools return category-wide or sample data.
-- Whether Hermes can persist per-job cache/artifact files and the allowed root.
-- Missing logical capabilities and proposed safe fallback.
-
-Do not include credentials or make paid resource-creation calls during capability checking.
+Return discovered exact tool identifiers and schemas, batching/pagination limits, cache/artifact support, vision helper availability, and missing capabilities. Do not create paid resources or expose credentials.

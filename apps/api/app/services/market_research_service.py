@@ -15,15 +15,48 @@ from app.integrations.hermes_agent import call_hermes_agent_json
 from app.integrations.market_research_cos import prepare_cos_transport, verify_cos_artifacts
 from app.models.market_research import MarketResearchJob
 from app.services.market_research_artifacts import download_urls
+from app.services.market_research_contract import normalize_market_research_status, validate_market_research_result
 
 
 logger = logging.getLogger(__name__)
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='market-research')
-FINAL_STATUSES = {'completed', 'partial', 'needs_input', 'failed'}
+FINAL_STATUSES = {'completed', 'partial', 'awaiting_review', 'needs_input', 'failed'}
+RECOVERABLE_STATUSES = {'queued', 'running'}
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def recover_incomplete_jobs() -> int:
+    """Requeue jobs whose in-process worker disappeared during an API restart."""
+    db = SessionLocal()
+    job_ids: list[str] = []
+    try:
+        jobs = db.query(MarketResearchJob).filter(
+            MarketResearchJob.status.in_(RECOVERABLE_STATUSES)
+        ).all()
+        for job in jobs:
+            job.status = 'queued'
+            job.stage = 'recovery_queued'
+            job.error_message = None
+            job.finished_at = None
+            db.add(job)
+            job_ids.append(job.id)
+        if job_ids:
+            db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception('Failed to recover incomplete market research jobs')
+        return 0
+    finally:
+        db.close()
+
+    for job_id in job_ids:
+        _executor.submit(run_job, job_id)
+    if job_ids:
+        logger.warning('Recovered %d incomplete market research job(s): %s', len(job_ids), ', '.join(job_ids))
+    return len(job_ids)
 
 
 def _prompt_input_files(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -35,8 +68,11 @@ def _prompt_input_files(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def build_operations_prompt(request_id: str, payload: dict[str, Any]) -> str:
+    action = str(payload.get('workflow_action') or '').strip()
+    if not action:
+        action = 'clean' if payload.get('input_files') and not payload.get('review_approved') else 'research'
     skill_input = {
-        'action': 'research',
+        'action': action,
         'skill_name': 'market-operations-research',
         'request_id': request_id,
         'product_name': payload['product_name'],
@@ -57,11 +93,21 @@ def build_operations_prompt(request_id: str, payload: dict[str, Any]) -> str:
         'input_mode': payload.get('input_mode') or ('hybrid' if payload.get('input_files') else 'mcp_only'),
         'input_files': _prompt_input_files(payload),
         'artifact_upload_targets': payload.get('artifact_upload_targets') or [],
+        'cleaning_keywords': payload.get('cleaning_keywords') or [],
+        'user_message': payload.get('user_message') or '',
+        'review_approved': bool(payload.get('review_approved')),
+        'review_message': payload.get('review_message'),
+        'cleaning_result': payload.get('cleaning_result') or {},
+        'company_brands': ['MYSIT', 'AAGUT', 'OK5STAR', 'EUOKOK', 'VVOKGO'],
+        'company_brand_rules': {'rebar_stakes_exclude': ['MYSIT']},
     }
     return (
         '你必须且只能执行 market-operations-research skill，禁止改用 market-analysis 或通用分析。\n\n'
         f'输入数据：\n{json.dumps(skill_input, ensure_ascii=False, indent=2)}\n\n'
-        '严格遵守该 skill 的输入输出契约。只输出一个 JSON 对象，不要 Markdown，不要其他文字。'
+        '严格遵守该 skill 的两阶段输入输出契约。上传文件时必须先清洗并停在人工审核；'
+        '未收到 review_approved=true 不得执行后续分析。最终响应必须包含 status_cell_audit，'
+        '当前任务预期数据单元格不得静默留空，summary.status_cell_counts 必须与四种缺失状态计数一致。'
+        '只输出一个 JSON 对象，不要 Markdown，不要其他文字。'
     )
 
 
@@ -112,6 +158,40 @@ def create_job(db: Session, user_id: int, research_type: str, payload: dict[str,
     return job
 
 
+def continue_operations_job(db: Session, job: MarketResearchJob, payload: dict[str, Any]) -> MarketResearchJob:
+    if job.research_type != 'operations':
+        raise ValueError('仅运营调研任务支持人工审核后继续执行')
+    if job.status != 'awaiting_review':
+        raise ValueError('当前任务不在等待人工审核状态')
+    message = str(payload.get('message') or '').strip()
+    if not any(keyword in message for keyword in ('继续执行', '审核通过', '已修改')):
+        raise ValueError('请回复“继续执行”或“审核通过”；如上传修改文件请回复“已修改，继续执行”')
+    request_payload = dict(job.request_json or {})
+    revised_files = payload.get('input_files') or []
+    if revised_files:
+        request_payload['input_files'] = revised_files
+    request_payload['review_approved'] = True
+    request_payload['review_message'] = message
+    request_payload['workflow_action'] = 'research_after_review'
+    if isinstance(job.result_json, dict):
+        request_payload['cleaning_result'] = {
+            key: job.result_json.get(key)
+            for key in ('cleaning_audit', 'assistant_message', 'artifacts')
+            if job.result_json.get(key) is not None
+        }
+    job.request_json = request_payload
+    job.status = 'queued'
+    job.stage = 'approved_for_research'
+    job.progress_percent = 55
+    job.error_message = None
+    job.finished_at = None
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    _executor.submit(run_job, job.id)
+    return job
+
+
 def run_job(job_id: str) -> None:
     db = SessionLocal()
     try:
@@ -119,20 +199,26 @@ def run_job(job_id: str) -> None:
         if job is None or job.status != 'queued':
             return
         job.status = 'running'
-        job.stage = 'hermes_research'
-        job.progress_percent = 10
+        runtime_request = dict(job.request_json or {})
+        workflow_action = str(runtime_request.get('workflow_action') or '')
+        if not workflow_action:
+            workflow_action = 'clean' if job.research_type == 'operations' and runtime_request.get('input_files') else 'research'
+        job.stage = 'cleaning' if workflow_action == 'clean' else 'hermes_research'
+        job.progress_percent = 10 if workflow_action == 'clean' else max(job.progress_percent, 60)
         job.started_at = _utcnow()
         db.add(job)
         db.commit()
 
         settings = get_settings()
         runtime_payload = dict(job.request_json or {})
+        runtime_payload['workflow_action'] = workflow_action
         if settings.market_research_cos_enabled:
             hermes_files, upload_targets = prepare_cos_transport(
                 job.id,
                 job.research_type,
                 job.product_name,
                 list(runtime_payload.get('input_files') or []),
+                phase='clean' if workflow_action == 'clean' else 'final',
             )
             runtime_payload['input_files'] = hermes_files
             runtime_payload['artifact_upload_targets'] = upload_targets
@@ -146,19 +232,32 @@ def run_job(job_id: str) -> None:
         if not result:
             raise RuntimeError('Hermes 返回为空或不是有效 JSON')
 
-        result_status = str(result.get('status') or 'completed').strip().lower()
-        if settings.market_research_cos_enabled and result_status in {'completed', 'partial'}:
-            verify_cos_artifacts(job.id, result)
+        raw_result_status = str(result.get('status') or 'completed').strip().lower()
+        result_status = normalize_market_research_status(raw_result_status)
+        if result_status != raw_result_status:
+            result = dict(result)
+            result['source_status'] = raw_result_status
+            result['status'] = result_status
+        # Preserve the exact Hermes response before contract/COS validation so a
+        # rejected response remains auditable instead of silently retaining an
+        # older successful stage result.
+        job.result_json = result
+        db.add(job)
+        db.commit()
+        validate_market_research_result(result, job.research_type, workflow_action)
+        if settings.market_research_cos_enabled and result_status in {'completed', 'partial', 'awaiting_review'}:
+            artifact_phase = 'clean' if result_status == 'awaiting_review' else 'final'
+            verify_cos_artifacts(job.id, result, phase=artifact_phase)
         job.status = result_status if result_status in FINAL_STATUSES else 'completed'
         progress = result.get('progress')
         job.stage = str(progress.get('stage') or job.status) if isinstance(progress, dict) else job.status
-        job.progress_percent = 100
+        job.progress_percent = 50 if job.status == 'awaiting_review' else 100
         job.result_json = result
         if job.status == 'failed':
             errors = result.get('errors')
             if isinstance(errors, list) and errors:
                 job.error_message = str(errors[0])[:4000]
-        job.finished_at = _utcnow()
+        job.finished_at = None if job.status == 'awaiting_review' else _utcnow()
         db.add(job)
         db.commit()
     except Exception as exc:
@@ -199,5 +298,5 @@ def job_to_dict(job: MarketResearchJob) -> dict[str, Any]:
         'finished_at': job.finished_at,
         'created_at': job.created_at,
         'updated_at': job.updated_at,
-        'downloads': download_urls(job.id) if job.status in {'completed', 'partial'} and job.result_json else {},
+        'downloads': download_urls(job.id, include_cleaned=job.status == 'awaiting_review') if job.result_json else {},
     }

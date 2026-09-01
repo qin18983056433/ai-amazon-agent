@@ -905,6 +905,7 @@ async function runMarketAnalysis() {
     exclusion_rules: [],
     max_asins_per_market: 300,
     trend_months: 24,
+    cleaning_keywords: [],
   }
   marketStepStatus.value = 'running'
   marketStepError.value = ''

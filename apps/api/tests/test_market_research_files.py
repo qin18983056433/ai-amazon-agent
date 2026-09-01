@@ -10,12 +10,20 @@ from unittest.mock import patch
 from openpyxl import Workbook
 
 from app.integrations.market_research_cos import MarketResearchCosError, verify_cos_artifacts
+from app.schemas.market_research import OperationsResearchCreate
 from app.services.market_research_artifacts import ArtifactUnavailableError, cos_artifact, ensure_artifact
 from app.services.market_research_service import build_operations_prompt
 from app.services.market_research_uploads import public_upload_metadata, resolve_job_uploads, save_upload
 
 
 class MarketResearchUploadTests(unittest.TestCase):
+    def test_operations_upload_requires_cleaning_keyword(self) -> None:
+        with self.assertRaisesRegex(ValueError, '数据清洗关键词'):
+            OperationsResearchCreate(
+                product_name='钢筋钉', marketplaces=['US'],
+                input_files=[{'file_id': 'mrf-' + ('a' * 32), 'role': 'market_dataset'}],
+            )
+
     def test_csv_upload_is_private_and_resolves_to_hermes_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -111,6 +119,17 @@ class MarketResearchArtifactTests(unittest.TestCase):
 
 
 class MarketResearchCosContractTests(unittest.TestCase):
+    def test_cleaned_workbook_manifest_is_verified_separately(self) -> None:
+        job_id = 'mr-' + ('a' * 32)
+        result = {'artifacts': [{
+            'type': 'cleaned_xlsx', 'storage': 'cos',
+            'object_key': f'market-research/{job_id}/reports/cleaned.xlsx',
+            'size_bytes': 20, 'sha256': 'd' * 64,
+        }]}
+        with patch('app.integrations.market_research_cos._service_post', return_value={'verified': []}) as service_post:
+            verify_cos_artifacts(job_id, result, phase='clean')
+        self.assertEqual(service_post.call_args.args[0], '/internal/artifacts/verify')
+
     def test_verified_cos_manifest_calls_private_service(self) -> None:
         job_id = 'mr-' + ('a' * 32)
         result = {'artifacts': [
@@ -160,6 +179,8 @@ class MarketResearchCosContractTests(unittest.TestCase):
         self.assertNotIn('source_path', prompt)
         self.assertNotIn(r'C:\\private', prompt)
         self.assertIn('download_url', prompt)
+        self.assertIn('"action": "clean"', prompt)
+        self.assertIn('未收到 review_approved=true 不得执行后续分析', prompt)
 
 
 if __name__ == '__main__':

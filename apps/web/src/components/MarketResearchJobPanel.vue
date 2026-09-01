@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { downloadMarketResearchReport, type MarketResearchJob } from '../api/marketResearch'
+import { downloadCleanedResearchFile, downloadMarketResearchReport, type MarketResearchJob } from '../api/marketResearch'
 
 const props = defineProps<{ job: MarketResearchJob | null }>()
 
 const statusText = computed(() => ({
   queued: '等待执行',
   running: '正在调研',
+  awaiting_review: '等待人工审核',
   completed: '调研完成',
   partial: '部分完成',
   needs_input: '需要补充信息',
@@ -21,9 +22,15 @@ const conclusions = computed<any[]>(() => {
 })
 const warnings = computed<any[]>(() => Array.isArray(result.value.warnings) ? result.value.warnings : [])
 const needsInput = computed<any[]>(() => Array.isArray(result.value.needs_input) ? result.value.needs_input : [])
+const statusAudit = computed<Record<string, any> | null>(() => {
+  const value = result.value.status_cell_audit
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+})
+const missingStatusLabels = ['未上架', '数据源无记录', '待人工审核', 'AI图片识别，待复核']
 const downloading = ref<'xlsx' | 'md' | ''>('')
 const downloadError = ref('')
 const canDownload = computed(() => !!props.job && ['completed', 'partial'].includes(props.job.status))
+const canDownloadCleaned = computed(() => props.job?.status === 'awaiting_review')
 
 async function download(format: 'xlsx' | 'md') {
   if (!props.job || downloading.value) return
@@ -36,6 +43,15 @@ async function download(format: 'xlsx' | 'md') {
   } finally {
     downloading.value = ''
   }
+}
+
+async function downloadCleaned() {
+  if (!props.job || downloading.value) return
+  downloading.value = 'xlsx'
+  downloadError.value = ''
+  try { await downloadCleanedResearchFile(props.job) }
+  catch (error) { downloadError.value = error instanceof Error ? error.message : '清洗文件下载失败' }
+  finally { downloading.value = '' }
 }
 
 function numberValue(value: unknown): string {
@@ -75,6 +91,11 @@ function summaryText(): string {
       <button type="button" :disabled="!!downloading" @click="download('xlsx')">{{ downloading === 'xlsx' ? '正在生成…' : '下载 Excel 报告' }}</button>
       <button type="button" :disabled="!!downloading" @click="download('md')">{{ downloading === 'md' ? '正在生成…' : '下载 Markdown 报告' }}</button>
     </div>
+    <div v-if="canDownloadCleaned" class="message attention-message review-download">
+      <strong>清洗已完成，请先人工审核图片列</strong>
+      <p>{{ result.assistant_message || '根据图片列判断是否为同类产品；相同类保留，不相关删除。' }}</p>
+      <button type="button" :disabled="!!downloading" @click="downloadCleaned">{{ downloading ? '正在下载…' : '下载清洗后的 Excel' }}</button>
+    </div>
     <p v-if="downloadError" class="form-error">{{ downloadError }}</p>
     <p v-if="job.status === 'running' || job.status === 'queued'" class="running-note">
       当前阶段：{{ job.stage }}。市场调研可能需要数分钟，可离开页面后从历史任务继续查看。
@@ -83,6 +104,17 @@ function summaryText(): string {
 
     <template v-if="job.result">
       <p v-if="summaryText()" class="executive-summary">{{ summaryText() }}</p>
+
+      <section v-if="statusAudit" class="status-audit-section">
+        <div class="status-audit-head">
+          <div><span>数据完整性审计</span><strong>{{ numberValue(statusAudit.expected_cells) }} 个预期单元格</strong></div>
+          <b :class="{ clean: Number(statusAudit.blank_cells) === 0 }">未解释空白 {{ numberValue(statusAudit.blank_cells) }}</b>
+        </div>
+        <div class="status-audit-grid">
+          <div><small>真实数据</small><strong>{{ numberValue(statusAudit.real_value_cells) }}</strong></div>
+          <div v-for="label in missingStatusLabels" :key="label"><small>{{ label }}</small><strong>{{ numberValue(statusAudit.status_counts?.[label]) }}</strong></div>
+        </div>
+      </section>
 
       <div v-if="needsInput.length" class="message attention-message">
         <strong>需要补充信息</strong>
