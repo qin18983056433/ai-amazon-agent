@@ -29,21 +29,22 @@ def _utcnow() -> datetime:
 
 
 def recover_incomplete_jobs() -> int:
-    """Requeue jobs whose in-process worker disappeared during an API restart."""
+    """Fail interrupted jobs without issuing a duplicate Hermes/MCP request."""
     db = SessionLocal()
-    job_ids: list[str] = []
+    interrupted_ids: list[str] = []
     try:
         jobs = db.query(MarketResearchJob).filter(
             MarketResearchJob.status.in_(RECOVERABLE_STATUSES)
         ).all()
         for job in jobs:
-            job.status = 'queued'
-            job.stage = 'recovery_queued'
-            job.error_message = None
-            job.finished_at = None
+            job.status = 'failed'
+            job.stage = 'interrupted'
+            job.progress_percent = 100
+            job.error_message = '服务重启，未完成的市场调研任务已停止且不会自动重新排队，请手动重试'
+            job.finished_at = _utcnow()
             db.add(job)
-            job_ids.append(job.id)
-        if job_ids:
+            interrupted_ids.append(job.id)
+        if interrupted_ids:
             db.commit()
     except Exception:
         db.rollback()
@@ -52,11 +53,13 @@ def recover_incomplete_jobs() -> int:
     finally:
         db.close()
 
-    for job_id in job_ids:
-        _executor.submit(run_job, job_id)
-    if job_ids:
-        logger.warning('Recovered %d incomplete market research job(s): %s', len(job_ids), ', '.join(job_ids))
-    return len(job_ids)
+    if interrupted_ids:
+        logger.warning(
+            'Stopped %d interrupted market research job(s) without requeue: %s',
+            len(interrupted_ids),
+            ', '.join(interrupted_ids),
+        )
+    return len(interrupted_ids)
 
 
 def _prompt_input_files(payload: dict[str, Any]) -> list[dict[str, Any]]:

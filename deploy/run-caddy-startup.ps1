@@ -11,4 +11,3 @@ if (-not (Test-Path -LiteralPath "$webRoot/index.html" -PathType Leaf)) {
 
 $env:AI_AMAZON_AGENT_WEB_ROOT = $webRoot
 & $caddy run --config $caddyfile --adapter caddyfile
-

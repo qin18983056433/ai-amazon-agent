@@ -34,6 +34,7 @@ def _call_chat_completion(
     messages: list[dict[str, str]],
     extra: dict | None = None,
     timeout_seconds: int | None = None,
+    retries: int = 2,
 ) -> dict[str, Any]:
     settings = get_settings()
     url = f"{settings.hermes_agent_base_url_stripped}/chat/completions"
@@ -45,7 +46,7 @@ def _call_chat_completion(
     if extra:
         payload.update(extra)
 
-    retries = 2
+    retries = max(0, retries)
     last_exc: Exception | None = None
     for attempt in range(retries + 1):
         try:
@@ -199,6 +200,10 @@ def call_hermes_agent_json(message: str, timeout_seconds: int | None = None) -> 
         ],
         extra={'temperature': 0, 'response_format': {'type': 'json_object'}},
         timeout_seconds=timeout_seconds,
+        # Structured jobs can invoke paid MCP/tools. A lost response does not
+        # prove that the upstream request was not accepted, so automatic retry
+        # could duplicate work. Let the job fail and require a manual retry.
+        retries=0,
     )
     raw = _extract_message_content(data)
     parsed = _parse_json_object(raw)

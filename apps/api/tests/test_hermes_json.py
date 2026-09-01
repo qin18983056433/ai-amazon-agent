@@ -28,6 +28,7 @@ class HermesJsonParsingTests(unittest.TestCase):
         extra = completion.call_args.kwargs['extra']
         self.assertEqual(extra['response_format'], {'type': 'json_object'})
         self.assertEqual(extra['temperature'], 0)
+        self.assertEqual(completion.call_args.kwargs['retries'], 0)
 
     @patch('app.integrations.hermes_agent._call_chat_completion')
     def test_invalid_content_raises_diagnostic_error(self, completion) -> None:

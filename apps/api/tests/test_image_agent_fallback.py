@@ -15,6 +15,12 @@ from app.integrations.image_agent import (
 
 
 class ImageAgentFallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        settings_patcher = patch('app.integrations.image_agent.get_settings')
+        settings = settings_patcher.start().return_value
+        settings.image_agent_api_key = 'test-only-key'
+        self.addCleanup(settings_patcher.stop)
+
     @patch('app.integrations.image_agent._generate_with_model')
     def test_primary_success_returns_without_fallback(self, generate) -> None:
         generate.return_value = (

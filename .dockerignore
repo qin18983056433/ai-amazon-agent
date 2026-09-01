@@ -14,4 +14,3 @@ apps/api/data
 deploy/linux/runtime
 deploy/linux/cloudflared
 *.log
-
