@@ -26,7 +26,11 @@ def _build_headers() -> dict[str, str]:
     return headers
 
 
-def _call_chat_completion(messages: list[dict[str, str]], extra: dict | None = None) -> dict[str, Any]:
+def _call_chat_completion(
+    messages: list[dict[str, str]],
+    extra: dict | None = None,
+    timeout_seconds: int | None = None,
+) -> dict[str, Any]:
     settings = get_settings()
     url = f"{settings.hermes_agent_base_url_stripped}/chat/completions"
     payload: dict[str, Any] = {
@@ -47,7 +51,7 @@ def _call_chat_completion(messages: list[dict[str, str]], extra: dict | None = N
                 headers=_build_headers(),
                 method='POST',
             )
-            with urlopen(request, timeout=settings.hermes_agent_timeout_seconds) as response:
+            with urlopen(request, timeout=timeout_seconds or settings.hermes_agent_timeout_seconds) as response:
                 return json.loads(response.read().decode('utf-8'))
         except HTTPError as exc:
             detail = exc.read().decode('utf-8', errors='ignore')
@@ -108,12 +112,13 @@ def repair_json(text: str) -> str:
     return cleaned
 
 
-def call_hermes_agent(message: str) -> str:
+def call_hermes_agent(message: str, timeout_seconds: int | None = None) -> str:
     data = _call_chat_completion(
         [
             {'role': 'system', 'content': '你是乐萍电商内部智能体，负责协助企业微信消息、运营任务和日常协作。'},
             {'role': 'user', 'content': message},
-        ]
+        ],
+        timeout_seconds=timeout_seconds,
     )
     return _extract_message_content(data)
 
@@ -135,8 +140,8 @@ def _extract_json_block(text: str) -> str:
     return text
 
 
-def call_hermes_agent_json(message: str) -> dict[str, Any]:
-    raw = call_hermes_agent(message)
+def call_hermes_agent_json(message: str, timeout_seconds: int | None = None) -> dict[str, Any]:
+    raw = call_hermes_agent(message, timeout_seconds=timeout_seconds)
     content = repair_json(_extract_json_block(raw))
     try:
         parsed = json.loads(content)

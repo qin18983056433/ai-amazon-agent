@@ -164,7 +164,13 @@ def _persist_images_with_retry(output_images: list[str], user_id: int) -> tuple[
     return persisted_output_images, storage_persisted, storage_retry_count, storage_error_message
 
 
-def generate_image_job(db: Session, current_user: User, payload: ImageJobCreate) -> ImageJob:
+def generate_image_job(
+    db: Session,
+    current_user: User,
+    payload: ImageJobCreate,
+    *,
+    existing_job: ImageJob | None = None,
+) -> ImageJob:
     reference_image_url = payload.images[0] if payload.images else None
     selected_model = (payload.model or 'gpt-image-2').strip() or 'gpt-image-2'
     try:
@@ -221,34 +227,32 @@ def generate_image_job(db: Session, current_user: User, payload: ImageJobCreate)
 
     model_used = str(parsed.get('model') or selected_model)
     fallback_used = model_used == 'gpt-image-2-dev'
-    task_id_primary = str(parsed.get('task_id_primary') or '') or None
+    task_id_primary = str(parsed.get('task_id_primary') or parsed.get('flux_job_id') or '') or None
     task_id_fallback = str(parsed.get('task_id_fallback') or '') or None
     if output_images and selected_model == 'gpt-image-2' and model_used == 'gpt-image-2':
         consume_gpt_image_2_quota(db, current_user)
 
-    job = ImageJob(
-        prompt=payload.prompt,
-        quality=payload.quality,
-        size=normalized_size,
-        n=payload.n,
-        input_images_json=json.dumps(payload.images, ensure_ascii=False),
-        output_images_json=json.dumps(output_images, ensure_ascii=False),
-        model_requested=selected_model,
-        model_used=model_used,
-        fallback_used=fallback_used,
-        storage_persisted=storage_persisted,
-        storage_retry_count=storage_retry_count,
-        storage_error_message=storage_error_message,
-        nas_archived=False,
-        nas_archive_status='pending',
-        nas_archive_retry_count=0,
-        status='completed' if output_images else 'failed',
-        task_id_primary=task_id_primary,
-        task_id_fallback=task_id_fallback,
-        error_message='' if output_images else str(parsed.get('error') or 'No images returned'),
-        folder_id=payload.folder_id,
-        created_by=current_user.id,
-    )
+    job = existing_job or ImageJob(created_by=current_user.id)
+    job.prompt = payload.prompt
+    job.quality = payload.quality
+    job.size = normalized_size
+    job.n = payload.n
+    job.input_images_json = json.dumps(payload.images, ensure_ascii=False)
+    job.output_images_json = json.dumps(output_images, ensure_ascii=False)
+    job.model_requested = selected_model
+    job.model_used = model_used
+    job.fallback_used = fallback_used
+    job.storage_persisted = storage_persisted
+    job.storage_retry_count = storage_retry_count
+    job.storage_error_message = storage_error_message
+    job.nas_archived = False
+    job.nas_archive_status = 'pending'
+    job.nas_archive_retry_count = 0
+    job.status = 'completed' if output_images else 'failed'
+    job.task_id_primary = task_id_primary or job.task_id_primary
+    job.task_id_fallback = task_id_fallback
+    job.error_message = '' if output_images else str(parsed.get('error') or 'No images returned')
+    job.folder_id = payload.folder_id
     db.add(job)
     db.commit()
     db.refresh(job)

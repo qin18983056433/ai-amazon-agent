@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any
+
+from app.core.config import get_settings
+from app.models.market_research import MarketResearchJob
+
+
+class ArtifactUnavailableError(RuntimeError):
+    pass
+
+
+def download_urls(job_id: str) -> dict[str, str]:
+    base = f'/api/v1/market-research/jobs/{job_id}/download'
+    return {'xlsx': f'{base}/xlsx', 'md': f'{base}/md'}
+
+
+def _manifest_items(result: dict[str, Any]) -> list[dict[str, Any]]:
+    # New Hermes responses can contain both fields: ``artifacts`` is the
+    # storage manifest, while ``artifact_manifest`` is a display-oriented
+    # compatibility list without COS object keys. Prefer storage records but
+    # retain the legacy list so old shared-directory jobs remain downloadable.
+    items: list[dict[str, Any]] = []
+    for field_name in ('artifacts', 'artifact_manifest'):
+        manifest = result.get(field_name)
+        if isinstance(manifest, list):
+            items.extend(item for item in manifest if isinstance(item, dict))
+    return items
+
+
+def cos_artifact(job: MarketResearchJob, format_name: str) -> dict[str, Any] | None:
+    if format_name not in {'xlsx', 'md'}:
+        raise ValueError('Unsupported market research artifact format')
+    result = job.result_json if isinstance(job.result_json, dict) else {}
+    expected_types = {'xlsx'} if format_name == 'xlsx' else {'md', 'markdown'}
+    for item in _manifest_items(result):
+        if str(item.get('type') or '').lower() not in expected_types:
+            continue
+        if str(item.get('storage') or '').lower() != 'cos':
+            continue
+        object_key = str(item.get('object_key') or '')
+        expected_key = f'market-research/{job.id}/reports/report.{format_name}'
+        if object_key != expected_key:
+            continue
+        if int(item.get('size_bytes') or 0) <= 0:
+            continue
+        expected_sha = str(item.get('sha256') or '').lower()
+        if len(expected_sha) != 64 or any(char not in '0123456789abcdef' for char in expected_sha):
+            continue
+        return item
+    return None
+
+
+def _verified_hermes_artifact(job: MarketResearchJob, format_name: str) -> Path | None:
+    result = job.result_json if isinstance(job.result_json, dict) else {}
+    expected_types = {'xlsx'} if format_name == 'xlsx' else {'md', 'markdown'}
+    settings = get_settings()
+    remote_root = settings.market_research_hermes_artifact_dir.rstrip('/\\')
+    mirror_root = settings.market_research_artifact_mirror_dir.strip()
+
+    for item in _manifest_items(result):
+        if str(item.get('type') or '').lower() not in expected_types:
+            continue
+        raw_path = str(item.get('local_path') or '')
+        if not raw_path:
+            continue
+
+        candidate: Path | None = None
+        direct = Path(raw_path)
+        if direct.is_file() and remote_root:
+            allowed_root = Path(remote_root).expanduser().resolve()
+            resolved = direct.resolve()
+            if resolved == allowed_root or allowed_root in resolved.parents:
+                candidate = resolved
+        elif mirror_root and remote_root:
+            normalized = raw_path.replace('\\', '/')
+            normalized_root = remote_root.replace('\\', '/')
+            if normalized == normalized_root or normalized.startswith(normalized_root + '/'):
+                relative = normalized[len(normalized_root):].lstrip('/')
+                mirror = Path(mirror_root).expanduser().resolve()
+                mapped = (mirror / Path(relative)).resolve()
+                if (mapped == mirror or mirror in mapped.parents) and mapped.is_file():
+                    candidate = mapped
+
+        if candidate is None:
+            continue
+        size = candidate.stat().st_size
+        if item.get('size_bytes') is not None and int(item['size_bytes']) != size:
+            continue
+        expected_sha = str(item.get('sha256') or '').lower()
+        if expected_sha and hashlib.sha256(candidate.read_bytes()).hexdigest() != expected_sha:
+            continue
+        return candidate
+    return None
+
+
+def ensure_artifact(job: MarketResearchJob, format_name: str) -> Path:
+    if format_name not in {'xlsx', 'md'}:
+        raise ValueError('Unsupported market research artifact format')
+    if not isinstance(job.result_json, dict) or not job.result_json:
+        raise ArtifactUnavailableError('调研结果尚未生成，无法下载报告。')
+
+    path = _verified_hermes_artifact(job, format_name)
+    if path is not None:
+        return path
+
+    if _manifest_items(job.result_json):
+        raise ArtifactUnavailableError(
+            'Hermes 已生成报告，但 FastAPI 无法读取远端产物。请配置 MARKET_RESEARCH_ARTIFACT_MIRROR_DIR，'
+            '将 /home/leping/.hermes/artifacts 映射为后端可读的共享目录。系统不会用 JSON 或占位内容生成兜底报告。'
+        )
+    raise ArtifactUnavailableError('Hermes 本次结果没有返回 artifact_manifest，请修复对应 Skill 后重新运行调研任务。')

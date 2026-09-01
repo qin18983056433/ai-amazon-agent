@@ -94,8 +94,8 @@ export async function listImageJobs(folderId?: number | null): Promise<ImageJob[
   return requestJson<ImageJob[]>(`/api/v1/image-workspace/jobs${suffix}`)
 }
 
-export async function getImageJob(id: number): Promise<ImageJob> {
-  return requestJson<ImageJob>(`/api/v1/image-workspace/jobs/${id}`)
+export async function getImageJob(id: number, signal?: AbortSignal): Promise<ImageJob> {
+  return requestJson<ImageJob>(`/api/v1/image-workspace/jobs/${id}`, { signal })
 }
 
 export async function createImageJob(payload: {

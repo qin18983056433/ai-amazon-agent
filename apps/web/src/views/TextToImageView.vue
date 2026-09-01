@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import * as XLSX from 'xlsx'
 import { RouterLink } from 'vue-router'
-import { cancelFluxJob, createImageJob } from '../api/imageWorkspace'
+import { cancelFluxJob, createImageJob, getImageJob, type ImageJob } from '../api/imageWorkspace'
 import { fetchImageQuota } from '../api/imageQuota'
 import { uploadReferenceImages } from '../api/image'
 import {
@@ -273,7 +273,7 @@ async function submitJob() {
     } else {
       fluxJobId.value = ''
     }
-    const job = await createImageJob({
+    let job = await createImageJob({
       prompt: prompt.value.trim(),
       images: uploadedImages.value,
       quality: selectedModel.value === 'FLUX2' ? 'auto' : quality.value.trim() || 'auto',
@@ -283,6 +283,9 @@ async function submitJob() {
       n: requestedCount,
       folder_id: null,
     }, controller?.signal)
+    if (selectedModel.value === 'FLUX2') {
+      job = await waitForFluxJob(job, controller?.signal)
+    }
     resultImages.value = job.output_images
     resultCountInfo.value = `请求 ${requestedCount} 张，实际返回 ${job.output_images.length} 张；使用模型：${job.model_used}`
     if (job.model_used === 'gpt-image-2' && !quotaUnlimited.value && quotaRemaining.value !== null) {
@@ -305,6 +308,35 @@ async function submitJob() {
     loading.value = false
     fluxJobId.value = ''
   }
+}
+
+function waitForPollDelay(signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const onAbort = () => {
+      window.clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, 2500)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function waitForFluxJob(initialJob: ImageJob, signal?: AbortSignal): Promise<ImageJob> {
+  let job = initialJob
+  while (['queued', 'running', 'cancelling'].includes(job.status)) {
+    await waitForPollDelay(signal)
+    job = await getImageJob(job.id, signal)
+  }
+  if (job.status === 'cancelled') throw new Error('cancelled')
+  if (job.status !== 'completed') throw new Error(job.error_message || 'FLUX2 生成失败')
+  return job
 }
 
 async function stopFluxGeneration() {
@@ -877,6 +909,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (queuePollTimer.value) window.clearInterval(queuePollTimer.value)
+  activeFluxController?.abort()
 })
 </script>
 
@@ -1071,7 +1104,7 @@ onUnmounted(() => {
         </div>
 
         <div class="notice-card queue-import-hint-card">
-          <p class="notice-text">如需导入参考图，请先通过图片上传服务 <a href="http://192.168.10.12:8899/" target="_blank" rel="noreferrer">http://192.168.10.12:8899/</a> 获取公网 URL，再填写到模板的 images 列中。</p>
+          <p class="notice-text">如需导入参考图，请先使用上方“上传公共参考图”获取图片 URL，再填写到模板的 images 列中。</p>
           <p class="notice-text">建议先点击“下载导入模板”，按模板填写提示词、参考图 URL 和参数内容，再上传 Excel / CSV。</p>
         </div>
 

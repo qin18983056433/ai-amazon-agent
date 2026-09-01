@@ -44,6 +44,9 @@ View 页面
 | `/` | `HomeView.vue` | 首页 / 工作台入口 |
 | `/login` | `LoginView.vue` | 登录 / 注册 / 重置密码 |
 | `/workspace` | `WorkspaceView.vue` | 工作台导航页 |
+| `/workspace/market-research` | `MarketResearchView.vue` | 市场调研分流页 |
+| `/workspace/market-research/operations` | `MarketOperationsResearchView.vue` | 运营市场调研工作区 |
+| `/workspace/market-research/product-selection` | `MarketProductSelectionView.vue` | 选品市场调研工作区 |
 | `/workspace/daily-report` | `DailyReportView.vue` | 日报 / 半月报中心 |
 | `/workspace/review-insights` | `ReviewInsightsView.vue` | 评论洞察页 |
 | `/workspace/text-to-image` | `TextToImageView.vue` | 文生图工作区 |
@@ -143,6 +146,54 @@ View 页面
 **备注**
 
 - 更偏导航聚合页，如后续增加卡片统计，再补接口映射。
+
+---
+
+## 3.3.1 市场调研工作区
+
+**页面作用**
+
+- `MarketResearchView.vue` 负责在“市场调研-运营”和“市场调研-选品”之间分流。
+- `MarketOperationsResearchView.vue` 创建多站点运营调研任务并轮询结果。
+- `MarketProductSelectionView.vue` 创建单站点选品分析任务并轮询结果。
+
+**前端 API**
+
+- `src/api/marketResearch.ts`
+
+**对应后端接口**
+
+| HTTP | 后端接口 | 作用 | 后端模块 |
+|---|---|---|---|
+| `POST` | `/api/v1/market-research/uploads` | 上传并校验市场原始数据，返回当前用户可用的 `file_id` | `market_research.py` |
+| `POST` | `/api/v1/market-research/operations/jobs` | 创建运营调研任务 | `market_research.py` |
+| `POST` | `/api/v1/market-research/product-selection/jobs` | 创建选品调研任务 | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs/{job_id}` | 查询本人任务状态与结果 | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs` | 查询本人任务历史 | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs/{job_id}/download/xlsx` | 下载 Excel 调研报告 | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs/{job_id}/download/md` | 下载 Markdown 调研报告 | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs/{job_id}/download-link/{format}` | 校验任务归属后签发一次性 COS 下载地址 | `market_research.py` |
+
+**调用链路**
+
+```text
+页面 -> marketResearch.ts -> 上传原始数据（可选）-> market_research endpoint
+  -> market_research_service.py -> 私有 COS 临时 GET/PUT 签名 -> Hermes Agent
+    -> market-operations-research / market-analysis skill
+      -> SellerSprite / Xiyou MCP
+      -> 中文 xlsx/md 上传到私有 COS
+  -> COS 实物大小与 SHA-256 验证 -> 完成任务 -> 鉴权下载
+```
+
+**备注**
+
+- 接口先返回 `202 Accepted`，耗时调研在后端线程池执行，前端按任务 ID 轮询。
+- 每个用户只能读取自己创建的任务。
+- 调研任务单次 Hermes 超时由 `MARKET_RESEARCH_TIMEOUT_SECONDS` 控制。
+- 上传仅接受 `.xlsx/.csv`，单文件不超过 20MB、单任务最多 5 个；后端校验文件头、宏、外链、公式和 SHA-256，前端不接触服务器路径。
+- COS 链路受 `MARKET_RESEARCH_COS_ENABLED` 控制，默认关闭；Hermes Skill 和私有 Bucket 部署完成后才开启。
+- 下载接口先校验任务归属，再签发短期 COS GET URL；数据库不保存签名 URL。
+- 完成或部分完成的任务支持 `.xlsx` 与 `.md` 下载，且只返回通过大小和 SHA-256 校验的 Hermes 原始报告。共享产物未映射时返回明确错误，不再生成包含 JSON 或占位内容的兜底报告。
 
 ---
 
@@ -636,6 +687,7 @@ View 页面
 | `src/api/templateManagement.ts` | `/api/v1/template-management/*` | `template_management.py` |
 | `src/api/adminUsers.ts` | `/api/v1/admin/users*` | `admin_users.py` |
 | `src/api/video.ts` | `/api/v1/video/*` | `video.py` |
+| `src/api/marketResearch.ts` | `/api/v1/market-research/*` | `market_research.py` |
 
 ---
 

@@ -1,0 +1,124 @@
+name: ai-amazon-agent
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: 20m
+    max-file: "5"
+
+services:
+  postgres:
+    image: ${DOCKER_REGISTRY:-docker.m.daocloud.io}/library/postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-amazon_agent}
+    volumes:
+      - postgres-data-v18:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - backend
+    logging: *default-logging
+
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/linux/api.Dockerfile
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-amazon_agent}
+      CORS_ORIGINS: https://agent.csleping.com,http://127.0.0.1:18080
+      MARKET_RESEARCH_ARTIFACT_DIR: /app/data/market-research
+      MARKET_RESEARCH_UPLOAD_DIR: /app/data/market-research/uploads
+      NAS_ARCHIVE_ROOT_PATH: /data/nas
+    volumes:
+      - ./runtime/api-data:/app/data
+      - ${NAS_HOST_PATH:-./runtime/nas-placeholder}:/data/nas
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    depends_on:
+      postgres:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5)"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 30s
+    networks:
+      - backend
+      - edge
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: deploy/linux/gateway.Dockerfile
+    restart: unless-stopped
+    init: true
+    ports:
+      - 127.0.0.1:18080:8080
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    depends_on:
+      api:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 20s
+    networks:
+      - backend
+      - edge
+    read_only: true
+    tmpfs:
+      - /data
+      - /config
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+  cloudflared:
+    image: ${DOCKER_REGISTRY:-docker.m.daocloud.io}/cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "run"]
+    volumes:
+      - ./cloudflared:/etc/cloudflared:ro
+    depends_on:
+      gateway:
+        condition: service_healthy
+        restart: true
+    networks:
+      - edge
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+networks:
+  backend:
+    internal: true
+  edge: {}
+
+volumes:
+  postgres-data-v18: {}

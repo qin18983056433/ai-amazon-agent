@@ -23,15 +23,22 @@ class ListingGenerateRequest(BaseModel):
     review_analysis: dict | None = None
     rufus_analysis: dict | None = None
     keyword_analysis: dict | None = None
+    market_analysis: dict | None = None
 
 
 class ListingResult(BaseModel):
+    schema_version: str | None = None
     title: str
     bullet_points: list[str]
     description: str
     search_terms: str
     used_keywords: list[str]
     aplus_content: dict | None = None
+    product_selling_points: list[dict] = Field(default_factory=list)
+    image_prompts: dict | None = None
+    aplus_video: dict | None = None
+    decision_rationale: list[dict] = Field(default_factory=list)
+    evidence_index: list[dict] = Field(default_factory=list)
 
 
 class ListingGenerateResponse(BaseModel):

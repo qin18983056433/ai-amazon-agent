@@ -33,6 +33,8 @@ const router = createRouter({
     { path: '/workspace/video-generation/minimax-h3', name: 'workspace-video-generation-minimax-h3', component: () => import('../views/MiniMaxH3VideoView.vue') },
     { path: '/workspace/ad-optimizer', name: 'workspace-ad-optimizer', component: AdOptimizerView },
     { path: '/workspace/market-research', name: 'workspace-market-research', component: () => import('../views/MarketResearchView.vue') },
+    { path: '/workspace/market-research/operations', name: 'workspace-market-research-operations', component: () => import('../views/MarketOperationsResearchView.vue') },
+    { path: '/workspace/market-research/product-selection', name: 'workspace-market-research-product-selection', component: () => import('../views/MarketProductSelectionView.vue') },
     { path: '/workspace/financial-analysis', name: 'workspace-financial-analysis', component: () => import('../views/FinancialAnalysisView.vue') },
     { path: '/agent', name: 'agent', component: AgentView },
     { path: '/listing', name: 'listing', component: ListingView },

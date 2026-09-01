@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
   analyzeKeywordFile,
@@ -18,6 +18,15 @@ import {
   type RufusAnalysisResult,
   type ListingWorkflowDetailResponse,
 } from '../api/listing'
+import {
+  createOperationsResearch,
+  getMarketResearchJob,
+  type MarketResearchJob,
+} from '../api/marketResearch'
+
+type PanelName = 'basic' | 'review' | 'rufus' | 'keywords' | 'market' | 'listing'
+type StepStatus = 'pending' | 'running' | 'success' | 'failed'
+type MarketStepStatus = StepStatus | 'partial' | 'needs_input'
 
 const STORAGE_KEY = 'listing_workbench_draft_v1'
 const WORKFLOW_KEY = 'listing_workflow_id_v1'
@@ -42,24 +51,31 @@ const keywordUniqueCount = ref(0)
 const reviewAnalysis = ref<ReviewAnalysisResult | null>(null)
 const keywordAnalysis = ref<KeywordFilterResult | null>(null)
 const rufusAnalysis = ref<RufusAnalysisResult | null>(null)
+const marketAnalysis = ref<Record<string, any> | null>(null)
+const marketJob = ref<MarketResearchJob | null>(null)
+const selectedMarketCategoryId = ref('')
+const restoredMarketJobId = ref('')
 const result = ref<ListingResult | null>(null)
 const workflowId = ref<number | null>(null)
 const loading = ref(false)
 const error = ref('')
 const message = ref('')
 const requestStage = ref('')
-const activePanel = ref<'basic' | 'review' | 'rufus' | 'keywords' | 'listing'>('basic')
+const activePanel = ref<PanelName>('basic')
 const reviewDone = ref(false)
 const rufusDone = ref(false)
 const keywordDone = ref(false)
+const marketDone = ref(false)
 const listingDone = ref(false)
-const reviewStepStatus = ref<'pending' | 'running' | 'success' | 'failed'>('pending')
-const rufusStepStatus = ref<'pending' | 'running' | 'success' | 'failed'>('pending')
-const keywordStepStatus = ref<'pending' | 'running' | 'success' | 'failed'>('pending')
-const listingStepStatus = ref<'pending' | 'running' | 'success' | 'failed'>('pending')
+const reviewStepStatus = ref<StepStatus>('pending')
+const rufusStepStatus = ref<StepStatus>('pending')
+const keywordStepStatus = ref<StepStatus>('pending')
+const marketStepStatus = ref<MarketStepStatus>('pending')
+const listingStepStatus = ref<StepStatus>('pending')
 const reviewStepError = ref('')
 const rufusStepError = ref('')
 const keywordStepError = ref('')
+const marketStepError = ref('')
 const listingStepError = ref('')
 const copied = ref('')
 const copiedField = ref('')
@@ -68,6 +84,7 @@ const toastVisible = ref(false)
 const toastType = ref<'success' | 'error'>('success')
 const toastTimer = ref<number | null>(null)
 const manualQuestions = ref<string[]>([])
+let marketPollTimer: ReturnType<typeof setInterval> | null = null
 const reviewFileFormat = computed(() => {
   if (!reviewFile.value) return ''
   const name = reviewFile.value.name.toLowerCase()
@@ -92,7 +109,8 @@ const canRunReview = computed(() => (!!asin.value.trim() || !!reviewFile.value) 
 const canRunRufus = computed(() => !!reviewAnalysis.value && !loading.value)
 const canRunKeywords = computed(() => !!keywordFile.value && !!reviewAnalysis.value && !!rufusAnalysis.value && !loading.value)
 const canRunBasic = computed(() => !!productName.value.trim() && !!asin.value.trim() && !!material.value.trim() && !loading.value)
-const canGenerate = computed(() => (reviewStepStatus.value === 'success' || !!reviewAnalysis.value) && (rufusStepStatus.value === 'success' || !!rufusAnalysis.value) && (keywordStepStatus.value === 'success' || !!keywordAnalysis.value) && !loading.value)
+const canRunMarket = computed(() => !!keywordAnalysis.value && marketStepStatus.value !== 'running' && !loading.value)
+const canGenerate = computed(() => (reviewStepStatus.value === 'success' || !!reviewAnalysis.value) && (rufusStepStatus.value === 'success' || !!rufusAnalysis.value) && (keywordStepStatus.value === 'success' || !!keywordAnalysis.value) && marketDone.value && !!marketAnalysis.value && !loading.value)
 const basicMissingFields = computed(() => {
   const missing: string[] = []
   if (!productName.value.trim()) missing.push('产品名称')
@@ -134,7 +152,16 @@ const placementStrategy = computed(() => keywordAnalysis.value?.placement_strate
 const reviewKeywords = computed(() => reviewAnalysis.value?.positive_top5?.slice(0, 10)?.map((item) => String(item.word ?? item.keywords?.[0] ?? '')).filter(Boolean) ?? [])
 const displayKeywords = computed(() => keywordAnalysis.value?.core_keywords?.map((item) => item.keyword).filter(Boolean) ?? [])
 const productInfoDone = computed(() => !!productName.value.trim() && !!asin.value.trim())
-const progressPercent = computed(() => [productInfoDone.value, reviewDone.value, rufusDone.value, keywordDone.value, listingDone.value].filter(Boolean).length / 5 * 100)
+const progressPercent = computed(() => [productInfoDone.value, reviewDone.value, rufusDone.value, keywordDone.value, marketDone.value, listingDone.value].filter(Boolean).length / 6 * 100)
+const marketNeedsInput = computed(() => {
+  const items = marketJob.value?.result?.needs_input
+  return Array.isArray(items) ? items : []
+})
+const marketCategoryCandidates = computed(() => marketNeedsInput.value.flatMap((item: any) => Array.isArray(item?.candidates) ? item.candidates : []))
+const marketConclusions = computed(() => Array.isArray(marketAnalysis.value?.conclusions) ? marketAnalysis.value?.conclusions : [])
+const mainImagePrompt = computed(() => result.value?.image_prompts?.main_image)
+const secondaryImagePrompts = computed(() => result.value?.image_prompts?.secondary_images ?? [])
+const videoScenes = computed(() => result.value?.aplus_video?.scenes ?? [])
 const currentStageLabel = computed(() => {
   if (requestStage.value) return requestStage.value
   if (loading.value) return '处理中'
@@ -144,10 +171,12 @@ const lockedPanel = computed(() => {
   if (activePanel.value === 'basic') return 'review'
   if (activePanel.value === 'review') return 'rufus'
   if (activePanel.value === 'rufus') return 'keywords'
+  if (activePanel.value === 'keywords') return 'market'
+  if (activePanel.value === 'market') return 'listing'
   return 'listing'
 })
 
-function goToPanel(panel: 'basic' | 'review' | 'rufus' | 'keywords' | 'listing') {
+function goToPanel(panel: PanelName) {
   activePanel.value = panel
   error.value = ''
   message.value = ''
@@ -189,6 +218,83 @@ async function syncWorkflowStep(stepName: string, status: string, input_json?: R
   }
 }
 
+function stopMarketPolling() {
+  if (marketPollTimer) clearInterval(marketPollTimer)
+  marketPollTimer = null
+}
+
+async function applyMarketJob(job: MarketResearchJob) {
+  marketJob.value = job
+  if (job.status === 'completed' || job.status === 'partial') {
+    stopMarketPolling()
+    marketAnalysis.value = job.result
+    marketDone.value = true
+    marketStepStatus.value = job.status === 'partial' ? 'partial' : 'success'
+    marketStepError.value = ''
+    await syncWorkflowStep('market', 'success', null, {
+      market_research_job_id: job.id,
+      market_status: job.status,
+    }, null)
+    goToPanel('listing')
+    endRequest(job.status === 'partial' ? '市场分析部分完成，已保留数据限制，可以继续生成 Listing。' : '市场分析已完成，可以生成 Listing。')
+    return
+  }
+  if (job.status === 'needs_input') {
+    stopMarketPolling()
+    marketStepStatus.value = 'needs_input'
+    marketDone.value = false
+    await syncWorkflowStep('market', 'needs_input', null, {
+      market_research_job_id: job.id,
+      market_status: job.status,
+    }, null)
+    endRequest('市场分析需要确认类目，请选择后重新运行。')
+    return
+  }
+  if (job.status === 'failed') {
+    stopMarketPolling()
+    marketStepStatus.value = 'failed'
+    marketDone.value = false
+    marketStepError.value = job.error_message || '市场分析失败'
+    await syncWorkflowStep('market', 'failed', null, {
+      market_research_job_id: job.id,
+      market_status: job.status,
+    }, marketStepError.value)
+    loading.value = false
+    requestStage.value = ''
+    return
+  }
+  marketStepStatus.value = 'running'
+  requestStage.value = `市场分析进行中：${job.stage || job.status}`
+}
+
+async function refreshMarketJob() {
+  if (!marketJob.value?.id) return
+  try {
+    await applyMarketJob(await getMarketResearchJob(marketJob.value.id))
+  } catch (e) {
+    marketStepError.value = e instanceof Error ? e.message : '市场任务状态获取失败'
+  }
+}
+
+function startMarketPolling() {
+  stopMarketPolling()
+  marketPollTimer = setInterval(() => void refreshMarketJob(), 5000)
+}
+
+async function restoreMarketJob(jobId: string) {
+  try {
+    const job = await getMarketResearchJob(jobId)
+    await applyMarketJob(job)
+    if (job.status === 'queued' || job.status === 'running') {
+      loading.value = true
+      startMarketPolling()
+    }
+  } catch (e) {
+    marketStepError.value = e instanceof Error ? e.message : '市场任务恢复失败'
+    marketStepStatus.value = 'failed'
+  }
+}
+
 async function loadWorkflowFromStorage() {
   if (typeof window === 'undefined') return
   const savedWorkflowId = Number(window.localStorage.getItem(WORKFLOW_KEY) || 0)
@@ -197,6 +303,7 @@ async function loadWorkflowFromStorage() {
   try {
     const detail = await getListingWorkflow(savedWorkflowId)
     applyWorkflowDetail(detail)
+    if (restoredMarketJobId.value) await restoreMarketJob(restoredMarketJobId.value)
   } catch {
     window.localStorage.removeItem(WORKFLOW_KEY)
     workflowId.value = null
@@ -231,6 +338,7 @@ async function ensureWorkflowExists() {
 }
 
 function applyWorkflowDetail(detail: ListingWorkflowDetailResponse) {
+  restoredMarketJobId.value = ''
   workflowId.value = detail.id
   asin.value = detail.asin ?? asin.value
   productName.value = detail.product_name ?? productName.value
@@ -244,18 +352,21 @@ function applyWorkflowDetail(detail: ListingWorkflowDetailResponse) {
   reviewDone.value = false
   rufusDone.value = false
   keywordDone.value = false
+  marketDone.value = false
   listingDone.value = false
   reviewStepStatus.value = 'pending'
   rufusStepStatus.value = 'pending'
   keywordStepStatus.value = 'pending'
+  marketStepStatus.value = 'pending'
   listingStepStatus.value = 'pending'
   reviewStepError.value = ''
   rufusStepError.value = ''
   keywordStepError.value = ''
+  marketStepError.value = ''
   listingStepError.value = ''
 
   let latestPanel: typeof activePanel.value = 'basic'
-  const panelOrder = { basic: 0, review: 1, rufus: 2, keywords: 3, listing: 4 } as const
+  const panelOrder = { basic: 0, review: 1, rufus: 2, keywords: 3, market: 4, listing: 5 } as const
   const advancePanel = (panel: typeof activePanel.value) => {
     if (panelOrder[panel] > panelOrder[latestPanel]) latestPanel = panel
   }
@@ -289,6 +400,16 @@ function applyWorkflowDetail(detail: ListingWorkflowDetailResponse) {
         advancePanel('keywords')
       }
     }
+    if (step.step_name === 'market') {
+      marketStepStatus.value = (step.status as MarketStepStatus) || 'pending'
+      marketStepError.value = step.error_message ?? ''
+      const jobId = String(step.output_json?.market_research_job_id || '')
+      if (step.status === 'success') {
+        marketDone.value = true
+      }
+      if (jobId) restoredMarketJobId.value = jobId
+      advancePanel('market')
+    }
     if (step.step_name === 'listing') {
       listingStepStatus.value = (step.status as typeof listingStepStatus.value) || (isSuccess ? 'success' : 'pending')
       listingStepError.value = step.error_message ?? ''
@@ -307,28 +428,32 @@ function addQuestion() {
   manualQuestions.value.push('')
 }
 
-function stepStatusText(status: 'pending' | 'running' | 'success' | 'failed') {
+function stepStatusText(status: MarketStepStatus) {
   if (status === 'running') return '进行中'
   if (status === 'success') return '已完成'
   if (status === 'failed') return '失败，可重试'
+  if (status === 'partial') return '部分完成，可继续'
+  if (status === 'needs_input') return '需要确认类目'
   return '待开始'
 }
 
-function isStepFailed(status: 'pending' | 'running' | 'success' | 'failed') {
+function isStepFailed(status: MarketStepStatus) {
   return status === 'failed'
 }
 
-async function retryStep(step: 'review' | 'rufus' | 'keywords' | 'listing') {
+async function retryStep(step: 'review' | 'rufus' | 'keywords' | 'market' | 'listing') {
   if (step === 'review') return runReviewAnalysis()
   if (step === 'rufus') return runRufusAnalysis()
   if (step === 'keywords') return runKeywordAnalysis()
+  if (step === 'market') return runMarketAnalysis()
   return submit()
 }
 
-function getStepError(step: 'review' | 'rufus' | 'keywords' | 'listing') {
+function getStepError(step: 'review' | 'rufus' | 'keywords' | 'market' | 'listing') {
   if (step === 'review') return reviewStepError.value
   if (step === 'rufus') return rufusStepError.value
   if (step === 'keywords') return keywordStepError.value
+  if (step === 'market') return marketStepError.value
   return listingStepError.value
 }
 
@@ -357,10 +482,13 @@ function persistDraft() {
     reviewAnalysis: reviewAnalysis.value,
     keywordAnalysis: keywordAnalysis.value,
     rufusAnalysis: rufusAnalysis.value,
+    marketAnalysis: marketAnalysis.value,
+    marketJob: marketJob.value,
     result: result.value,
     reviewDone: reviewDone.value,
     rufusDone: rufusDone.value,
     keywordDone: keywordDone.value,
+    marketDone: marketDone.value,
     listingDone: listingDone.value,
     activePanel: activePanel.value,
     manualQuestions: manualQuestions.value,
@@ -397,10 +525,13 @@ function restoreDraft() {
     reviewAnalysis.value = parsed.reviewAnalysis ?? null
     keywordAnalysis.value = parsed.keywordAnalysis ?? null
     rufusAnalysis.value = parsed.rufusAnalysis ?? null
+    marketAnalysis.value = parsed.marketAnalysis ?? null
+    marketJob.value = parsed.marketJob ?? null
     result.value = parsed.result ?? null
     reviewDone.value = !!parsed.reviewDone
     rufusDone.value = !!parsed.rufusDone
     keywordDone.value = !!parsed.keywordDone
+    marketDone.value = !!parsed.marketDone
     listingDone.value = !!parsed.listingDone
     activePanel.value = parsed.activePanel ?? 'basic'
     manualQuestions.value = Array.isArray(parsed.manualQuestions) ? parsed.manualQuestions : []
@@ -417,7 +548,7 @@ function clearDraft() {
 }
 
 watch(
-  [asin, competitorAsins, productName, market, brand, category, material, dimensions, featuresText, scenesText, reviewText, reviewRawCount, reviewUniqueCount, keywordRawCount, keywordUniqueCount, reviewAnalysis, keywordAnalysis, rufusAnalysis, result, reviewDone, rufusDone, keywordDone, listingDone, activePanel, manualQuestions],
+  [asin, competitorAsins, productName, market, brand, category, material, dimensions, featuresText, scenesText, reviewText, reviewRawCount, reviewUniqueCount, keywordRawCount, keywordUniqueCount, reviewAnalysis, keywordAnalysis, rufusAnalysis, marketAnalysis, marketJob, result, reviewDone, rufusDone, keywordDone, marketDone, listingDone, activePanel, manualQuestions],
   persistDraft,
   { deep: true }
 )
@@ -426,10 +557,14 @@ onMounted(async () => {
   restoreDraft()
   try {
     await loadWorkflowFromStorage()
+    if (!restoredMarketJobId.value && marketJob.value?.id && (marketJob.value.status === 'queued' || marketJob.value.status === 'running')) {
+      await restoreMarketJob(marketJob.value.id)
+    }
   } catch (e) {
     error.value = e instanceof Error ? e.message : '工作流恢复失败'
   }
 })
+onUnmounted(stopMarketPolling)
 
 function showToast(text: string, type: 'success' | 'error' = 'success') {
   toastMessage.value = text
@@ -501,6 +636,10 @@ function resetListingFlow() {
   reviewAnalysis.value = null
   keywordAnalysis.value = null
   rufusAnalysis.value = null
+  marketAnalysis.value = null
+  marketJob.value = null
+  selectedMarketCategoryId.value = ''
+  restoredMarketJobId.value = ''
   result.value = null
   workflowId.value = null
   loading.value = false
@@ -511,26 +650,41 @@ function resetListingFlow() {
   reviewDone.value = false
   rufusDone.value = false
   keywordDone.value = false
+  marketDone.value = false
   listingDone.value = false
   reviewStepStatus.value = 'pending'
   rufusStepStatus.value = 'pending'
   keywordStepStatus.value = 'pending'
+  marketStepStatus.value = 'pending'
   listingStepStatus.value = 'pending'
   reviewStepError.value = ''
   rufusStepError.value = ''
   keywordStepError.value = ''
+  marketStepError.value = ''
   listingStepError.value = ''
   manualQuestions.value = []
+  stopMarketPolling()
 }
 
 async function copyAllListing() {
   if (!result.value) return
+  const sellingPoints = (result.value.product_selling_points ?? []).flatMap((item) => [
+    `${item.title || item.id || '卖点'}: ${item.claim || ''}`,
+    item.proof ? `Evidence: ${item.proof}` : '',
+  ]).filter(Boolean)
+  const imagePrompts = [mainImagePrompt.value, ...secondaryImagePrompts.value]
+    .filter(Boolean)
+    .map((item, index) => `${index === 0 ? 'Main Image' : `Secondary Image ${index}`} Prompt: ${item?.prompt || ''}`)
+  const videoPrompt = result.value.aplus_video?.generation_prompt ? [`A+ Video Prompt: ${result.value.aplus_video.generation_prompt}`] : []
   const text = [
     `Title: ${result.value.title}`,
     'Bullet Points:',
     ...result.value.bullet_points.map((item) => `- ${item}`),
     `Description: ${result.value.description}`,
     `Search Terms: ${result.value.search_terms}`,
+    ...(sellingPoints.length ? ['', 'Product Selling Points:', ...sellingPoints] : []),
+    ...(imagePrompts.length ? ['', 'Image Prompts:', ...imagePrompts] : []),
+    ...videoPrompt,
   ].join('\n')
   await copyText(text, '完整 Listing')
 }
@@ -621,7 +775,7 @@ async function runReviewAnalysis() {
     reviewStepError.value = ''
     reviewDone.value = true
     goToPanel('rufus')
-    endRequest('评论分析已完成，Rufus 已可用。')
+    endRequest('评论分析已完成，Alexa 洞察已可用。')
   } catch (e) {
     const detail = e instanceof Error ? e.message : '评论分析失败'
     await syncWorkflowStep('review', 'failed', input_json, null, detail)
@@ -633,7 +787,7 @@ async function runReviewAnalysis() {
 
 async function runRufusAnalysis() {
   if (!canRunRufus.value) return
-  beginRequest('正在请求 Rufus 分析…')
+  beginRequest('正在请求 Alexa 洞察…')
   const input_json = {
     product_info: {
       asin: asin.value.trim(),
@@ -655,9 +809,9 @@ async function runRufusAnalysis() {
     await syncWorkflowStep('rufus', 'success', input_json, rufusAnalysis.value as Record<string, unknown>, null)
     rufusDone.value = true
     goToPanel('keywords')
-    endRequest('Rufus 分析已完成，关键词步骤已可用。')
+    endRequest('Alexa 洞察已完成，关键词步骤已可用。')
   } catch (e) {
-    const detail = e instanceof Error ? e.message : 'Rufus 分析失败'
+    const detail = e instanceof Error ? e.message : 'Alexa 洞察失败'
     await syncWorkflowStep('rufus', 'failed', input_json, null, detail)
     error.value = detail
     loading.value = false
@@ -719,9 +873,10 @@ async function runKeywordAnalysis() {
     keywordStepStatus.value = 'success'
     keywordStepError.value = ''
     keywordDone.value = true
+    marketStepStatus.value = 'pending'
     listingStepStatus.value = 'pending'
-    goToPanel('listing')
-    endRequest('关键词筛选已完成，Listing 已可用。')
+    goToPanel('market')
+    endRequest('关键词筛选已完成，市场分析已可用。')
   } catch (e) {
     const detail = e instanceof Error ? e.message : '关键词筛选失败'
     await syncWorkflowStep('keywords', 'failed', input_json, null, detail)
@@ -731,9 +886,58 @@ async function runKeywordAnalysis() {
   }
 }
 
+async function runMarketAnalysis() {
+  if (!canRunMarket.value) return
+  beginRequest('正在创建市场分析任务…')
+  await ensureWorkflowExists()
+  const marketCode = (market.value.trim() || 'US').toUpperCase()
+  const coreKeywords = keywordAnalysis.value?.core_keywords.map((item) => item.keyword).filter(Boolean) ?? []
+  const categoryIds = selectedMarketCategoryId.value ? { [marketCode]: selectedMarketCategoryId.value } : {}
+  const keywords = Array.from(new Set([category.value.trim(), ...coreKeywords].filter(Boolean)))
+  const payload = {
+    product_name: productName.value.trim(),
+    marketplaces: [marketCode],
+    period_end: 'latest',
+    keywords: keywords.length ? { [marketCode]: keywords } : {},
+    category_ids: categoryIds,
+    competitor_asins: competitorAsinList.value.length ? { [marketCode]: competitorAsinList.value } : {},
+    attribute_dimensions: Array.from(new Set([material.value.trim(), dimensions.value.trim(), ...features.value].filter(Boolean))),
+    exclusion_rules: [],
+    max_asins_per_market: 300,
+    trend_months: 24,
+  }
+  marketStepStatus.value = 'running'
+  marketStepError.value = ''
+  marketDone.value = false
+  marketAnalysis.value = null
+  try {
+    const job = await createOperationsResearch(payload)
+    marketJob.value = job
+    await syncWorkflowStep('market', 'running', {
+      marketplace: marketCode,
+      category_hint: category.value.trim() || null,
+      selected_category_id: selectedMarketCategoryId.value || null,
+      keywords,
+      competitor_asins: competitorAsinList.value,
+    }, { market_research_job_id: job.id, market_status: job.status }, null)
+    requestStage.value = '市场分析任务已提交，Hermes 正在调研…'
+    startMarketPolling()
+    await refreshMarketJob()
+  } catch (e) {
+    stopMarketPolling()
+    const detail = e instanceof Error ? e.message : '市场分析任务创建失败'
+    marketStepStatus.value = 'failed'
+    marketStepError.value = detail
+    await syncWorkflowStep('market', 'failed', null, null, detail)
+    error.value = detail
+    loading.value = false
+    requestStage.value = ''
+  }
+}
+
 async function submit() {
   if (!canGenerate.value) {
-    error.value = '请先完成评论分析、Rufus 洞察和关键词筛选。'
+    error.value = '请先完成评论分析、Alexa 洞察、关键词筛选和市场分析。'
     return
   }
   beginRequest('正在生成 Listing…')
@@ -754,6 +958,7 @@ async function submit() {
     review_analysis: reviewAnalysis.value,
     rufus_analysis: rufusAnalysis.value,
     keyword_analysis: keywordAnalysis.value,
+    market_research_job_id: marketJob.value?.id || null,
   }
   await syncWorkflowStep('listing', 'running', input_json, null, null)
   listingStepStatus.value = 'running'
@@ -775,6 +980,7 @@ async function submit() {
       review_analysis: reviewAnalysis.value,
       rufus_analysis: rufusAnalysis.value,
       keyword_analysis: keywordAnalysis.value,
+      market_analysis: marketAnalysis.value,
     })
     result.value = res.result
     await syncWorkflowStep('listing', 'success', input_json, res as unknown as Record<string, unknown>, null)
@@ -821,9 +1027,10 @@ async function submit() {
         <div class="progress-labels">
           <span :class="{ done: productInfoDone, current: activePanel === 'basic' }" @click="goToPanel('basic')">0 基础信息</span>
           <span :class="{ done: reviewDone, current: activePanel === 'review' }" @click="goToPanel('review')" :title="productInfoDone ? '' : '请先完成基础信息'">1 评论分析</span>
-          <span :class="{ done: rufusDone, current: activePanel === 'rufus' }" @click="goToPanel('rufus')" :title="reviewDone ? '' : '请先完成评论分析'">2 Rufus</span>
-          <span :class="{ done: keywordDone, current: activePanel === 'keywords' }" @click="goToPanel('keywords')" :title="rufusDone ? '' : '请先完成 Rufus 洞察'">3 关键词</span>
-          <span :class="{ done: listingDone, current: activePanel === 'listing' }" @click="goToPanel('listing')" :title="canGenerate ? '' : '请先完成前序步骤'">4 Listing</span>
+          <span :class="{ done: rufusDone, current: activePanel === 'rufus' }" @click="goToPanel('rufus')" :title="reviewDone ? '' : '请先完成评论分析'">2 Alexa</span>
+          <span :class="{ done: keywordDone, current: activePanel === 'keywords' }" @click="goToPanel('keywords')" :title="rufusDone ? '' : '请先完成 Alexa 洞察'">3 关键词</span>
+          <span :class="{ done: marketDone, current: activePanel === 'market' }" @click="goToPanel('market')" :title="keywordDone ? '' : '请先完成关键词筛选'">4 市场分析</span>
+          <span :class="{ done: listingDone, current: activePanel === 'listing' }" @click="goToPanel('listing')" :title="canGenerate ? '' : '请先完成前序步骤'">5 Listing</span>
         </div>
       </div>
     </div>
@@ -831,9 +1038,10 @@ async function submit() {
     <div class="stepper">
       <button type="button" :class="{ active: activePanel === 'basic', completed: productInfoDone }" @click="goToPanel('basic')">0. 基础信息</button>
       <button type="button" :class="{ active: activePanel === 'review', completed: reviewDone }" @click="goToPanel('review')">1. 评论分析</button>
-      <button type="button" :class="{ active: activePanel === 'rufus', completed: rufusDone }" @click="goToPanel('rufus')">2. Rufus 洞察</button>
+      <button type="button" :class="{ active: activePanel === 'rufus', completed: rufusDone }" @click="goToPanel('rufus')">2. Alexa 洞察</button>
       <button type="button" :class="{ active: activePanel === 'keywords', completed: keywordDone }" @click="goToPanel('keywords')">3. 关键词筛选与埋词</button>
-      <button type="button" :class="{ active: activePanel === 'listing', completed: listingDone }" @click="goToPanel('listing')">4. 生成 Listing</button>
+      <button type="button" :class="{ active: activePanel === 'market', completed: marketDone }" @click="goToPanel('market')">4. 市场分析</button>
+      <button type="button" :class="{ active: activePanel === 'listing', completed: listingDone }" @click="goToPanel('listing')">5. 生成 Listing</button>
     </div>
 
     <div class="grid">
@@ -884,7 +1092,7 @@ async function submit() {
             <span v-if="loading" class="inline-status"><span class="spinner"></span>{{ currentStageLabel }}</span>
           </div>
           <p v-if="basicMissingFields.length" class="err">缺少字段：{{ basicMissingFields.join('、') }}，但你仍然可以直接浏览后续页面。</p>
-          <p v-else class="muted">基础信息已保存草稿，下一步会自动带入评论分析、Rufus 和 Listing 生成。</p>
+          <p v-else class="muted">基础信息已保存草稿，后续会带入评论分析、Alexa 洞察、市场分析和 Listing 生成。</p>
         </template>
         <template v-else-if="activePanel === 'review'">
           <div class="step-status-card">
@@ -905,7 +1113,7 @@ async function submit() {
             <button class="secondary" type="button" :disabled="!canRunReview || loading" @click="runReviewAnalysis">开始分析</button>
             <span v-if="requestStage" class="inline-status"><span class="spinner"></span>{{ currentStageLabel }}</span>
           </div>
-          <p class="muted">评论分析完成后，Rufus 将自动可用，并带入评论结果。</p>
+          <p class="muted">评论分析完成后，Alexa 洞察将自动可用，并带入评论结果。</p>
           <p v-if="reviewStepStatus === 'failed'" class="err">{{ getStepError('review') }}</p>
           <details v-if="reviewAnalysis" open class="analysis-collapsible">
             <summary>
@@ -955,14 +1163,14 @@ async function submit() {
 
         <template v-else-if="activePanel === 'rufus'">
           <div class="step-status-card">
-            <span class="status-pill" :class="{ failed: rufusStepStatus === 'failed' }">Rufus 分析</span>
+            <span class="status-pill" :class="{ failed: rufusStepStatus === 'failed' }">Alexa 洞察</span>
             <span>{{ stepStatusText(rufusStepStatus) }}</span>
             <button v-if="rufusStepStatus === 'failed'" type="button" class="secondary small" @click="retryStep('rufus')">重试</button>
           </div>
           <div v-if="rufusStepStatus === 'failed'" class="err">{{ getStepError('rufus') }}</div>
           <div class="manual-questions">
             <h4>自定义问题（可选）</h4>
-            <p class="muted">输入你在亚马逊页面看到的 Rufus 问题，AI 会整合到分析结果中</p>
+            <p class="muted">输入你在亚马逊页面看到的购物问答，AI 会整合到 Alexa 洞察中</p>
             <div v-for="(q, i) in manualQuestions" :key="i" class="question-row">
               <input v-model="manualQuestions[i]" :placeholder="'问题 ' + (i + 1)" />
               <button type="button" class="question-remove" @click="removeQuestion(i)">✕</button>
@@ -970,15 +1178,15 @@ async function submit() {
             <button type="button" class="secondary small" @click="addQuestion">+ 添加问题</button>
           </div>
           <div class="analysis-actions">
-            <button class="secondary" type="button" :disabled="!canRunRufus || loading" @click="runRufusAnalysis">运行 Rufus 分析</button>
+            <button class="secondary" type="button" :disabled="!canRunRufus || loading" @click="runRufusAnalysis">运行 Alexa 洞察</button>
             <span v-if="requestStage" class="inline-status"><span class="spinner"></span>{{ currentStageLabel }}</span>
           </div>
-          <p class="muted">Rufus 完成后，关键词筛选将自动可用，并带入评论与产品信息。</p>
+          <p class="muted">Alexa 洞察完成后，关键词筛选将自动可用，并带入评论与产品信息。</p>
           <div class="analysis-grid">
             <details class="analysis-card" v-if="rufusAnalysis" open>
               <summary class="analysis-head summary-head">
-                <h3>Rufus 洞察</h3>
-                <span class="badge">rufus-analysis</span>
+                <h3>Alexa 洞察</h3>
+                <span class="badge">Alexa Insight</span>
               </summary>
               <div class="rufus-qa-toolbar">
                 <div class="qa-stats">
@@ -1118,6 +1326,65 @@ async function submit() {
           </details>
         </template>
 
+        <template v-else-if="activePanel === 'market'">
+          <div class="step-status-card">
+            <span class="status-pill" :class="{ failed: marketStepStatus === 'failed', warning: marketStepStatus === 'partial' || marketStepStatus === 'needs_input' }">市场分析</span>
+            <span>{{ stepStatusText(marketStepStatus) }}</span>
+            <button v-if="marketStepStatus === 'failed'" type="button" class="secondary small" @click="retryStep('market')">重试</button>
+          </div>
+          <div v-if="marketStepError" class="err">{{ marketStepError }}</div>
+          <section class="market-step-intro">
+            <div>
+              <h3>生成面向 Listing 的市场证据</h3>
+              <p class="muted">Hermes 将调用 market-operations-research，结合 {{ market.toUpperCase() }} 站核心关键词、竞品 ASIN 和产品属性分析市场需求、竞争与定位机会。</p>
+            </div>
+            <span class="badge">market-operations-research</span>
+          </section>
+          <div class="analysis-columns small-grid market-input-summary">
+            <div class="analysis-card soft-card"><h4>目标站点</h4><p>{{ market.toUpperCase() || 'US' }}</p></div>
+            <div class="analysis-card soft-card"><h4>核心关键词</h4><p>{{ keywordCoreTop.length }} 个</p></div>
+            <div class="analysis-card soft-card"><h4>竞品样本</h4><p>{{ competitorAsinList.length }} 个 ASIN</p></div>
+            <div class="analysis-card soft-card"><h4>类目提示</h4><p>{{ category || '由 Hermes 检索' }}</p></div>
+          </div>
+          <div v-if="marketCategoryCandidates.length" class="market-category-choice">
+            <label>
+              Hermes 需要确认类目
+              <select v-model="selectedMarketCategoryId">
+                <option value="">请选择候选类目</option>
+                <option v-for="candidate in marketCategoryCandidates" :key="String(candidate.id)" :value="String(candidate.id)">{{ candidate.label || candidate.id }}</option>
+              </select>
+            </label>
+            <p v-for="candidate in marketCategoryCandidates" :key="'evidence-' + String(candidate.id)" class="muted"><strong>{{ candidate.label || candidate.id }}：</strong>{{ candidate.evidence || '等待人工确认' }}</p>
+          </div>
+          <div class="analysis-actions">
+            <button class="primary" type="button" :disabled="!canRunMarket || (marketCategoryCandidates.length > 0 && !selectedMarketCategoryId)" @click="runMarketAnalysis">
+              {{ marketStepStatus === 'needs_input' ? '使用所选类目重新分析' : marketDone ? '重新运行市场分析' : '开始市场分析' }}
+            </button>
+            <span v-if="marketStepStatus === 'running'" class="inline-status"><span class="spinner"></span>{{ requestStage || 'Hermes 正在调研…' }}</span>
+          </div>
+          <div v-if="marketJob" class="market-job-meta">
+            <span>任务 {{ marketJob.id }}</span>
+            <span>{{ marketJob.progress_percent }}%</span>
+          </div>
+          <div v-if="marketAnalysis" class="market-analysis-result">
+            <div class="analysis-card soft-card">
+              <h3>市场分析摘要</h3>
+              <p>{{ marketAnalysis.summary?.executive_summary || marketAnalysis.summary?.overview || '市场报告已生成，关键结论如下。' }}</p>
+              <p v-if="marketAnalysis.status === 'partial'" class="warning-text">报告为部分完成状态，最终 Listing 会保留数据限制和较低置信度。</p>
+            </div>
+            <div class="analysis-card soft-card">
+              <h3>关键结论与证据</h3>
+              <div v-for="item in marketConclusions" :key="String(item.id || item.evidence)" class="market-conclusion-item">
+                <strong>{{ item.operational_meaning || item.evidence || '结论' }}</strong>
+                <p>{{ item.risk_or_opportunity || item.next_verification || '' }}</p>
+                <small>{{ item.confidence || 'unknown' }} · {{ (item.metric_ids || []).join(', ') }}</small>
+              </div>
+              <p v-if="!marketConclusions.length" class="muted">报告未返回独立结论，请在生成前人工检查原始报告。</p>
+            </div>
+            <details class="analysis-collapsible"><summary>查看完整市场报告 JSON</summary><pre class="market-json">{{ JSON.stringify(marketAnalysis, null, 2) }}</pre></details>
+          </div>
+        </template>
+
         <template v-else>
           <div class="step-status-card">
             <span class="status-pill" :class="{ failed: listingStepStatus === 'failed' }">Listing 生成</span>
@@ -1128,7 +1395,7 @@ async function submit() {
           <div class="analysis-actions">
             <button class="primary" type="button" :disabled="!canGenerate || loading" @click="submit">生成 Listing</button>
           </div>
-          <p class="muted">Listing 生成会自动带入评论分析、Rufus 洞察和关键词埋词策略。</p>
+          <p class="muted">Listing 生成会自动带入评论分析、Alexa 洞察、关键词埋词策略和市场证据。</p>
           <div class="result-preview" v-if="result">
             <div class="result-toolbar">
               <h2>Listing 结果</h2>
@@ -1174,10 +1441,78 @@ async function submit() {
                 </article>
               </div>
             </div>
+            <section v-if="result.product_selling_points?.length" class="extended-result-section">
+              <div class="extended-section-head"><div><p class="label">Product Selling Points</p><h3>产品卖点</h3></div></div>
+              <div class="extended-card-grid">
+                <article v-for="item in result.product_selling_points" :key="item.id || item.title" class="evidence-card">
+                  <div class="evidence-card-head"><strong>{{ item.title || item.claim }}</strong><span>{{ item.confidence || 'unknown' }}</span></div>
+                  <p>{{ item.claim }}</p>
+                  <p v-if="item.customer_benefit"><b>消费者价值：</b>{{ item.customer_benefit }}</p>
+                  <p v-if="item.proof"><b>证据：</b>{{ item.proof }}</p>
+                  <p v-if="item.caveat" class="warning-text"><b>限制：</b>{{ item.caveat }}</p>
+                  <div class="chips"><span v-for="refId in item.evidence_refs || []" :key="refId">{{ refId }}</span></div>
+                </article>
+              </div>
+            </section>
+
+            <section v-if="mainImagePrompt || secondaryImagePrompts.length" class="extended-result-section">
+              <div class="extended-section-head"><div><p class="label">Image Generation Prompts</p><h3>Listing 主副图 Prompt</h3></div><span>1 主图 + {{ secondaryImagePrompts.length }} 副图</span></div>
+              <div class="prompt-card-grid">
+                <article v-if="mainImagePrompt" class="prompt-card main-prompt-card">
+                  <div class="prompt-card-head"><div><span>主图</span><strong>{{ mainImagePrompt.goal || 'Amazon Main Image' }}</strong></div><button type="button" class="secondary small" @click="copyText(mainImagePrompt.prompt || '', '主图 Prompt')">复制 Prompt</button></div>
+                  <p class="prompt-text">{{ mainImagePrompt.prompt }}</p>
+                  <p v-if="mainImagePrompt.negative_prompt" class="negative-prompt"><b>Negative：</b>{{ mainImagePrompt.negative_prompt }}</p>
+                </article>
+                <article v-for="(image, index) in secondaryImagePrompts" :key="image.id || index" class="prompt-card">
+                  <div class="prompt-card-head"><div><span>副图 {{ index + 1 }} · {{ image.type || 'feature' }}</span><strong>{{ image.goal || 'Secondary Image' }}</strong></div><button type="button" class="secondary small" @click="copyText(image.prompt || '', `副图 ${index + 1} Prompt`)">复制 Prompt</button></div>
+                  <p class="prompt-text">{{ image.prompt }}</p>
+                  <p v-if="image.overlay_text"><b>画面文案：</b>{{ image.overlay_text }}</p>
+                  <p v-if="image.negative_prompt" class="negative-prompt"><b>Negative：</b>{{ image.negative_prompt }}</p>
+                  <div class="chips"><span v-for="refId in image.evidence_refs || []" :key="refId">{{ refId }}</span></div>
+                </article>
+              </div>
+            </section>
+
+            <section v-if="result.aplus_video" class="extended-result-section">
+              <div class="extended-section-head"><div><p class="label">A+ Video</p><h3>A+ 视频脚本与 Prompt</h3></div><span>{{ result.aplus_video.duration_seconds || 30 }}s · {{ result.aplus_video.aspect_ratio || '16:9' }}</span></div>
+              <article class="prompt-card video-master-prompt">
+                <div class="prompt-card-head"><strong>{{ result.aplus_video.concept || 'A+ Video Concept' }}</strong><button type="button" class="secondary small" @click="copyText(result.aplus_video?.generation_prompt || '', '完整视频 Prompt')">复制完整 Prompt</button></div>
+                <p class="prompt-text">{{ result.aplus_video.generation_prompt }}</p>
+                <p v-if="result.aplus_video.negative_prompt" class="negative-prompt"><b>Negative：</b>{{ result.aplus_video.negative_prompt }}</p>
+              </article>
+              <div class="video-scene-list">
+                <article v-for="(scene, index) in videoScenes" :key="scene.scene_no || index" class="video-scene-card">
+                  <header><span>Scene {{ scene.scene_no || index + 1 }}</span><strong>{{ scene.time_range }}</strong><button type="button" class="secondary small" @click="copyText(scene.video_prompt || '', `分镜 ${index + 1} Prompt`)">复制 Prompt</button></header>
+                  <p><b>画面：</b>{{ scene.visual }}</p><p><b>镜头：</b>{{ scene.camera }}</p><p><b>动作：</b>{{ scene.action }}</p>
+                  <p><b>旁白：</b>{{ scene.voiceover }}</p><p><b>字幕：</b>{{ scene.onscreen_text }}</p>
+                  <p class="prompt-text">{{ scene.video_prompt }}</p>
+                </article>
+              </div>
+            </section>
+
+            <section v-if="result.decision_rationale?.length || result.evidence_index?.length" class="extended-result-section">
+              <div class="extended-section-head"><div><p class="label">Argument & Evidence</p><h3>论点与证据支持</h3></div></div>
+              <div class="evidence-layout">
+                <div>
+                  <article v-for="item in result.decision_rationale || []" :key="item.id || item.argument" class="evidence-card">
+                    <div class="evidence-card-head"><strong>{{ item.id || '论点' }}</strong><span>{{ item.confidence || 'unknown' }}</span></div>
+                    <p>{{ item.argument }}</p><p v-if="item.output_targets?.length"><b>影响内容：</b>{{ item.output_targets.join('、') }}</p>
+                    <p v-if="item.caveat" class="warning-text"><b>限制：</b>{{ item.caveat }}</p>
+                    <div class="chips"><span v-for="refId in item.evidence_refs || []" :key="refId">{{ refId }}</span></div>
+                  </article>
+                </div>
+                <div>
+                  <article v-for="item in result.evidence_index || []" :key="item.id || item.source_path" class="evidence-card evidence-source-card">
+                    <div class="evidence-card-head"><strong>{{ item.id || 'Evidence' }}</strong><span>{{ item.source_type }}</span></div>
+                    <p>{{ item.observation }}</p><p><b>来源：</b>{{ item.source_path }}</p><p v-if="item.scope"><b>范围：</b>{{ item.scope }}</p>
+                  </article>
+                </div>
+              </div>
+            </section>
           </div>
           <div v-else class="empty-state">
             <h2>等待生成</h2>
-            <p>先完成评论分析、Rufus 洞察和关键词筛选，再点击生成按钮。</p>
+            <p>先完成评论分析、Alexa 洞察、关键词筛选和市场分析，再点击生成按钮。</p>
           </div>
         </template>
 
@@ -1221,6 +1556,12 @@ async function submit() {
           <p><strong>属性词：</strong>{{ keywordAnalysis.classification.attribute_function.length + keywordAnalysis.classification.attribute_material.length + keywordAnalysis.classification.attribute_scene.length + keywordAnalysis.classification.attribute_size.length + keywordAnalysis.classification.attribute_audience.length }}</p>
           <p><strong>待验证：</strong>{{ keywordAnalysis.classification.unsure.length }}</p>
           <p><strong>剔除：</strong>{{ keywordAnalysis.removed.length }}</p>
+        </div>
+        <div class="summary-box" v-if="marketJob">
+          <h3>市场分析概览</h3>
+          <p><strong>状态：</strong>{{ stepStatusText(marketStepStatus) }}</p>
+          <p><strong>任务：</strong>{{ marketJob.id }}</p>
+          <p><strong>结论：</strong>{{ marketConclusions.length }} 条</p>
         </div>
       </aside>
     </div>
@@ -1601,6 +1942,112 @@ textarea {
   color: #94a3b8;
   font-size: 0.75rem;
 }
+.status-pill.warning {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+}
+.market-step-intro,
+.market-job-meta,
+.extended-section-head,
+.prompt-card-head,
+.evidence-card-head,
+.video-scene-card header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.market-step-intro {
+  align-items: flex-start;
+  padding: 1rem;
+  border-radius: 1rem;
+  border: 1px solid rgba(96, 165, 250, 0.18);
+  background: rgba(30, 64, 175, 0.1);
+}
+.market-step-intro h3,
+.market-step-intro p { margin-bottom: 0.25rem; }
+.market-input-summary { margin-top: 0.85rem; }
+.market-category-choice {
+  display: grid;
+  gap: 0.6rem;
+  padding: 1rem;
+  border-radius: 1rem;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  background: rgba(120, 53, 15, 0.16);
+}
+.market-job-meta {
+  padding: 0.7rem 0.9rem;
+  border-radius: 0.8rem;
+  color: #93c5fd;
+  background: rgba(30, 64, 175, 0.12);
+  font-size: 0.85rem;
+}
+.market-analysis-result { display: grid; gap: 0.8rem; }
+.market-conclusion-item {
+  padding: 0.75rem 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+.market-conclusion-item:last-child { border-bottom: 0; }
+.market-conclusion-item p { margin: 0.35rem 0; color: #cbd5e1; }
+.market-conclusion-item small { color: #93c5fd; }
+.market-json {
+  max-height: 440px;
+  overflow: auto;
+  padding: 1rem;
+  border-radius: 0.8rem;
+  background: #020617;
+  color: #cbd5e1;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.warning-text { color: #fcd34d; }
+.extended-result-section {
+  display: grid;
+  gap: 0.9rem;
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+.extended-section-head { align-items: flex-end; }
+.extended-section-head h3,
+.extended-section-head p { margin-bottom: 0; }
+.extended-section-head > span { color: #93c5fd; font-weight: 700; }
+.extended-card-grid,
+.prompt-card-grid,
+.video-scene-list,
+.evidence-layout {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.8rem;
+}
+.prompt-card,
+.evidence-card,
+.video-scene-card {
+  padding: 1rem;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 1rem;
+  background: rgba(2, 6, 23, 0.34);
+}
+.main-prompt-card,
+.video-master-prompt { grid-column: 1 / -1; }
+.prompt-card-head { align-items: flex-start; }
+.prompt-card-head > div { display: grid; gap: 0.2rem; }
+.prompt-card-head span,
+.evidence-card-head span { color: #93c5fd; font-size: 0.78rem; }
+.prompt-text {
+  padding: 0.75rem;
+  border-radius: 0.75rem;
+  background: rgba(15, 23, 42, 0.76);
+  color: #e2e8f0;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+.negative-prompt { color: #fca5a5; font-size: 0.88rem; }
+.video-scene-card header { margin-bottom: 0.75rem; }
+.video-scene-card p,
+.evidence-card p { margin-bottom: 0.5rem; line-height: 1.55; }
+.evidence-layout > div { display: grid; align-content: start; gap: 0.8rem; }
+.evidence-source-card { border-color: rgba(96, 165, 250, 0.2); }
 .question-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -1634,7 +2081,22 @@ textarea {
   .small-grid {
     grid-template-columns: 1fr;
   }
+  .extended-card-grid,
+  .prompt-card-grid,
+  .video-scene-list,
+  .evidence-layout {
+    grid-template-columns: 1fr;
+  }
   .hero {
+    flex-direction: column;
+  }
+}
+@media (max-width: 640px) {
+  .market-step-intro,
+  .extended-section-head,
+  .prompt-card-head,
+  .video-scene-card header {
+    align-items: flex-start;
     flex-direction: column;
   }
 }

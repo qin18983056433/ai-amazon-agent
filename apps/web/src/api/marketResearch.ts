@@ -1,0 +1,159 @@
+import { getToken, notifyAuthExpired } from './auth'
+
+export type ResearchType = 'operations' | 'product_selection'
+export type ResearchStatus = 'queued' | 'running' | 'completed' | 'partial' | 'needs_input' | 'failed'
+export type ResearchFileRole = 'market_dataset' | 'keyword_dataset' | 'competitor_dataset' | 'product_definition'
+
+export interface UploadedResearchFile {
+  file_id: string
+  original_name: string
+  content_type: string
+  size_bytes: number
+  sha256: string
+  role: ResearchFileRole
+  inspection: { sheet_names?: string[]; columns?: string[]; encoding?: string }
+}
+
+export interface ResearchInputFileRef {
+  file_id: string
+  role: ResearchFileRole
+}
+
+export interface MarketResearchJob {
+  id: string
+  research_type: ResearchType
+  product_name: string
+  status: ResearchStatus
+  stage: string
+  progress_percent: number
+  request: Record<string, unknown>
+  result: Record<string, any> | null
+  error_message: string | null
+  started_at: string | null
+  finished_at: string | null
+  created_at: string
+  updated_at: string
+  downloads: { xlsx?: string; md?: string }
+}
+
+export interface OperationsResearchPayload {
+  product_name: string
+  marketplaces: string[]
+  period_end: string
+  keywords: Record<string, string[]>
+  category_ids: Record<string, string>
+  competitor_asins: Record<string, string[]>
+  attribute_dimensions: string[]
+  exclusion_rules: string[]
+  max_asins_per_market: number
+  trend_months: number
+  input_mode?: 'mcp_only' | 'upload_only' | 'hybrid'
+  input_files?: ResearchInputFileRef[]
+}
+
+export interface ProductSelectionPayload {
+  product_name: string
+  marketplace: string
+  asin?: string
+  category?: string
+  keyword?: string
+  competitor_asins: string[]
+  new_product_days: number
+  input_mode?: 'mcp_only' | 'upload_only' | 'hybrid'
+  input_files?: ResearchInputFileRef[]
+}
+
+async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const token = getToken()
+  if (!token) throw new Error('请先登录')
+  const response = await fetch(url, {
+    ...init,
+    headers: { Authorization: `Bearer ${token}`, ...(init.headers || {}) },
+  })
+  if (response.status === 401) notifyAuthExpired()
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({})) as { detail?: string | Array<{ msg?: string }> }
+    const detail = Array.isArray(body.detail)
+      ? body.detail.map((item) => item.msg).filter(Boolean).join('；')
+      : body.detail
+    throw new Error(detail || `请求失败（HTTP ${response.status}）`)
+  }
+  return response.json() as Promise<T>
+}
+
+export function createOperationsResearch(payload: OperationsResearchPayload): Promise<MarketResearchJob> {
+  return requestJson('/api/v1/market-research/operations/jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function uploadMarketResearchFile(file: File, role: ResearchFileRole): Promise<UploadedResearchFile> {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('role', role)
+  return requestJson('/api/v1/market-research/uploads', { method: 'POST', body: form })
+}
+
+export function createProductSelectionResearch(payload: ProductSelectionPayload): Promise<MarketResearchJob> {
+  return requestJson('/api/v1/market-research/product-selection/jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function getMarketResearchJob(jobId: string): Promise<MarketResearchJob> {
+  return requestJson(`/api/v1/market-research/jobs/${encodeURIComponent(jobId)}`)
+}
+
+export async function listMarketResearchJobs(type: ResearchType): Promise<MarketResearchJob[]> {
+  const result = await requestJson<{ items: MarketResearchJob[] }>(
+    `/api/v1/market-research/jobs?research_type=${encodeURIComponent(type)}&limit=20`,
+  )
+  return result.items
+}
+
+export async function downloadMarketResearchReport(job: MarketResearchJob, format: 'xlsx' | 'md'): Promise<void> {
+  const token = getToken()
+  if (!token) throw new Error('请先登录')
+  const manifest = (job.result?.artifacts || job.result?.artifact_manifest) as Array<Record<string, unknown>> | undefined
+  const cosArtifact = manifest?.find((item) => {
+    const type = String(item.type || '').toLowerCase()
+    return String(item.storage || '').toLowerCase() === 'cos'
+      && (format === 'xlsx' ? type === 'xlsx' : type === 'md' || type === 'markdown')
+  })
+  if (cosArtifact) {
+    const link = await requestJson<{ url: string; filename: string }>(
+      `/api/v1/market-research/jobs/${encodeURIComponent(job.id)}/download-link/${format}`,
+    )
+    const anchor = document.createElement('a')
+    anchor.href = link.url
+    anchor.download = link.filename
+    anchor.rel = 'noreferrer'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    return
+  }
+  const url = job.downloads?.[format] || `/api/v1/market-research/jobs/${encodeURIComponent(job.id)}/download/${format}`
+  const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+  if (response.status === 401) notifyAuthExpired()
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({})) as { detail?: string }
+    throw new Error(body.detail || `报告下载失败（HTTP ${response.status}）`)
+  }
+  const disposition = response.headers.get('Content-Disposition') || ''
+  const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
+  const plainName = disposition.match(/filename="?([^";]+)"?/i)?.[1]
+  const filename = encodedName ? decodeURIComponent(encodedName) : plainName || `${job.product_name}-${job.research_type}.${format}`
+  const blobUrl = URL.createObjectURL(await response.blob())
+  const anchor = document.createElement('a')
+  anchor.href = blobUrl
+  anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  URL.revokeObjectURL(blobUrl)
+}
