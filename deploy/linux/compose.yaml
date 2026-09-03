@@ -26,6 +26,32 @@ services:
       - backend
     logging: *default-logging
 
+  cos-upload:
+    build:
+      context: ../..
+      dockerfile: deploy/linux/cos-upload.Dockerfile
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      INTERNAL_API_TOKEN: ${MARKET_RESEARCH_COS_INTERNAL_TOKEN:?MARKET_RESEARCH_COS_INTERNAL_TOKEN is required}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8899/health', timeout=5)"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 20s
+    networks:
+      - backend
+      - edge
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
   api:
     build:
       context: ../..
@@ -39,6 +65,8 @@ services:
       CORS_ORIGINS: https://agent.csleping.com,http://127.0.0.1:18080
       MARKET_RESEARCH_ARTIFACT_DIR: /app/data/market-research
       MARKET_RESEARCH_UPLOAD_DIR: /app/data/market-research/uploads
+      IMAGE_UPLOAD_BASE_URL: http://cos-upload:8899
+      MARKET_RESEARCH_COS_SERVICE_BASE_URL: http://cos-upload:8899
       NAS_ARCHIVE_ROOT_PATH: /data/nas
     volumes:
       - ./runtime/api-data:/app/data
@@ -49,6 +77,9 @@ services:
       - host.docker.internal:host-gateway
     depends_on:
       postgres:
+        condition: service_healthy
+        restart: true
+      cos-upload:
         condition: service_healthy
         restart: true
     healthcheck:

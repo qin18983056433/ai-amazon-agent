@@ -485,6 +485,10 @@ Image Upload Service 用于将图片持久化到统一存储，当前主要承�
 | `IMAGE_UPLOAD_BASE_URL` | 图片上传服务地址 |
 | `IMAGE_UPLOAD_TIMEOUT_SECONDS` | 下载/上传超时时间 |
 
+Linux Docker 部署中，上传服务作为 `cos-upload` Compose 服务运行，API 地址固定为
+`http://cos-upload:8899`。该容器不映射宿主机端口，COS 凭据和内部鉴权令牌只从
+`deploy/linux/.env` 注入。Windows 的 `8899` 服务仅供 Windows 本地开发使用。
+
 ## 9.3 代码入口
 
 | 文件 | 作用 |
@@ -521,6 +525,9 @@ Content-Type: multipart/form-data
 | `response did not contain public url` | 上传服务返回格式变化 | 调整返回解析 |
 | 上传超时 | 文件过大或服务慢 | 调整超时或检查上传服务 |
 | 连接失败 | 上传服务未启动或地址不通 | 检查 `IMAGE_UPLOAD_BASE_URL` |
+
+Linux 生产排查时先检查 `cos-upload` 容器健康状态；不要把地址改回开发机 IP 作为
+长期方案，否则 Windows 关机或 IP 变化会同时影响图片持久化和市场调研报告签名。
 
 ## 9.6 注意事项
 

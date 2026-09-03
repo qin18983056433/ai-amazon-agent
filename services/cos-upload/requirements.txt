@@ -1,0 +1,5 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+python-multipart==0.0.20
+cos-python-sdk-v5==1.9.37
+requests==2.34.0

@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import hashlib
+import logging
+import mimetypes
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+from urllib.parse import quote
+
+import requests
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from qcloud_cos import CosConfig, CosS3Client
+from pydantic import BaseModel, Field
+
+
+SECRET_ID = os.getenv("TENCENT_COS_SECRET_ID", "").strip()
+SECRET_KEY = os.getenv("TENCENT_COS_SECRET_KEY", "").strip()
+REGION = os.getenv("TENCENT_COS_REGION", "ap-guangzhou").strip()
+BUCKET = os.getenv("TENCENT_COS_BUCKET", "").strip()
+PUBLIC_BASE_URL = os.getenv("TENCENT_COS_PUBLIC_BASE_URL", "").strip().rstrip("/")
+UPLOAD_PREFIX = os.getenv("UPLOAD_PREFIX", "input-images").strip().strip("/")
+MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "20"))
+COS_UPLOAD_RETRY_COUNT = max(1, int(os.getenv("COS_UPLOAD_RETRY_COUNT", "3")))
+COS_UPLOAD_RETRY_BACKOFF_MS = max(100, int(os.getenv("COS_UPLOAD_RETRY_BACKOFF_MS", "500")))
+COS_VERIFY_TIMEOUT_SECONDS = float(os.getenv("COS_VERIFY_TIMEOUT_SECONDS", "8"))
+COS_HEAD_RETRY_COUNT = max(1, int(os.getenv("COS_HEAD_RETRY_COUNT", "3")))
+VERIFY_PUBLIC_URL = os.getenv("VERIFY_PUBLIC_URL", "true").strip().lower() in {"1", "true", "yes", "on"}
+INTERNAL_API_TOKEN = os.getenv("INTERNAL_API_TOKEN", "").strip()
+MARKET_RESEARCH_COS_BUCKET = os.getenv("MARKET_RESEARCH_COS_BUCKET", "").strip()
+MARKET_RESEARCH_COS_PREFIX = os.getenv("MARKET_RESEARCH_COS_PREFIX", "market-research").strip().strip("/")
+MARKET_RESEARCH_SIGNED_URL_MAX_TTL_SECONDS = max(
+    300, min(86400, int(os.getenv("MARKET_RESEARCH_SIGNED_URL_MAX_TTL_SECONDS", "7200")))
+)
+MARKET_RESEARCH_VERIFY_MAX_SIZE_MB = max(1, int(os.getenv("MARKET_RESEARCH_VERIFY_MAX_SIZE_MB", "50")))
+
+if not SECRET_ID or not SECRET_KEY:
+    raise RuntimeError("TENCENT_COS_SECRET_ID and TENCENT_COS_SECRET_KEY are required")
+if not BUCKET or not PUBLIC_BASE_URL:
+    raise RuntimeError("TENCENT_COS_BUCKET and TENCENT_COS_PUBLIC_BASE_URL are required")
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
+logger = logging.getLogger("cos-upload-service")
+
+client = CosS3Client(CosConfig(Region=REGION, SecretId=SECRET_ID, SecretKey=SECRET_KEY, Scheme="https"))
+app = FastAPI(title="COS Upload Service", version="1.2.0")
+
+
+class ArtifactPresignItem(BaseModel):
+    id: str = Field(..., min_length=1, max_length=128)
+    object_key: str = Field(..., min_length=1, max_length=1024)
+    method: str
+    content_type: str | None = Field(default=None, max_length=255)
+    filename: str | None = Field(default=None, max_length=255)
+
+
+class ArtifactPresignRequest(BaseModel):
+    expires_seconds: int = Field(default=7200, ge=300, le=86400)
+    items: list[ArtifactPresignItem] = Field(..., min_length=1, max_length=20)
+
+
+class ArtifactVerifyItem(BaseModel):
+    object_key: str = Field(..., min_length=1, max_length=1024)
+    size_bytes: int = Field(..., gt=0)
+    sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+
+
+class ArtifactVerifyRequest(BaseModel):
+    items: list[ArtifactVerifyItem] = Field(..., min_length=1, max_length=10)
+
+
+def _require_internal_api(authorization: str | None) -> None:
+    if not INTERNAL_API_TOKEN:
+        raise HTTPException(status_code=503, detail="internal artifact API is not configured")
+    if authorization != f"Bearer {INTERNAL_API_TOKEN}":
+        raise HTTPException(status_code=401, detail="invalid internal service credential")
+    if not MARKET_RESEARCH_COS_BUCKET:
+        raise HTTPException(status_code=503, detail="private market research COS bucket is not configured")
+    if MARKET_RESEARCH_COS_BUCKET == BUCKET:
+        raise HTTPException(status_code=503, detail="market research reports must use a separate private COS bucket")
+
+
+def _validate_market_research_key(object_key: str) -> str:
+    key = object_key.strip().replace("\\", "/").lstrip("/")
+    prefix = re.escape(MARKET_RESEARCH_COS_PREFIX)
+    pattern = rf"^{prefix}/mr-[0-9a-f]{{32}}/(inputs/[A-Za-z0-9._-]+|reports/(cleaned\.xlsx|review\.xlsx|report\.(xlsx|md)))$"
+    if not re.fullmatch(pattern, key):
+        raise HTTPException(status_code=400, detail="invalid market research object key")
+    return key
+
+
+def _content_disposition(filename: str) -> str:
+    safe_ascii = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(filename).name).strip(".-") or "report"
+    encoded = quote(Path(filename).name, safe="")
+    return f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{encoded}"
+
+
+def build_object_key(filename: str, prefix: Optional[str] = None) -> str:
+    suffix = Path(filename or "image.png").suffix.lower() or ".png"
+    date_path = datetime.now().strftime("%Y/%m/%d")
+    root = (prefix or UPLOAD_PREFIX).strip().strip("/")
+    return f"{root}/{date_path}/{uuid.uuid4().hex}{suffix}"
+
+
+def guess_content_type(filename: str, provided: Optional[str]) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    image_types = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".bmp": "image/bmp",
+        ".svg": "image/svg+xml",
+    }
+    if suffix in image_types:
+        return image_types[suffix]
+    if provided and provided.startswith("image/"):
+        return provided
+    guessed, _ = mimetypes.guess_type(filename or "")
+    return guessed if guessed and guessed.startswith("image/") else "image/png"
+
+
+def _sleep_backoff(attempt: int) -> None:
+    time.sleep((COS_UPLOAD_RETRY_BACKOFF_MS * attempt) / 1000)
+
+
+def _head_object_verified(object_key: str) -> dict:
+    last_error: Exception | None = None
+    for attempt in range(1, COS_HEAD_RETRY_COUNT + 1):
+        try:
+            response = client.head_object(Bucket=BUCKET, Key=object_key)
+            if int(response.get("Content-Length") or 0) <= 0:
+                raise RuntimeError("object exists but content-length is zero")
+            return response
+        except Exception as exc:
+            last_error = exc
+            if attempt < COS_HEAD_RETRY_COUNT:
+                _sleep_backoff(attempt)
+    raise RuntimeError(f"head object verification failed: {last_error}") from last_error
+
+
+def _verify_http_image(url: str, request_id: str) -> tuple[bool, str | None]:
+    try:
+        response = requests.get(url, stream=True, timeout=COS_VERIFY_TIMEOUT_SECONDS)
+        content_type = response.headers.get("Content-Type", "")
+        response.close()
+        if response.status_code != 200:
+            return False, f"HTTP {response.status_code}"
+        if content_type and not content_type.startswith("image/"):
+            return False, f"unexpected content-type: {content_type}"
+        return True, None
+    except Exception as exc:
+        logger.warning("url_verify_failed request_id=%s error=%s", request_id, exc)
+        return False, str(exc)
+
+
+def _upload_object_with_retry(
+    content: bytes, object_key: str, content_type: str, request_id: str
+) -> tuple[int, dict]:
+    last_error: Exception | None = None
+    for attempt in range(1, COS_UPLOAD_RETRY_COUNT + 1):
+        try:
+            client.put_object(
+                Bucket=BUCKET,
+                Body=content,
+                Key=object_key,
+                ContentType=content_type,
+                ContentDisposition="inline",
+            )
+            return attempt, _head_object_verified(object_key)
+        except Exception as exc:
+            last_error = exc
+            logger.warning(
+                "cos_upload_attempt_failed request_id=%s key=%s attempt=%s error=%s",
+                request_id,
+                object_key,
+                attempt,
+                exc,
+            )
+            if attempt < COS_UPLOAD_RETRY_COUNT:
+                _sleep_backoff(attempt)
+    raise RuntimeError(f"upload to cos failed after {COS_UPLOAD_RETRY_COUNT} attempts: {last_error}") from last_error
+
+
+@app.get("/health")
+def health(deep: bool = Query(False, description="Whether to verify COS access")) -> dict:
+    payload = {"ok": True, "bucket": BUCKET, "region": REGION, "public_base_url": PUBLIC_BASE_URL}
+    if not deep:
+        return payload
+    try:
+        client.list_objects(Bucket=BUCKET, Prefix=UPLOAD_PREFIX, MaxKeys=1)
+        payload["cos_access"] = "ok"
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"cos health check failed: {exc}") from exc
+    return payload
+
+
+@app.post("/internal/artifacts/presign")
+def presign_artifacts(
+    payload: ArtifactPresignRequest,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    _require_internal_api(authorization)
+    ttl = min(payload.expires_seconds, MARKET_RESEARCH_SIGNED_URL_MAX_TTL_SECONDS)
+    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=ttl)).isoformat()
+    results = []
+    for item in payload.items:
+        method = item.method.strip().upper()
+        if method not in {"GET", "PUT"}:
+            raise HTTPException(status_code=400, detail="artifact signing only supports GET and PUT")
+        key = _validate_market_research_key(item.object_key)
+        headers: dict[str, str] = {}
+        params: dict[str, str] = {}
+        if method == "PUT":
+            if not item.content_type:
+                raise HTTPException(status_code=400, detail="PUT signing requires content_type")
+            headers["Content-Type"] = item.content_type
+        elif item.filename:
+            params["response-content-disposition"] = _content_disposition(item.filename)
+        url = client.get_presigned_url(
+            Bucket=MARKET_RESEARCH_COS_BUCKET,
+            Key=key,
+            Method=method,
+            Expired=ttl,
+            Headers=headers,
+            Params=params,
+        )
+        results.append(
+            {
+                "id": item.id,
+                "object_key": key,
+                "method": method,
+                "url": url,
+                "headers": headers,
+                "expires_at": expires_at,
+            }
+        )
+    return {"items": results}
+
+
+@app.post("/internal/artifacts/verify")
+def verify_artifacts(
+    payload: ArtifactVerifyRequest,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    _require_internal_api(authorization)
+    max_bytes = MARKET_RESEARCH_VERIFY_MAX_SIZE_MB * 1024 * 1024
+    verified = []
+    for item in payload.items:
+        key = _validate_market_research_key(item.object_key)
+        if item.size_bytes > max_bytes:
+            raise HTTPException(status_code=413, detail="artifact is larger than verification limit")
+        try:
+            response = client.get_object(Bucket=MARKET_RESEARCH_COS_BUCKET, Key=key)
+            body = response["Body"]
+            stream = body.get_raw_stream() if hasattr(body, "get_raw_stream") else body
+            digest = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=413, detail="artifact is larger than verification limit")
+                digest.update(chunk)
+            if hasattr(body, "close"):
+                body.close()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("artifact_verify_read_failed key=%s error=%s", key, exc)
+            raise HTTPException(status_code=502, detail="unable to read artifact from private COS") from exc
+        actual_sha256 = digest.hexdigest()
+        if total != item.size_bytes or actual_sha256 != item.sha256:
+            raise HTTPException(status_code=409, detail="artifact size or sha256 mismatch")
+        verified.append(
+            {
+                "object_key": key,
+                "size_bytes": total,
+                "sha256": actual_sha256,
+                "etag": str(response.get("ETag") or "").strip('"') or None,
+            }
+        )
+    return {"verified": verified}
+
+
+@app.post("/upload")
+async def upload_image(file: UploadFile = File(...), prefix: Optional[str] = Form(None)) -> dict:
+    request_id = uuid.uuid4().hex[:12]
+    started_at = time.time()
+    content = await file.read()
+    max_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
+
+    if not content:
+        raise HTTPException(status_code=400, detail="uploaded file is empty")
+    if len(content) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"file is larger than {MAX_FILE_SIZE_MB}MB")
+    if file.content_type and not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="only image files are allowed")
+
+    object_key = build_object_key(file.filename or "image.png", prefix)
+    content_type = guess_content_type(file.filename or "image.png", file.content_type)
+    try:
+        upload_attempts, head_meta = _upload_object_with_retry(content, object_key, content_type, request_id)
+    except Exception as exc:
+        logger.exception(
+            "cos_upload_failed request_id=%s filename=%s key=%s size=%s",
+            request_id,
+            file.filename,
+            object_key,
+            len(content),
+        )
+        raise HTTPException(status_code=500, detail=f"upload to cos failed: {exc}") from exc
+
+    cos_url = f"{PUBLIC_BASE_URL}/{object_key}"
+    public_ok, public_error = (True, None)
+    if VERIFY_PUBLIC_URL:
+        public_ok, public_error = _verify_http_image(cos_url, request_id)
+    if not public_ok:
+        raise HTTPException(status_code=500, detail=f"upload verification failed: {public_error or 'unknown'}")
+
+    logger.info(
+        "cos_upload_success request_id=%s key=%s size=%s attempts=%s elapsed_ms=%s",
+        request_id,
+        object_key,
+        len(content),
+        upload_attempts,
+        int((time.time() - started_at) * 1000),
+    )
+    return {
+        "success": True,
+        "image_url": cos_url,
+        "images": [cos_url],
+        "images_json": f'["{cos_url}"]',
+        "cos_url": cos_url,
+        "bucket": BUCKET,
+        "key": object_key,
+        "content_type": content_type,
+        "size": len(content),
+        "request_id": request_id,
+        "upload_attempts": upload_attempts,
+        "verify_public_url_ok": public_ok,
+        "verified_url_type": "cos_url",
+        "cos_content_length": int(head_meta.get("Content-Length") or len(content)),
+    }
