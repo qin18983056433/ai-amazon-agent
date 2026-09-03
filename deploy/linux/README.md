@@ -28,6 +28,10 @@ docker compose --env-file .env -f compose.yaml up -d cos-upload api gateway
 `http://cos-upload:8899` 访问。它同时负责图片持久化和市场调研 COS
 签名/校验，因此 Linux 生产不再依赖 Windows 的 `192.168.10.12:8899`。
 
+市场调研报告对象键采用精确白名单：`raw.xlsx`、`cleaned.xlsx`、
+`review.xlsx`、`report.xlsx`、`report.md`。不得放宽为任意
+`reports/*.xlsx`；详细规则见 `services/cos-upload/README.md`。
+
 首次切换时应先单独启动并验证上传服务，再重建 API：
 
 ```bash

@@ -47,7 +47,7 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 logger = logging.getLogger("cos-upload-service")
 
 client = CosS3Client(CosConfig(Region=REGION, SecretId=SECRET_ID, SecretKey=SECRET_KEY, Scheme="https"))
-app = FastAPI(title="COS Upload Service", version="1.2.0")
+app = FastAPI(title="COS Upload Service", version="1.2.1")
 
 
 class ArtifactPresignItem(BaseModel):
@@ -85,9 +85,15 @@ def _require_internal_api(authorization: str | None) -> None:
 
 
 def _validate_market_research_key(object_key: str) -> str:
-    key = object_key.strip().replace("\\", "/").lstrip("/")
+    key = object_key.strip()
+    if key.startswith("/") or "\\" in key or any(part in {".", ".."} for part in key.split("/")):
+        raise HTTPException(status_code=400, detail="invalid market research object key")
     prefix = re.escape(MARKET_RESEARCH_COS_PREFIX)
-    pattern = rf"^{prefix}/mr-[0-9a-f]{{32}}/(inputs/[A-Za-z0-9._-]+|reports/(cleaned\.xlsx|review\.xlsx|report\.(xlsx|md)))$"
+    pattern = (
+        rf"^{prefix}/mr-[0-9a-f]{{32}}/"
+        r"(inputs/[A-Za-z0-9._-]+|"
+        r"reports/(raw\.xlsx|cleaned\.xlsx|review\.xlsx|report\.xlsx|report\.md))$"
+    )
     if not re.fullmatch(pattern, key):
         raise HTTPException(status_code=400, detail="invalid market research object key")
     return key
