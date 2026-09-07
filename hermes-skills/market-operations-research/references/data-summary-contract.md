@@ -59,6 +59,12 @@ The final response must include `status_cell_audit` with this shape:
 
 `expected_cells` must equal `real_value_cells` plus all four status counts. `blank_cells` must be zero. Copy the same four counts to `summary.status_cell_counts` so the response validator can reconcile the workbook audit and summary.
 
+## Mandatory data-review gate
+
+When either `待人工审核` or `AI图片识别，待复核` is non-zero, export the workbook as `review_xlsx`, return `status: awaiting_review` and `stage: data_review`, and stop. Do not write or upload the Markdown report and do not emit market conclusions or recommendations.
+
+The user must edit and upload that workbook with role `reviewed_data_summary`. Only `action: report_after_data_review` with `data_review_approved: true` may generate the final report. Use the uploaded workbook as the sole authoritative metric input; do not refresh or overwrite its values. Final output requires both human-review status counts to be zero.
+
 ## Validation
 
 - Verify the five sheet names/order and exact headers.

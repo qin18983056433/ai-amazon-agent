@@ -12,11 +12,13 @@ build/
 node_modules/
 apps/web/dist/
 apps/api/data/market-research/
+apps/api/logs/
 *.local
 deploy/linux/runtime/
 deploy/linux/cloudflared/
 deploy/linux/.env
 deploy/linux/.source-db.env
+deploy/linux/*.tar.gz
 
 # IDE
 .idea/

@@ -10,6 +10,7 @@ const props = defineProps<{
   modelValue: UploadedResearchFile[]
   researchType: 'operations' | 'product_selection'
   compact?: boolean
+  uploadRole?: ResearchFileRole
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: UploadedResearchFile[]] }>()
 
@@ -21,6 +22,8 @@ const roles: Array<{ value: ResearchFileRole; label: string }> = [
   { value: 'keyword_dataset', label: '关键词数据' },
   { value: 'competitor_dataset', label: '竞品数据' },
   { value: 'product_definition', label: '产品规格/排除规则' },
+  { value: 'reviewed_cleaned', label: '人工审核后的清洗表' },
+  { value: 'reviewed_data_summary', label: '人工审核后的数据汇总' },
 ]
 
 function chooseFiles() { input.value?.click() }
@@ -32,13 +35,17 @@ async function onFiles(event: Event) {
   target.value = ''
   error.value = ''
   if (!selected.length) return
-  if (props.modelValue.length + selected.length > 5) { error.value = '每个任务最多上传 5 个文件'; return }
-  const invalid = selected.find((file) => !/\.(xlsx|csv)$/i.test(file.name) || file.size > 20 * 1024 * 1024)
+  const selectedRole = props.uploadRole || 'market_dataset'
+  const isReviewed = selectedRole === 'reviewed_cleaned' || selectedRole === 'reviewed_data_summary'
+  const maxFiles = isReviewed ? 1 : 5
+  if (props.modelValue.length + selected.length > maxFiles) { error.value = isReviewed ? '请只上传一份人工审核后的 .xlsx 表格' : '每个任务最多上传 5 个文件'; return }
+  const allowedPattern = isReviewed ? /\.xlsx$/i : /\.(xlsx|csv)$/i
+  const invalid = selected.find((file) => !allowedPattern.test(file.name) || file.size > 20 * 1024 * 1024)
   if (invalid) { error.value = `${invalid.name} 格式不支持或超过 20MB`; return }
   uploading.value = true
   const uploaded = [...props.modelValue]
   try {
-    for (const file of selected) uploaded.push(await uploadMarketResearchFile(file, 'market_dataset'))
+    for (const file of selected) uploaded.push(await uploadMarketResearchFile(file, selectedRole))
     emit('update:modelValue', uploaded)
   } catch (err) {
     error.value = err instanceof Error ? err.message : '文件上传失败'
@@ -59,9 +66,9 @@ function remove(index: number) { emit('update:modelValue', props.modelValue.filt
   <section class="upload-field" :class="{ 'compact-upload-field': compact }">
     <div class="upload-heading">
       <div v-if="!compact"><strong>上传原始市场数据（可选）</strong><span>.xlsx / .csv · 单文件不超过 20MB · 最多 5 个</span></div>
-      <button type="button" :disabled="uploading || modelValue.length >= 5" @click="chooseFiles">{{ uploading ? '正在上传…' : compact ? '＋ 添加文件' : '选择文件' }}</button>
+      <button type="button" :disabled="uploading || modelValue.length >= (uploadRole === 'reviewed_cleaned' || uploadRole === 'reviewed_data_summary' ? 1 : 5)" @click="chooseFiles">{{ uploading ? '正在上传…' : uploadRole === 'reviewed_data_summary' ? '＋ 上传审核后的数据汇总' : uploadRole === 'reviewed_cleaned' ? '＋ 上传审核后的清洗表' : compact ? '＋ 添加文件' : '选择文件' }}</button>
     </div>
-    <input ref="input" class="hidden-file-input" type="file" accept=".xlsx,.csv" multiple @change="onFiles" />
+    <input ref="input" class="hidden-file-input" type="file" :accept="uploadRole === 'reviewed_cleaned' || uploadRole === 'reviewed_data_summary' ? '.xlsx' : '.xlsx,.csv'" :multiple="uploadRole !== 'reviewed_cleaned' && uploadRole !== 'reviewed_data_summary'" @change="onFiles" />
     <div v-if="!compact" class="upload-guidance">
       <template v-if="researchType === 'operations'">
         <b>运营调研流程：</b>上传卖家精灵原始商品数据后必须填写“数据清洗关键词”。智能体只先完成清洗并保留B列图片，等待人工审核通过后才会获取市场数据和生成最终报告。未上传文件时可直接通过参数和 MCP 调研。
@@ -73,7 +80,14 @@ function remove(index: number) { emit('update:modelValue', props.modelValue.filt
     </div>
     <div v-if="modelValue.length" class="upload-list">
       <article v-for="(item, index) in modelValue" :key="item.file_id">
-        <div><strong>{{ item.original_name }}</strong><span>{{ readableSize(item.size_bytes) }} · 已通过 SHA-256 校验</span></div>
+        <div>
+          <strong>{{ item.original_name }}</strong>
+          <span>{{ readableSize(item.size_bytes) }} · 已通过 SHA-256 校验</span>
+          <span v-if="item.role === 'reviewed_data_summary' && Number(item.inspection?.pending_review_cells) > 0" class="form-error">
+            数据汇总仍有 {{ item.inspection.pending_review_cells }} 个待复核单元格<span v-if="item.inspection.pending_review_locations?.length">（如 {{ item.inspection.pending_review_locations.slice(0, 6).join('、') }}）</span>，可以上传，但完成修改前不能生成报告。
+          </span>
+          <span v-else-if="item.role === 'reviewed_data_summary'">人工审核校验通过，可以继续生成报告。</span>
+        </div>
         <select v-if="!compact" :value="item.role" @change="onRoleChange(index, $event)">
           <option v-for="role in roles" :key="role.value" :value="role.value">{{ role.label }}</option>
         </select>

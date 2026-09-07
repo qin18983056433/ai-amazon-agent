@@ -19,6 +19,7 @@ REQUIRED_KEYS = {
 VALID_STATUSES = {"completed", "partial", "awaiting_review", "needs_input", "failed"}
 MISSING_STATUSES = ("未上架", "数据源无记录", "待人工审核", "AI图片识别，待复核")
 REVIEW_TEXT = "请审核当前已清洗完成的表格"
+DATA_REVIEW_TEXT = "请下载并人工核对数据汇总表"
 
 
 def walk(value: Any, path: str = "$") -> list[str]:
@@ -118,15 +119,29 @@ def validate(payload: Any) -> list[str]:
     artifacts = payload.get("artifacts")
     if isinstance(artifacts, list):
         if status == "awaiting_review":
+            stage = str(payload.get("stage") or "")
+            progress = payload.get("progress")
+            if isinstance(progress, dict):
+                stage = str(progress.get("stage") or stage)
             if len(artifacts) != 1:
-                errors.append("$.artifacts: cleaning stage must contain exactly one artifact")
+                errors.append("$.artifacts: review stage must contain exactly one artifact")
             elif artifacts:
-                errors.extend(validate_artifact(artifacts[0], "cleaned_xlsx", "$.artifacts[0]"))
-            if REVIEW_TEXT not in str(payload.get("assistant_message") or ""):
-                errors.append("$.assistant_message: missing mandatory human-review guidance")
-            audit = payload.get("cleaning_audit")
-            if not isinstance(audit, dict) or audit.get("embedded_images_preserved") is not True:
-                errors.append("$.cleaning_audit.embedded_images_preserved: must be true")
+                errors.extend(validate_artifact(artifacts[0], "review_xlsx" if stage == "data_review" else "cleaned_xlsx", "$.artifacts[0]"))
+            if stage == "data_review":
+                if DATA_REVIEW_TEXT not in str(payload.get("assistant_message") or ""):
+                    errors.append("$.assistant_message: missing mandatory data-review guidance")
+                errors.extend(validate_status_cells(payload))
+                counts = (payload.get("status_cell_audit") or {}).get("status_counts") or {}
+                if sum(int(counts.get(label) or 0) for label in ("待人工审核", "AI图片识别，待复核")) <= 0:
+                    errors.append("$.status_cell_audit: data_review requires at least one human-review status")
+                if payload.get("conclusions"):
+                    errors.append("$.conclusions: must be empty before data review is approved")
+            else:
+                if REVIEW_TEXT not in str(payload.get("assistant_message") or ""):
+                    errors.append("$.assistant_message: missing mandatory human-review guidance")
+                audit = payload.get("cleaning_audit")
+                if not isinstance(audit, dict) or audit.get("embedded_images_preserved") is not True:
+                    errors.append("$.cleaning_audit.embedded_images_preserved: must be true")
         elif status in {"completed", "partial"}:
             if len(artifacts) != 2:
                 errors.append("$.artifacts: final stage must contain exactly xlsx and md")
@@ -135,6 +150,10 @@ def validate(payload: Any) -> list[str]:
                 for expected_type in ("xlsx", "md"):
                     errors.extend(validate_artifact(by_type.get(expected_type), expected_type, f"$.artifacts[{expected_type}]"))
             errors.extend(validate_status_cells(payload))
+            counts = (payload.get("status_cell_audit") or {}).get("status_counts") or {}
+            for label in ("待人工审核", "AI图片识别，待复核"):
+                if counts.get(label) != 0:
+                    errors.append(f"$.status_cell_audit.status_counts.{label}: must equal zero before final report")
 
     errors.extend(walk(payload))
     return errors

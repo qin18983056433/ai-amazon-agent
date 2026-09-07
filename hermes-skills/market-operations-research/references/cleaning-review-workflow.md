@@ -22,3 +22,5 @@ The response must contain both messages:
 2. `请审核当前已清洗完成的表格，审核通过没有修改请回复：继续执行。如果需要修改请直接上传修改后的文件回复：已修改，继续执行`
 
 Resume only when the backend sends `action: research_after_review` and `review_approved: true`. A revised user-uploaded workbook takes priority over the prior cleaned artifact.
+
+This approval unlocks data collection, not automatic report generation. After the data summary is populated, apply the second review gate from the data-summary contract. Report generation resumes only with `action: report_after_data_review`, exactly one `reviewed_data_summary` upload, and `data_review_approved: true`.

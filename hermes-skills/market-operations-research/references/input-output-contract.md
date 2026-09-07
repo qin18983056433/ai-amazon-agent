@@ -4,7 +4,7 @@
 
 ```json
 {
-  "action": "clean | research_after_review | research | capability_check",
+  "action": "clean | research_after_review | research | report_after_data_review | capability_check",
   "request_id": "mr-...",
   "product_name": "钢筋钉",
   "marketplaces": ["US"],
@@ -12,6 +12,7 @@
   "cleaning_keywords": ["stakes"],
   "user_message": "请清洗并开始",
   "review_approved": false,
+  "data_review_approved": false,
   "review_message": null,
   "input_files": [],
   "artifact_upload_targets": [],
@@ -26,7 +27,7 @@
 }
 ```
 
-`request_id`, `product_name`, and at least one marketplace are required. When `input_files` is non-empty, `cleaning_keywords` is required for `clean`; `research_after_review` additionally requires `review_approved: true`.
+`request_id`, `product_name`, and at least one marketplace are required. When `input_files` is non-empty, `cleaning_keywords` is required for `clean`; `research_after_review` additionally requires `review_approved: true`. `report_after_data_review` requires exactly one `reviewed_data_summary` input and `data_review_approved: true`.
 
 ### HTTP-layer validation boundary
 
@@ -48,11 +49,17 @@ The response message must be:
 
 The artifact record must use `type: cleaned_xlsx`, `storage: cos`, the assigned object key, original filename metadata, positive `size_bytes`, and a lowercase 64-character SHA-256.
 
+## Data-review response
+
+After research, if `待人工审核` or `AI图片识别，待复核` is non-zero, return `status: awaiting_review`, `stage: data_review`, exactly one `review_xlsx`, and no Markdown artifact or conclusions. Include a reconciled `status_cell_audit` and this guidance:
+
+`数据汇总表仍包含“待人工审核”或“AI图片识别，待复核”数据，暂不生成市场分析报告。\n请下载并人工核对数据汇总表，修改完成后上传该表并回复：已修改，继续生成报告。`
+
 ## Final response
 
 The final response must contain exactly one `xlsx` and one `md` artifact. The `xlsx` is the approved five-sheet data-summary workbook; the `md` is the operations report. Do not return a market-access workbook or selection report.
 
-Every final response must include `status_cell_audit` with zero unexplained blanks and the exact four-status vocabulary from the data-summary contract. `summary.status_cell_counts` must reconcile with it. The summary must also break out status counts for monthly sales, quarterly price, and product attributes. `conclusions` may contain operational observations only and must cite current-task metric/evidence IDs.
+Every final response must include `status_cell_audit` with zero unexplained blanks and the exact four-status vocabulary from the data-summary contract. Both `待人工审核` and `AI图片识别，待复核` must equal zero. `summary.status_cell_counts` must reconcile with it. The summary must also break out status counts for monthly sales, quarterly price, and product attributes. `conclusions` may contain operational observations only and must cite current-task metric/evidence IDs.
 
 ## Capability check
 

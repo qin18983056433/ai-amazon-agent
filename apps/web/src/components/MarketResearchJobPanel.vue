@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { downloadCleanedResearchFile, downloadMarketResearchReport, type MarketResearchJob } from '../api/marketResearch'
+import { downloadCleanedResearchFile, downloadMarketResearchReport, downloadRawResearchFile, downloadReviewResearchFile, type MarketResearchJob } from '../api/marketResearch'
 
 const props = defineProps<{ job: MarketResearchJob | null }>()
 
@@ -27,12 +27,15 @@ const statusAudit = computed<Record<string, any> | null>(() => {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null
 })
 const missingStatusLabels = ['未上架', '数据源无记录', '待人工审核', 'AI图片识别，待复核']
-const downloading = ref<'xlsx' | 'md' | ''>('')
+const downloading = ref<'xlsx' | 'md' | 'report_zip' | 'raw_xlsx' | 'cleaned_xlsx' | 'review_xlsx' | ''>('')
 const downloadError = ref('')
 const canDownload = computed(() => !!props.job && ['completed', 'partial'].includes(props.job.status))
-const canDownloadCleaned = computed(() => props.job?.status === 'awaiting_review')
+const canDownloadRaw = computed(() => props.job?.status === 'needs_input' && props.job.stage === 'raw_data_ready')
+const isCollectionPartial = computed(() => props.job?.status === 'needs_input' && props.job.stage === 'collect_partial')
+const awaitingDataReview = computed(() => props.job?.status === 'awaiting_review' && props.job.stage === 'data_review')
+const canDownloadCleaned = computed(() => props.job?.status === 'awaiting_review' && !awaitingDataReview.value)
 
-async function download(format: 'xlsx' | 'md') {
+async function download(format: 'xlsx' | 'md' | 'report_zip') {
   if (!props.job || downloading.value) return
   downloading.value = format
   downloadError.value = ''
@@ -47,10 +50,28 @@ async function download(format: 'xlsx' | 'md') {
 
 async function downloadCleaned() {
   if (!props.job || downloading.value) return
-  downloading.value = 'xlsx'
+  downloading.value = 'cleaned_xlsx'
   downloadError.value = ''
   try { await downloadCleanedResearchFile(props.job) }
   catch (error) { downloadError.value = error instanceof Error ? error.message : '清洗文件下载失败' }
+  finally { downloading.value = '' }
+}
+
+async function downloadReview() {
+  if (!props.job || downloading.value) return
+  downloading.value = 'review_xlsx'
+  downloadError.value = ''
+  try { await downloadReviewResearchFile(props.job) }
+  catch (error) { downloadError.value = error instanceof Error ? error.message : '待审核数据汇总下载失败' }
+  finally { downloading.value = '' }
+}
+
+async function downloadRaw() {
+  if (!props.job || downloading.value) return
+  downloading.value = 'raw_xlsx'
+  downloadError.value = ''
+  try { await downloadRawResearchFile(props.job) }
+  catch (error) { downloadError.value = error instanceof Error ? error.message : '原始市场数据下载失败' }
   finally { downloading.value = '' }
 }
 
@@ -89,12 +110,27 @@ function summaryText(): string {
     <div class="progress-track"><span :style="{ width: `${job.progress_percent}%` }"></span></div>
     <div v-if="canDownload" class="report-downloads">
       <button type="button" :disabled="!!downloading" @click="download('xlsx')">{{ downloading === 'xlsx' ? '正在生成…' : '下载 Excel 报告' }}</button>
-      <button type="button" :disabled="!!downloading" @click="download('md')">{{ downloading === 'md' ? '正在生成…' : '下载 Markdown 报告' }}</button>
+      <button v-if="job.research_type === 'product_selection'" type="button" :disabled="!!downloading" @click="download('report_zip')">{{ downloading === 'report_zip' ? '正在生成…' : '下载 Markdown 报告包' }}</button>
+      <button v-else type="button" :disabled="!!downloading" @click="download('md')">{{ downloading === 'md' ? '正在生成…' : '下载 Markdown 报告' }}</button>
+    </div>
+    <div v-if="canDownloadRaw" class="message attention-message review-download">
+      <strong>原始产品市场数据文件已生成</strong>
+      <p>{{ result.assistant_message || '请在右侧下载。数据清洗请输入需要清洗的关键词。' }}</p>
+      <button type="button" :disabled="!!downloading" @click="downloadRaw">{{ downloading === 'raw_xlsx' ? '正在下载…' : '下载原始市场 Excel' }}</button>
+    </div>
+    <div v-if="isCollectionPartial" class="message warning-message">
+      <strong>本次未生成原始市场数据文件</strong>
+      <p>{{ result.assistant_message || '采集结果不完整，已在原始数据阶段停止。请重试采集，不要继续清洗。' }}</p>
     </div>
     <div v-if="canDownloadCleaned" class="message attention-message review-download">
       <strong>清洗已完成，请先人工审核图片列</strong>
       <p>{{ result.assistant_message || '根据图片列判断是否为同类产品；相同类保留，不相关删除。' }}</p>
       <button type="button" :disabled="!!downloading" @click="downloadCleaned">{{ downloading ? '正在下载…' : '下载清洗后的 Excel' }}</button>
+    </div>
+    <div v-if="awaitingDataReview" class="message attention-message review-download">
+      <strong>数据汇总仍有待复核内容，分析报告尚未生成</strong>
+      <p>{{ result.assistant_message || '请下载数据汇总表，人工修改所有“待人工审核”和“AI图片识别，待复核”单元格，再把修改后的表格上传。' }}</p>
+      <button type="button" :disabled="!!downloading" @click="downloadReview">{{ downloading ? '正在下载…' : '下载待审核数据汇总' }}</button>
     </div>
     <p v-if="downloadError" class="form-error">{{ downloadError }}</p>
     <p v-if="job.status === 'running' || job.status === 'queued'" class="running-note">

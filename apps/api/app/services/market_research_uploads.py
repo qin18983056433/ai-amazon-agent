@@ -17,7 +17,15 @@ from app.core.config import get_settings
 MAX_FILE_SIZE = 20 * 1024 * 1024
 MAX_FILES_PER_JOB = 5
 ALLOWED_EXTENSIONS = {'.xlsx', '.csv'}
-ALLOWED_ROLES = {'market_dataset', 'keyword_dataset', 'competitor_dataset', 'product_definition'}
+ALLOWED_ROLES = {'market_dataset', 'keyword_dataset', 'competitor_dataset', 'product_definition', 'reviewed_cleaned', 'reviewed_data_summary'}
+DATA_SUMMARY_SHEETS = ['数据汇总', '品牌', '市场需求', '销售量', '平均单价']
+DATA_SUMMARY_HEADER_PREFIXES = (
+    # Product-selection V3 template.
+    ['ASIN', '品牌', '颜色', '形状', '尺寸（inch，英寸）', '直径', '数量（pcs）'],
+    # Keep accepting the current operations template until that workflow is upgraded.
+    ['ASIN', '品牌', '颜色', '形状', '尺寸（ft）', '直径', '数量（pcs）'],
+)
+PENDING_REVIEW_LABELS = ('待人工审核', 'AI图片识别，待复核')
 REPORT_SHEET_NAMES = {
     '说明与口径', '市场概览', '市场需求', 'ASIN明细', '月度趋势', '品牌分析', '价格分析', '属性分析', '评分评论', '数据质量',
     '00_结论总览', '01_数据质量', '02_品牌前列分析', '03_价格段分析', '04_Review段分析', '05_评分段分析',
@@ -47,7 +55,54 @@ def _xlsx_sheet_names(archive: ZipFile) -> set[str]:
     return {node.attrib.get('name', '') for node in root.findall('.//m:sheet', namespace)}
 
 
-def _validate_xlsx(content: bytes) -> dict[str, Any]:
+def _validate_reviewed_data_summary(content: bytes) -> dict[str, Any]:
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(BytesIO(content), read_only=True, data_only=False)
+    try:
+        if workbook.sheetnames != DATA_SUMMARY_SHEETS:
+            raise ValueError(f'人工审核表必须且只能包含以下工作表并保持顺序：{"、".join(DATA_SUMMARY_SHEETS)}')
+        worksheet = workbook['数据汇总']
+        header_width = len(DATA_SUMMARY_HEADER_PREFIXES[0])
+        headers = [str(worksheet.cell(1, index).value or '').strip() for index in range(1, header_width + 1)]
+        if headers not in DATA_SUMMARY_HEADER_PREFIXES:
+            raise ValueError('数据汇总表头不符合模板，禁止上传其他报表或原始数据')
+        market_demand_headers = [
+            str(workbook['市场需求'].cell(1, index).value or '').strip()
+            for index in range(1, header_width + 1)
+        ]
+        if market_demand_headers != headers:
+            raise ValueError('市场需求表头与数据汇总不一致，禁止上传其他报表或原始数据')
+        asins: set[str] = set()
+        data_rows = 0
+        for row in worksheet.iter_rows(min_row=2):
+            asin = str(row[0].value or '').strip().upper()
+            if not asin:
+                continue
+            data_rows += 1
+            if asin in asins:
+                raise ValueError(f'数据汇总存在重复 ASIN：{asin}')
+            asins.add(asin)
+        pending_locations = [
+            cell.coordinate
+            for row in worksheet.iter_rows(min_row=2)
+            for cell in row
+            if any(label in str(cell.value or '') for label in PENDING_REVIEW_LABELS)
+        ]
+        pending_cells = len(pending_locations)
+        if not data_rows:
+            raise ValueError('数据汇总没有可用于生成报告的 ASIN 数据')
+        return {
+            'sheet_names': workbook.sheetnames,
+            'data_rows': data_rows,
+            'pending_review_cells': pending_cells,
+            'pending_review_locations': pending_locations[:20],
+        }
+    finally:
+        workbook.close()
+
+
+def _validate_xlsx(content: bytes, role: str) -> dict[str, Any]:
     if not content.startswith(b'PK\x03\x04'):
         raise ValueError('文件扩展名为 .xlsx，但文件内容不是有效的 Excel 工作簿')
     try:
@@ -59,11 +114,13 @@ def _validate_xlsx(content: bytes) -> dict[str, Any]:
                 raise ValueError('不支持包含宏的 Excel 文件')
             if any(name.startswith('xl/externalLinks/') for name in names):
                 raise ValueError('不支持包含外部链接的 Excel 文件')
-            if any(b'<f' in archive.read(name) for name in names if name.startswith('xl/worksheets/') and name.endswith('.xml')):
+            if role != 'reviewed_data_summary' and any(b'<f' in archive.read(name) for name in names if name.startswith('xl/worksheets/') and name.endswith('.xml')):
                 raise ValueError('不支持包含公式的 Excel 文件，请先粘贴为值后上传')
             sheet_names = _xlsx_sheet_names(archive)
-            if len(sheet_names & REPORT_SHEET_NAMES) >= 3:
+            if role != 'reviewed_data_summary' and len(sheet_names & REPORT_SHEET_NAMES) >= 3:
                 raise ValueError('检测到这是已生成的市场调研报告，请上传卖家精灵/西柚导出的原始市场数据')
+            if role == 'reviewed_data_summary':
+                return _validate_reviewed_data_summary(content)
             return {'sheet_names': sorted(sheet_names)}
     except BadZipFile as exc:
         raise ValueError('Excel 文件已损坏或格式不正确') from exc
@@ -101,7 +158,9 @@ def save_upload(user_id: int, filename: str, content_type: str, content: bytes, 
     extension = Path(safe_name).suffix.lower()
     if extension not in ALLOWED_EXTENSIONS:
         raise ValueError('仅支持 .xlsx 和 .csv 文件')
-    inspection = _validate_xlsx(content) if extension == '.xlsx' else _validate_csv(content)
+    if role in {'reviewed_cleaned', 'reviewed_data_summary'} and extension != '.xlsx':
+        raise ValueError('人工审核后的表格必须上传 .xlsx 文件')
+    inspection = _validate_xlsx(content, role) if extension == '.xlsx' else _validate_csv(content)
 
     file_id = f'mrf-{uuid4().hex}'
     directory = _upload_root() / str(user_id) / file_id
@@ -167,6 +226,10 @@ def resolve_job_uploads(user_id: int, references: list[dict[str, Any]]) -> list[
         role = str(reference.get('role') or metadata.get('role') or '')
         if role not in ALLOWED_ROLES:
             raise ValueError('不支持的文件用途')
+        if role == 'reviewed_data_summary' and metadata.get('role') != 'reviewed_data_summary':
+            raise ValueError('人工审核后的数据汇总必须以 reviewed_data_summary 用途重新上传并通过模板校验')
+        if role == 'reviewed_cleaned' and metadata.get('role') != 'reviewed_cleaned':
+            raise ValueError('人工审核后的清洗表必须以 reviewed_cleaned 用途重新上传')
         resolved.append({
             'file_id': file_id,
             'original_name': metadata['original_name'],
@@ -176,5 +239,6 @@ def resolve_job_uploads(user_id: int, references: list[dict[str, Any]]) -> list[
             'size_bytes': metadata['size_bytes'],
             'sha256': metadata['sha256'],
             'role': role,
+            'inspection': metadata.get('inspection') or {},
         })
     return resolved

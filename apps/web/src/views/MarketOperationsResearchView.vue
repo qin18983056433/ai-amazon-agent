@@ -12,11 +12,13 @@ import {
 } from '../api/marketResearch'
 
 type ChatRole = 'assistant' | 'user'
-interface ChatMessage { id: string; role: ChatRole; text: string; files?: string[] }
+interface ChatMessage { id: string; role: ChatRole; text: string; files?: string[]; notice?: string }
 
-const GREETING = '你好，我是乐萍市场分析智能体。请直接告诉我需要调研的产品和站点，也可以上传卖家精灵原始商品数据文件。我会先清洗上传文件，等待你审核后再生成市场分析报告和数据汇总表格 😊'
-const messages = ref<ChatMessage[]>([{ id: 'greeting', role: 'assistant', text: GREETING }])
+const GREETING = '你好，我是乐萍市场分析智能体。请直接告诉我需要调研的产品，也可以上传卖家精灵原始商品数据文件。我会先清洗并等待审核；数据汇总如仍有待复核项，会再次请你修改确认，之后才生成市场分析报告 😊'
+const SITE_NOTICE = '⚠ 开始任务前请先确认下方“目标站点”。如需同时调研多个站点，请在消息中明确写出全部站点。'
+const messages = ref<ChatMessage[]>([{ id: 'greeting', role: 'assistant', text: GREETING, notice: SITE_NOTICE }])
 const messageInput = ref('')
+const marketplace = ref('US')
 const cleaningKeywords = ref('')
 const composerFiles = ref<UploadedResearchFile[]>([])
 const currentJob = ref<MarketResearchJob | null>(null)
@@ -28,8 +30,9 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const finalStatuses = new Set(['awaiting_review', 'completed', 'partial', 'needs_input', 'failed'])
 const awaitingReview = computed(() => currentJob.value?.status === 'awaiting_review')
+const awaitingDataReview = computed(() => awaitingReview.value && currentJob.value?.stage === 'data_review')
 const canSend = computed(() => !!messageInput.value.trim() && !sending.value)
-const detectedMarkets = computed(() => inferMarketplaces(messageInput.value))
+const detectedMarkets = computed(() => inferMarketplaces(messageInput.value).length ? inferMarketplaces(messageInput.value) : [marketplace.value])
 const detectedProduct = computed(() => inferProductName(messageInput.value, composerFiles.value))
 
 function id(prefix: string) { return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}` }
@@ -45,7 +48,7 @@ function inferMarketplaces(text: string): string[] {
     ['ES', /西班牙站|\bES\b/i], ['CA', /加拿大站|\bCA\b/i],
   ]
   const found = rules.filter(([, pattern]) => pattern.test(text)).map(([code]) => code)
-  return found.length ? found : ['US']
+  return found
 }
 
 function inferProductName(text: string, files: UploadedResearchFile[]): string {
@@ -65,6 +68,7 @@ function inferProductName(text: string, files: UploadedResearchFile[]): string {
 
 function assistantMessage(job: MarketResearchJob): string {
   const result = job.result || {}
+  if (job.status === 'awaiting_review' && job.stage === 'data_review') return String(result.assistant_message || '数据汇总仍有待复核内容，暂不生成分析报告。请下载并修改数据汇总，完成后重新上传并回复“已修改，继续生成报告”。')
   if (job.status === 'awaiting_review') return String(result.assistant_message || '清洗已完成。请下载清洗后的表格，根据图片列审核；确认无误后回复“继续执行”，有修改则上传修改后的文件并回复“已修改，继续执行”。')
   if (job.status === 'completed') return '市场调研已完成，Excel 数据汇总和 Markdown 分析报告已生成，请在右侧结果区下载。'
   if (job.status === 'partial') return '调研已部分完成，现有真实数据和未解决项已写入报告，请在右侧下载并查看数据限制。'
@@ -102,9 +106,20 @@ async function send() {
     error.value = '上传原始文件时，请填写数据清洗关键词'
     return
   }
+  if (awaitingDataReview.value && composerFiles.value.length !== 1) {
+    error.value = '请上传一份人工修改完成的数据汇总.xlsx 后再继续生成报告'
+    return
+  }
+  if (awaitingDataReview.value && Number(composerFiles.value[0]?.inspection?.pending_review_cells) > 0) {
+    const file = composerFiles.value[0]
+    const locations = file.inspection.pending_review_locations?.slice(0, 10).join('、')
+    error.value = `数据汇总仍有 ${file.inspection.pending_review_cells} 个待复核单元格${locations ? `（如 ${locations}）` : ''}，请修改并保存后重新上传`
+    return
+  }
   sending.value = true
   error.value = ''
   const files = [...composerFiles.value]
+  const wasAwaitingDataReview = awaitingDataReview.value
   append('user', text, files.map((item) => item.original_name))
   try {
     if (awaitingReview.value && currentJob.value) {
@@ -112,9 +127,12 @@ async function send() {
         message: text,
         input_files: files.map(({ file_id, role }) => ({ file_id, role })),
       })
-      append('assistant', files.length ? '已收到修改后的文件，正在基于人工审核结果继续调研。' : '审核已确认，正在继续获取真实市场数据并生成最终文件。')
+      append('assistant', wasAwaitingDataReview
+        ? '已收到人工审核后的数据汇总，正在严格依据该表生成最终分析报告。'
+        : files.length ? '已收到修改后的清洗文件，正在基于人工审核结果获取真实市场数据。' : '清洗审核已确认，正在继续获取真实市场数据并生成数据汇总。')
     } else {
-      const marketplaces = inferMarketplaces(text)
+      const inferredMarketplaces = inferMarketplaces(text)
+      const marketplaces = inferredMarketplaces.length ? inferredMarketplaces : [marketplace.value]
       const productName = inferProductName(text, files)
       currentJob.value = await createOperationsResearch({
         product_name: productName,
@@ -158,7 +176,7 @@ function openHistory(job: MarketResearchJob) {
   currentJob.value = job
   const request = job.request || {}
   const priorMessage = typeof request.user_message === 'string' ? request.user_message : `查看 ${job.product_name} 的调研任务`
-  messages.value = [{ id: 'greeting', role: 'assistant', text: GREETING }, { id: id('user'), role: 'user', text: priorMessage }, { id: id('assistant'), role: 'assistant', text: assistantMessage(job) }]
+  messages.value = [{ id: 'greeting', role: 'assistant', text: GREETING, notice: SITE_NOTICE }, { id: id('user'), role: 'user', text: priorMessage }, { id: id('assistant'), role: 'assistant', text: assistantMessage(job) }]
   lastAnnounced.value = `${job.id}:${job.status}:${job.stage}`
   if (!finalStatuses.has(job.status)) startPolling()
 }
@@ -188,27 +206,34 @@ onUnmounted(stopPolling)
               <div v-if="item.role === 'assistant'" class="message-avatar">乐</div>
               <div class="message-content">
                 <p>{{ item.text }}</p>
+                <p v-if="item.notice" class="message-site-notice">{{ item.notice }}</p>
                 <div v-if="item.files?.length" class="message-files"><span v-for="file in item.files" :key="file">📎 {{ file }}</span></div>
               </div>
             </article>
           </div>
 
           <div class="agent-composer">
+            <div v-if="!awaitingReview" class="cleaning-keyword-line marketplace-selector">
+              <label for="operations-marketplace">目标站点</label>
+              <select id="operations-marketplace" v-model="marketplace">
+                <option v-for="code in ['US','JP','UK','DE','FR','IT','ES','CA']" :key="code" :value="code">{{ code }}</option>
+              </select>
+            </div>
             <div v-if="composerFiles.length && !awaitingReview" class="cleaning-keyword-line">
               <label for="cleaning-keywords">数据清洗关键词</label>
               <input id="cleaning-keywords" v-model="cleaningKeywords" placeholder="必填，例如：stakes；多个词用逗号分隔" />
             </div>
             <textarea
               v-model="messageInput"
-              :placeholder="awaitingReview ? '审核无修改请输入：继续执行；有修改请添加文件后输入：已修改，继续执行' : '例如：请分析钢筋钉美国站和英国站，或上传卖家精灵原始文件…'"
+              :placeholder="awaitingDataReview ? '请先上传修改完成的数据汇总.xlsx，再输入：已修改，继续生成报告' : awaitingReview ? '审核无修改请输入：继续执行；有修改请添加文件后输入：已修改，继续执行' : '例如：请分析钢筋钉美国站和英国站，或上传卖家精灵原始文件…'"
               rows="3"
               @keydown="onComposerKeydown"
             ></textarea>
             <div class="composer-footer">
-              <MarketResearchUploadField v-model="composerFiles" research-type="operations" compact />
+              <MarketResearchUploadField v-model="composerFiles" research-type="operations" compact :upload-role="awaitingDataReview ? 'reviewed_data_summary' : undefined" />
               <div class="composer-context">
                 <span v-if="messageInput.trim() && !awaitingReview">识别：{{ detectedProduct }} · {{ detectedMarkets.join(' / ') }}</span>
-                <span v-else>{{ awaitingReview ? '正在等待人工审核确认' : 'Enter 发送，Shift + Enter 换行' }}</span>
+                <span v-else>{{ awaitingDataReview ? '等待上传人工修改后的数据汇总' : awaitingReview ? '正在等待清洗结果审核确认' : 'Enter 发送，Shift + Enter 换行' }}</span>
               </div>
               <button class="composer-send" type="button" :disabled="!canSend" @click="send">{{ sending ? '发送中' : '发送 ↑' }}</button>
             </div>

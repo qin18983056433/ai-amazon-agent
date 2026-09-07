@@ -41,10 +41,11 @@ class CosTransferContractTests(unittest.TestCase):
         self.assertRegex(self.job_id, r'^mr-[0-9a-f]{32}$')
         keys = {
             f'market-research/{self.job_id}/reports/cleaned.xlsx',
+            f'market-research/{self.job_id}/reports/review.xlsx',
             f'market-research/{self.job_id}/reports/report.xlsx',
             f'market-research/{self.job_id}/reports/report.md',
         }
-        self.assertEqual(len(keys), 3)
+        self.assertEqual(len(keys), 4)
         self.assertTrue(all(re.fullmatch(r'market-research/mr-[0-9a-f]{32}/reports/[^/]+', key) for key in keys))
 
     def test_cleaned_artifact_contract(self) -> None:
@@ -60,6 +61,10 @@ class CosTransferContractTests(unittest.TestCase):
         md = artifact('md', f'market-research/{self.job_id}/reports/report.md')
         self.assertEqual(self.validator.validate_artifact(xlsx, 'xlsx', '$.artifacts[xlsx]'), [])
         self.assertEqual(self.validator.validate_artifact(md, 'md', '$.artifacts[md]'), [])
+
+    def test_data_review_artifact_contract(self) -> None:
+        review = artifact('review_xlsx', f'market-research/{self.job_id}/reports/review.xlsx')
+        self.assertEqual(self.validator.validate_artifact(review, 'review_xlsx', '$.artifacts[review_xlsx]'), [])
 
     def test_signed_urls_and_paths_are_rejected(self) -> None:
         for forbidden in ('upload_url', 'download_url', 'local_path', 'source_path', 'stored_path'):

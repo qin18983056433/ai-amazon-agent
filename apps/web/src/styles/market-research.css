@@ -58,6 +58,7 @@
 .upload-list article strong, .upload-list article span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .upload-list article span { margin-top: 3px; color: #64748b; font-size: 11px; }
 .upload-list select { width: 100%; border: 1px solid rgba(148,163,184,.2); border-radius: 10px; padding: 8px; color: #f8fafc; background: #0f172a; }
+.upload-list select option { color: #0f172a; background: #ffffff; }
 .remove-upload { color: #fecaca; border-color: rgba(248,113,113,.28); background: rgba(127,29,29,.18); }
 .market-picker { display: flex; flex-wrap: wrap; gap: 9px; }
 .market-chip { border: 1px solid rgba(148,163,184,.2); border-radius: 12px; padding: 10px 14px; color: #cbd5e1; background: rgba(2,6,23,.36); font-weight: 900; cursor: pointer; }
@@ -151,6 +152,7 @@
 .message-content { border: 1px solid rgba(148,163,184,.13); border-radius: 6px 18px 18px 18px; padding: 13px 15px; color: #dbeafe; background: rgba(30,41,59,.72); box-shadow: 0 10px 30px rgba(0,0,0,.12); }
 .agent-message.user .message-content { border-radius: 18px 6px 18px 18px; border-color: rgba(34,211,238,.24); color: #ecfeff; background: rgba(8,145,178,.2); }
 .message-content p { margin: 0; white-space: pre-wrap; line-height: 1.7; }
+.message-content .message-site-notice { margin-top: 10px; color: #facc15; font-weight: 850; }
 .message-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .message-files span { max-width: 260px; overflow: hidden; border-radius: 9px; padding: 6px 9px; color: #bae6fd; background: rgba(2,6,23,.38); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .agent-composer { margin: 0 16px 16px; border: 1px solid rgba(148,163,184,.24); border-radius: 20px; background: rgba(2,6,23,.72); box-shadow: 0 16px 50px rgba(0,0,0,.28); }
@@ -160,6 +162,10 @@
 .cleaning-keyword-line { display: grid; grid-template-columns: auto minmax(0,1fr); align-items: center; gap: 10px; margin: 12px 14px 0; border-radius: 12px; padding: 9px 11px; background: rgba(120,53,15,.22); }
 .cleaning-keyword-line label { color: #fde68a; font-size: 12px; font-weight: 850; }
 .cleaning-keyword-line input { min-width: 0; border: 0; outline: 0; color: #fff7ed; background: transparent; font: inherit; }
+.marketplace-selector { margin: 14px 14px 4px; border: 1px solid rgba(250,204,21,.3); border-radius: 16px; padding: 14px 16px; background: rgba(120,53,15,.28); }
+.marketplace-selector label { font-size: 14px; font-weight: 950; letter-spacing: .02em; }
+.cleaning-keyword-line.marketplace-selector select { width: 100%; min-height: 46px; box-sizing: border-box; border: 1px solid rgba(250,204,21,.2); border-radius: 12px; padding: 10px 14px; outline: none; color: #fff7ed; background: rgba(15,23,42,.82); font: inherit; font-size: 16px; font-weight: 850; cursor: pointer; }
+.cleaning-keyword-line.marketplace-selector select option { color: #0f172a; background: #fff; }
 .composer-footer { display: flex; align-items: center; gap: 10px; padding: 8px 10px 10px; }
 .composer-context { min-width: 0; flex: 1; color: #64748b; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-send { flex: 0 0 auto; border: 0; border-radius: 12px; padding: 10px 13px; color: #06202a; background: linear-gradient(135deg,#22d3ee,#93c5fd); font: inherit; font-size: 12px; font-weight: 950; cursor: pointer; }

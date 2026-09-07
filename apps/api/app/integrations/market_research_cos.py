@@ -12,6 +12,7 @@ from app.core.config import get_settings
 
 XLSX_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 MD_CONTENT_TYPE = 'text/markdown; charset=utf-8'
+ZIP_CONTENT_TYPE = 'application/zip'
 
 
 class MarketResearchCosError(RuntimeError):
@@ -100,13 +101,37 @@ def prepare_cos_transport(
         ])
         input_specs.append((item, object_key, put_id, get_id))
 
-    if phase not in {'clean', 'final'}:
+    if phase not in {'clean', 'research', 'final', 'selection_raw', 'selection_clean', 'selection_data_review', 'selection_rule_prompt'}:
         raise MarketResearchCosError('Unsupported market research artifact phase')
     report_label = '运营市场调研' if research_type == 'operations' else '选品市场准入分析'
-    if phase == 'clean':
+    if phase == 'selection_raw':
+        report_names = {'raw_xlsx': f'{product_name}_原始市场数据.xlsx'}
+        report_types = {'raw_xlsx': XLSX_CONTENT_TYPE}
+        object_names = {'raw_xlsx': 'raw.xlsx'}
+    elif phase in {'clean', 'selection_clean'}:
         report_names = {'cleaned_xlsx': f'{product_name}_清洗后数据.xlsx'}
         report_types = {'cleaned_xlsx': XLSX_CONTENT_TYPE}
         object_names = {'cleaned_xlsx': 'cleaned.xlsx'}
+    elif phase == 'selection_data_review':
+        report_names = {'review_xlsx': f'{product_name}_待人工审核数据汇总.xlsx'}
+        report_types = {'review_xlsx': XLSX_CONTENT_TYPE}
+        object_names = {'review_xlsx': 'review.xlsx'}
+    elif phase == 'selection_rule_prompt':
+        report_names = {}
+        report_types = {}
+        object_names = {}
+    elif phase == 'research':
+        report_names = {
+            'review_xlsx': f'{product_name}_待人工审核数据汇总.xlsx',
+            'xlsx': f'{product_name}_{report_label}.xlsx',
+            'md': f'{product_name}_{report_label}.md',
+        }
+        report_types = {'review_xlsx': XLSX_CONTENT_TYPE, 'xlsx': XLSX_CONTENT_TYPE, 'md': MD_CONTENT_TYPE}
+        object_names = {'review_xlsx': 'review.xlsx', 'xlsx': 'report.xlsx', 'md': 'report.md'}
+    elif phase == 'final' and research_type == 'product_selection':
+        report_names = {'xlsx': f'{product_name}_{report_label}.xlsx', 'report_zip': f'{product_name}_{report_label}_Markdown报告.zip'}
+        report_types = {'xlsx': XLSX_CONTENT_TYPE, 'report_zip': ZIP_CONTENT_TYPE}
+        object_names = {'xlsx': 'report.xlsx', 'report_zip': 'report.zip'}
     else:
         report_names = {'xlsx': f'{product_name}_{report_label}.xlsx', 'md': f'{product_name}_{report_label}.md'}
         report_types = {'xlsx': XLSX_CONTENT_TYPE, 'md': MD_CONTENT_TYPE}
@@ -182,11 +207,18 @@ def verify_cos_artifacts(job_id: str, result: dict[str, Any], phase: str = 'fina
 
     reject_sensitive_transport_fields(result)
     manifest = result.get('artifacts') or result.get('artifact_manifest')
-    expected_keys = (
-        {'cleaned_xlsx': f'market-research/{job_id}/reports/cleaned.xlsx'}
-        if phase == 'clean'
-        else {'xlsx': f'market-research/{job_id}/reports/report.xlsx', 'md': f'market-research/{job_id}/reports/report.md'}
-    )
+    if phase == 'selection_raw':
+        expected_keys = {'raw_xlsx': f'market-research/{job_id}/reports/raw.xlsx'}
+    elif phase in {'clean', 'selection_clean'}:
+        expected_keys = {'cleaned_xlsx': f'market-research/{job_id}/reports/cleaned.xlsx'}
+    elif phase in {'data_review', 'selection_data_review'}:
+        expected_keys = {'review_xlsx': f'market-research/{job_id}/reports/review.xlsx'}
+    elif phase == 'selection_rule_prompt':
+        expected_keys = {}
+    elif phase == 'final':
+        expected_keys = {'xlsx': f'market-research/{job_id}/reports/report.xlsx', 'report_zip': f'market-research/{job_id}/reports/report.zip'}
+    else:
+        expected_keys = {'xlsx': f'market-research/{job_id}/reports/report.xlsx', 'md': f'market-research/{job_id}/reports/report.md'}
     if not isinstance(manifest, list) or len(manifest) != len(expected_keys):
         raise MarketResearchCosError('Hermes returned an incomplete COS artifact set for the current workflow stage')
     normalized: dict[str, dict[str, Any]] = {}

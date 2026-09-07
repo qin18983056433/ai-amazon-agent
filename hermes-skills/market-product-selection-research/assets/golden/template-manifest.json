@@ -1,0 +1,7 @@
+{
+  "filename": "选品数据汇总模板.xlsx",
+  "sha256": "9423e2be230bc8a3198a87ff9a9f14f0ceb2dc323144d53cd6a0a3143a7b9df0",
+  "sheet_order": ["数据汇总", "品牌", "市场需求", "销售量", "平均单价"],
+  "leading_headers": ["ASIN", "品牌", "颜色", "形状", "尺寸（inch，英寸）", "直径", "数量（pcs）"],
+  "sample_rows_cleared": true
+}

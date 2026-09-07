@@ -18,7 +18,7 @@ def _clean_market(value: str) -> str:
 
 class MarketResearchInputFile(BaseModel):
     file_id: str = Field(..., min_length=1, max_length=64)
-    role: Literal['market_dataset', 'keyword_dataset', 'competitor_dataset', 'product_definition']
+    role: Literal['market_dataset', 'keyword_dataset', 'competitor_dataset', 'product_definition', 'reviewed_cleaned', 'reviewed_data_summary']
 
 
 class MarketResearchUploadResponse(BaseModel):
@@ -27,7 +27,7 @@ class MarketResearchUploadResponse(BaseModel):
     content_type: str
     size_bytes: int
     sha256: str
-    role: Literal['market_dataset', 'keyword_dataset', 'competitor_dataset', 'product_definition']
+    role: Literal['market_dataset', 'keyword_dataset', 'competitor_dataset', 'product_definition', 'reviewed_cleaned', 'reviewed_data_summary']
     inspection: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -90,9 +90,10 @@ class ProductSelectionResearchCreate(BaseModel):
     competitor_asins: list[str] = Field(default_factory=list, max_length=30)
     new_product_days: int = Field(default=180, ge=30, le=730)
     report_language: Literal['zh-CN'] = 'zh-CN'
-    output_formats: list[Literal['xlsx', 'md']] = Field(default_factory=lambda: ['xlsx', 'md'])
+    output_formats: list[Literal['xlsx', 'report_zip']] = Field(default_factory=lambda: ['xlsx', 'report_zip'])
     input_mode: Literal['mcp_only', 'upload_only', 'hybrid'] | None = None
     input_files: list[MarketResearchInputFile] = Field(default_factory=list, max_length=5)
+    user_message: str = Field(default='', max_length=4000)
 
     @field_validator('product_name')
     @classmethod
@@ -119,6 +120,30 @@ class ProductSelectionResearchCreate(BaseModel):
         if not self.input_files and not any((self.asin, self.category and self.category.strip(), self.keyword and self.keyword.strip())):
             raise ValueError('ASIN、类目、关键词或上传文件至少提供一项')
         return self
+
+
+class ProductSelectionResearchContinue(BaseModel):
+    message: str = Field(default='', max_length=1000)
+    cleaning_keywords: list[str] = Field(default_factory=list, max_length=20)
+    input_files: list[MarketResearchInputFile] = Field(default_factory=list, max_length=1)
+    segmentation_rule_title: str | None = Field(default=None, max_length=255)
+    custom_segmentation_rules: str | None = Field(default=None, max_length=8000)
+
+    @field_validator('message')
+    @classmethod
+    def clean_message(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator('cleaning_keywords')
+    @classmethod
+    def clean_cleaning_keywords(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(item.strip() for item in value if item.strip()))
+
+    @field_validator('segmentation_rule_title', 'custom_segmentation_rules')
+    @classmethod
+    def clean_optional_text(cls, value: str | None) -> str | None:
+        normalized = value.strip() if value else ''
+        return normalized or None
 
 
 class MarketResearchJobResponse(BaseModel):
