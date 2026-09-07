@@ -8,6 +8,16 @@ $webPort = 5173
 $apiPort = 8000
 $cosPort = 8899
 $apiTarget = if ($env:VITE_API_TARGET) { $env:VITE_API_TARGET } else { "http://127.0.0.1:$apiPort" }
+$venvPython = Join-Path $apiDir '.venv\Scripts\python.exe'
+$apiPython = if (Test-Path -LiteralPath $venvPython) { $venvPython } else { 'python' }
+
+foreach ($servicePort in @($webPort, $apiPort)) {
+    $listener = Get-NetTCPConnection -State Listen -LocalPort $servicePort -ErrorAction SilentlyContinue
+    if ($listener) {
+        $ownerPid = ($listener | Select-Object -First 1).OwningProcess
+        throw "Port $servicePort is already in use by PID $ownerPid. Stop the existing service before starting this integrated workspace."
+    }
+}
 
 $cosProcess = $null
 $cosListener = Get-NetTCPConnection -State Listen -LocalPort $cosPort -ErrorAction SilentlyContinue
@@ -30,7 +40,7 @@ if ($cosListener) {
 
 Write-Host "Starting backend on 0.0.0.0:$apiPort..." -ForegroundColor Cyan
 $apiArgs = @('run.py')
-$apiProcess = Start-Process -FilePath 'python' -ArgumentList $apiArgs -WorkingDirectory $apiDir -PassThru -WindowStyle Normal
+$apiProcess = Start-Process -FilePath $apiPython -ArgumentList $apiArgs -WorkingDirectory $apiDir -PassThru -WindowStyle Normal
 
 Start-Sleep -Seconds 2
 
