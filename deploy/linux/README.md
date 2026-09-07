@@ -46,6 +46,19 @@ Skill Manager 位于独立的 `skill-management` profile，不随普通业务容
 docker compose --env-file .env -f compose.yaml --profile skill-management up -d --build hermes-skill-manager
 ```
 
+Linux 上的 Hermes Gateway 运行在宿主机时，推荐使用以下内部地址；reload
+接口必须使用独立 Bearer Token，且不得通过 Gateway 或 Cloudflare 暴露：
+
+```bash
+HERMES_RELOAD_URL=http://host.docker.internal:8642/internal/skills/reload
+HERMES_HEALTH_URL=http://host.docker.internal:8642/health
+```
+
+当前 Hermes 版本未原生暴露 reload REST API 时，先备份 Hermes 的
+`gateway/platforms/api_server.py`，再从 Hermes 仓库根目录应用本目录中的
+`hermes-api-control.patch`。该补丁只增加两个市场调研 Skill 的受限 reload
+入口，并读取 Hermes `.env` 中的 `HERMES_CONTROL_TOKEN`。
+
 发布只允许两个白名单市场调研 Skill 的 `SKILL.md` 与 `references/*.md`。服务会归档当前版本、在同一文件系统原子切换、触发 Hermes reload 和健康检查；任一步失败都会恢复旧目录。API 在切换期间拒绝该模块新任务，并把 Git 待同步清单写入 `/app/data/skill-management/git-outbox`。默认不连接 GitHub；配置专用最小权限 Token 后，管理员可将某条成功发布记录同步为独立 `skill-release/*` 分支和面向 `main` 的 PR，不会直接改写主分支。
 
 首次切换时应先单独启动并验证上传服务，再重建 API：

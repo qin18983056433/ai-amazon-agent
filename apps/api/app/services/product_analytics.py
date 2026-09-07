@@ -56,11 +56,19 @@ def record_module_usage(
         .first()
     )
     if row is None:
-        row = ModuleUsageDaily(user_id=user_id, usage_date=today, module_key=module_key)
-    row.page_view_count += page_views
-    row.api_request_count += api_requests
-    row.api_success_count += api_successes
-    row.api_failure_count += api_failures
+        row = ModuleUsageDaily(
+            user_id=user_id,
+            usage_date=today,
+            module_key=module_key,
+            page_view_count=0,
+            api_request_count=0,
+            api_success_count=0,
+            api_failure_count=0,
+        )
+    row.page_view_count = int(row.page_view_count or 0) + page_views
+    row.api_request_count = int(row.api_request_count or 0) + api_requests
+    row.api_success_count = int(row.api_success_count or 0) + api_successes
+    row.api_failure_count = int(row.api_failure_count or 0) + api_failures
     row.last_used_at = datetime.now(timezone.utc)
     db.add(row)
     db.flush()

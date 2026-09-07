@@ -74,6 +74,42 @@ class ProductAnalyticsTests(unittest.TestCase):
         self.assertEqual(row.api_failure_count, 1)
         db.flush.assert_called_once()
 
+    def test_first_daily_usage_initializes_all_counters(self):
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = None
+
+        row = record_module_usage(
+            db,
+            user_id=9,
+            module_key='market_research',
+            page_views=1,
+        )
+
+        self.assertEqual(row.page_view_count, 1)
+        self.assertEqual(row.api_request_count, 0)
+        self.assertEqual(row.api_success_count, 0)
+        self.assertEqual(row.api_failure_count, 0)
+        db.add.assert_called_once_with(row)
+        db.flush.assert_called_once()
+
+    def test_daily_usage_recovers_legacy_null_counters(self):
+        row = SimpleNamespace(
+            page_view_count=None,
+            api_request_count=None,
+            api_success_count=None,
+            api_failure_count=None,
+            last_used_at=None,
+        )
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = row
+
+        record_module_usage(db, user_id=9, module_key='listing', api_requests=1, api_failures=1)
+
+        self.assertEqual(row.page_view_count, 0)
+        self.assertEqual(row.api_request_count, 1)
+        self.assertEqual(row.api_success_count, 0)
+        self.assertEqual(row.api_failure_count, 1)
+
 
 if __name__ == '__main__':
     unittest.main()
