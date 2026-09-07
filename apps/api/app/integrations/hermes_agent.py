@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from typing import Any
@@ -8,6 +9,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from app.core.config import get_settings
+
+
+logger = logging.getLogger(__name__)
 
 WHITE_LIST_ACTIONS = {
     'create_listing_draft',
@@ -26,7 +30,11 @@ def _build_headers() -> dict[str, str]:
     return headers
 
 
-def _call_chat_completion(messages: list[dict[str, str]], extra: dict | None = None) -> dict[str, Any]:
+def _call_chat_completion(
+    messages: list[dict[str, str]],
+    extra: dict | None = None,
+    timeout_seconds: int | None = None,
+) -> dict[str, Any]:
     settings = get_settings()
     url = f"{settings.hermes_agent_base_url_stripped}/chat/completions"
     payload: dict[str, Any] = {
@@ -47,7 +55,7 @@ def _call_chat_completion(messages: list[dict[str, str]], extra: dict | None = N
                 headers=_build_headers(),
                 method='POST',
             )
-            with urlopen(request, timeout=settings.hermes_agent_timeout_seconds) as response:
+            with urlopen(request, timeout=timeout_seconds or settings.hermes_agent_timeout_seconds) as response:
                 return json.loads(response.read().decode('utf-8'))
         except HTTPError as exc:
             detail = exc.read().decode('utf-8', errors='ignore')
@@ -67,6 +75,17 @@ def _extract_message_content(data: dict[str, Any]) -> str:
         content = message_data.get('content') if isinstance(message_data, dict) else None
         if isinstance(content, str):
             return content
+        if isinstance(content, list):
+            chunks: list[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    chunks.append(item)
+                elif isinstance(item, dict):
+                    value = item.get('text') or item.get('content')
+                    if isinstance(value, str):
+                        chunks.append(value)
+            if chunks:
+                return ''.join(chunks)
 
     if isinstance(data, dict):
         for key in ('reply', 'content', 'text', 'answer'):
@@ -81,6 +100,9 @@ def _normalize_json_text(text: str) -> str:
     cleaned = text.strip()
     if not cleaned:
         return cleaned
+    cleaned = re.sub(r'<think>[\s\S]*?</think>', '', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'<analysis>[\s\S]*?</analysis>', '', cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip()
     if cleaned.startswith('```'):
         cleaned = re.sub(r'^```(?:json)?\s*', '', cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r'\s*```$', '', cleaned)
@@ -108,12 +130,13 @@ def repair_json(text: str) -> str:
     return cleaned
 
 
-def call_hermes_agent(message: str) -> str:
+def call_hermes_agent(message: str, timeout_seconds: int | None = None) -> str:
     data = _call_chat_completion(
         [
             {'role': 'system', 'content': '你是乐萍电商内部智能体，负责协助企业微信消息、运营任务和日常协作。'},
             {'role': 'user', 'content': message},
-        ]
+        ],
+        timeout_seconds=timeout_seconds,
     )
     return _extract_message_content(data)
 
@@ -135,15 +158,55 @@ def _extract_json_block(text: str) -> str:
     return text
 
 
-def call_hermes_agent_json(message: str) -> dict[str, Any]:
-    raw = call_hermes_agent(message)
-    content = repair_json(_extract_json_block(raw))
-    try:
-        parsed = json.loads(content)
-    except json.JSONDecodeError:
-        return {}
-    if not isinstance(parsed, dict):
-        return {}
+def _parse_json_object(text: str) -> dict[str, Any]:
+    cleaned = _normalize_json_text(text)
+    candidates = [cleaned, _repair_cjk_quotes(cleaned)]
+    decoder = json.JSONDecoder()
+    parsed_objects: list[dict[str, Any]] = []
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            value = json.loads(candidate)
+            if isinstance(value, str):
+                value = json.loads(value)
+            if isinstance(value, dict):
+                return value
+        except (json.JSONDecodeError, TypeError):
+            pass
+        for index, character in enumerate(candidate):
+            if character != '{':
+                continue
+            try:
+                value, _ = decoder.raw_decode(candidate[index:])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                parsed_objects.append(value)
+    if parsed_objects:
+        return max(parsed_objects, key=lambda item: (int('status' in item), int('artifacts' in item), len(item)))
+    return {}
+
+
+def call_hermes_agent_json(message: str, timeout_seconds: int | None = None) -> dict[str, Any]:
+    data = _call_chat_completion(
+        [
+            {
+                'role': 'system',
+                'content': '你是乐萍电商内部结构化任务执行器。严格执行用户请求和其中指定的Skill，只返回一个完整JSON对象，不要代码围栏、思考过程或额外文字。',
+            },
+            {'role': 'user', 'content': message},
+        ],
+        extra={'temperature': 0, 'response_format': {'type': 'json_object'}},
+        timeout_seconds=timeout_seconds,
+    )
+    raw = _extract_message_content(data)
+    parsed = _parse_json_object(raw)
+    if not parsed:
+        choices = data.get('choices') if isinstance(data, dict) else None
+        finish_reason = choices[0].get('finish_reason') if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        logger.warning('Hermes JSON parse failed: finish_reason=%s content_length=%s', finish_reason, len(raw))
+        raise RuntimeError(f'Hermes返回内容不是完整JSON（finish_reason={finish_reason or "unknown"}，长度={len(raw)}）')
     return parsed
 
 

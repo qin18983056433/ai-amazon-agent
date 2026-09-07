@@ -1,0 +1,4 @@
+interface:
+  display_name: "Market Product Selection Research"
+  short_description: "全量取数、两次人工审核及细分市场选品分析"
+  default_prompt: "Use $market-product-selection-research to run the staged SellerSprite product-selection workflow."

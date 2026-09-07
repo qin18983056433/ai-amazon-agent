@@ -1,0 +1,626 @@
+from __future__ import annotations
+
+import json
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.db.session import SessionLocal
+from app.integrations.hermes_agent import call_hermes_agent_json
+from app.integrations.market_research_cos import prepare_cos_transport, verify_cos_artifacts
+from app.models.market_research import MarketResearchJob
+from app.services.market_research_artifacts import download_urls
+from app.services.market_research_contract import normalize_market_research_status, validate_market_research_result
+
+
+logger = logging.getLogger(__name__)
+_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='market-research')
+FINAL_STATUSES = {'completed', 'partial', 'awaiting_review', 'needs_input', 'failed'}
+RECOVERABLE_STATUSES = {'queued', 'running'}
+HERMES_INTERMEDIATE_STATUSES = {'in_progress', 'processing'}
+MAX_HERMES_CONTINUATIONS = 12
+RAW_READY_MESSAGE = '原始产品市场数据文件已生成，请在右侧下载，数据清洗请输入需要清洗的关键词，我会按现有的清洗规则进行数据清洗'
+IMAGE_REVIEW_MESSAGE = '请审核当前已清洗完成的表格'
+DATA_REVIEW_MESSAGE = '数据汇总表已生成，请下载并人工核对'
+SEGMENTATION_MESSAGE = '请选择或输入您需要的细分市场报告规则'
+DATA_REVIEW_REJECTED_STATUS = 'data_review_rejected'
+COLLECT_PARTIAL_MESSAGE = (
+    '原始数据采集未完整或已达数据源分页上限，已停止于 collect_raw 阶段；'
+    '不得继续清洗或生成报告，请修正取数后重试'
+)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def recover_incomplete_jobs() -> int:
+    """Requeue jobs whose in-process worker disappeared during an API restart."""
+    db = SessionLocal()
+    job_ids: list[str] = []
+    try:
+        jobs = db.query(MarketResearchJob).filter(
+            MarketResearchJob.status.in_(RECOVERABLE_STATUSES)
+        ).all()
+        for job in jobs:
+            job.status = 'queued'
+            job.stage = 'recovery_queued'
+            job.error_message = None
+            job.finished_at = None
+            db.add(job)
+            job_ids.append(job.id)
+        if job_ids:
+            db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception('Failed to recover incomplete market research jobs')
+        return 0
+    finally:
+        db.close()
+
+    for job_id in job_ids:
+        _executor.submit(run_job, job_id)
+    if job_ids:
+        logger.warning('Recovered %d incomplete market research job(s): %s', len(job_ids), ', '.join(job_ids))
+    return len(job_ids)
+
+
+def _prompt_input_files(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {key: value for key, value in item.items() if key != 'source_path'}
+        for item in (payload.get('input_files') or [])
+        if isinstance(item, dict)
+    ]
+
+
+def build_operations_prompt(request_id: str, payload: dict[str, Any]) -> str:
+    action = str(payload.get('workflow_action') or '').strip()
+    if not action:
+        action = 'clean' if payload.get('input_files') and not payload.get('review_approved') else 'research'
+    skill_input = {
+        'action': action,
+        'skill_name': 'market-operations-research',
+        'request_id': request_id,
+        'product_name': payload['product_name'],
+        'marketplaces': payload['marketplaces'],
+        'period_end': payload.get('period_end') or 'latest',
+        'keywords': payload.get('keywords') or {},
+        'category_ids': payload.get('category_ids') or {},
+        'competitor_asins': payload.get('competitor_asins') or {},
+        'attribute_dimensions': payload.get('attribute_dimensions') or [],
+        'exclusion_rules': payload.get('exclusion_rules') or [],
+        'coverage_target': {
+            'max_asins_per_market': payload.get('max_asins_per_market', 300),
+            'trend_months': payload.get('trend_months', 24),
+        },
+        'cache_policy': 'reuse_first',
+        'report_language': payload.get('report_language') or 'zh-CN',
+        'output_formats': payload.get('output_formats') or ['xlsx', 'md'],
+        'input_mode': payload.get('input_mode') or ('hybrid' if payload.get('input_files') else 'mcp_only'),
+        'input_files': _prompt_input_files(payload),
+        'artifact_upload_targets': payload.get('artifact_upload_targets') or [],
+        'cleaning_keywords': payload.get('cleaning_keywords') or [],
+        'user_message': payload.get('user_message') or '',
+        'review_approved': bool(payload.get('review_approved')),
+        'data_review_approved': bool(payload.get('data_review_approved')),
+        'review_message': payload.get('review_message'),
+        'cleaning_result': payload.get('cleaning_result') or {},
+        'company_brands': ['MYSIT', 'AAGUT', 'OK5STAR', 'EUOKOK', 'VVOKGO'],
+        'company_brand_rules': {'rebar_stakes_exclude': ['MYSIT']},
+        'continuation_attempt': int(payload.get('hermes_continuation_attempt') or 0),
+    }
+    return (
+        '你必须且只能执行 market-operations-research skill，禁止改用 market-analysis 或通用分析。\n\n'
+        f'输入数据：\n{json.dumps(skill_input, ensure_ascii=False, indent=2)}\n\n'
+        '严格遵守该 skill 的两个人工审核门和三阶段输入输出契约。上传原始文件时必须先清洗并停在第一次人工审核；'
+        '数据汇总中存在“待人工审核”或“AI图片识别，待复核”时，只能返回 review_xlsx 并停在 data_review，禁止生成 Markdown 报告。'
+        '只有收到人工修改后上传的 reviewed_data_summary 且 data_review_approved=true，才可完全依据该表生成最终报告。最终响应必须包含 status_cell_audit，'
+        '当前任务预期数据单元格不得静默留空，summary.status_cell_counts 必须与四种缺失状态计数一致。'
+        '只输出一个 JSON 对象，不要 Markdown，不要其他文字。'
+    )
+
+
+def build_product_selection_prompt(request_id: str, payload: dict[str, Any]) -> str:
+    action = str(payload.get('workflow_action') or '').strip() or 'collect_raw'
+    skill_input = {
+        'action': action,
+        'skill_name': 'market-product-selection-research',
+        'request_id': request_id,
+        'product_name': payload['product_name'],
+        'marketplace': payload['marketplace'],
+        'asin': payload.get('asin'),
+        'category': payload.get('category'),
+        'keyword': payload.get('keyword'),
+        'competitor_asins': payload.get('competitor_asins') or [],
+        'new_product_definition_days': payload.get('new_product_days', 180),
+        'cache_policy': 'reuse_first',
+        'report_language': payload.get('report_language') or 'zh-CN',
+        # Selection output is a fixed contract. Ignore legacy persisted requests
+        # that still contain ["xlsx", "md"] so retries cannot regress the stage.
+        'output_formats': ['xlsx', 'report_zip'],
+        'input_mode': payload.get('input_mode') or ('hybrid' if payload.get('input_files') else 'mcp_only'),
+        'input_files': _prompt_input_files(payload),
+        'artifact_upload_targets': payload.get('artifact_upload_targets') or [],
+        'cleaning_keywords': payload.get('cleaning_keywords') or [],
+        'user_message': payload.get('user_message') or '',
+        'previous_result': payload.get('previous_result') or {},
+        'segmentation_rule_title': payload.get('segmentation_rule_title'),
+        'custom_segmentation_rules': payload.get('custom_segmentation_rules'),
+        'reviewed_data_summary': payload.get('reviewed_data_summary') or {},
+        'continuation_attempt': int(payload.get('hermes_continuation_attempt') or 0),
+        'collection_policy': {
+            'fetch_all_pages': True,
+            'page_size': 100,
+            'max_asins_per_market': None,
+            'metadata_concurrency': 2,
+            'image_concurrency': 8,
+            'cache_each_page': True,
+            'resume_from_successful_pages': True,
+            'embed_images_during_raw_collection': False,
+            'embed_images_after_cleaning': True,
+        },
+    }
+    return (
+        '你必须且只能执行 market-product-selection-research skill，禁止改用 market-analysis、'
+        'market-operations-research 或通用分析。如果该 skill 未安装，返回 status=failed 和 '
+        'code=SKILL_NOT_INSTALLED，不得伪造结果。\n\n'
+        f'输入数据：\n{json.dumps(skill_input, ensure_ascii=False, indent=2)}\n\n'
+        'collect_raw 必须获取工具报告的全部分页，每页成功后立即缓存；原始表只保留图片URL，不下载图片。'
+        '所有后续动作必须严格遵守该 skill 的五阶段状态机和两次人工审核边界。'
+        '最终报告前必须完成离群指标复核；无法复核的高影响指标必须停在 outlier_review，禁止用其生成选品结论。'
+        '当 continuation_attempt > 0 时，这是同一 request_id 的后台续执行；必须复用已有分页和 MCP 缓存，'
+        '从未完成部分继续，不得重新开始或覆盖已完成的真实数据。'
+        '严格返回 skill 规定的结构化 JSON，只输出一个 JSON 对象，不要其他文字。'
+    )
+
+
+def _is_hermes_intermediate_result(result: dict[str, Any]) -> bool:
+    return str(result.get('status') or '').strip().lower() in HERMES_INTERMEDIATE_STATUSES
+
+
+def _validate_product_selection_result(workflow_action: str, result: dict[str, Any]) -> None:
+    status = str(result.get('status') or '').strip().lower()
+    if status == 'failed':
+        return
+    progress = result.get('progress')
+    stage = str(progress.get('stage') or '') if isinstance(progress, dict) else ''
+    stage = stage or str(result.get('stage') or '')
+    manifest = result.get('artifacts') or result.get('artifact_manifest')
+    artifact_types = [str(item.get('type') or '').strip().lower() for item in manifest if isinstance(item, dict)] if isinstance(manifest, list) else []
+    assistant_message = str(result.get('assistant_message') or result.get('message') or '')
+
+    if workflow_action == 'collect_raw':
+        if status == 'needs_input' and stage == 'collect_partial':
+            summary = result.get('summary')
+            if artifact_types:
+                raise RuntimeError('Hermes 原始数据采集未完整时不得返回文件')
+            if not isinstance(summary, dict) or summary.get('status') != 'partial':
+                raise RuntimeError('Hermes 原始数据采集未完整时缺少 partial 摘要')
+            if COLLECT_PARTIAL_MESSAGE not in assistant_message:
+                raise RuntimeError('Hermes 原始数据采集未完整时缺少重试引导消息')
+            return
+        if status != 'needs_input' or stage != 'raw_data_ready' or artifact_types != ['raw_xlsx']:
+            raise RuntimeError('Hermes 原始市场数据阶段必须返回 needs_input/raw_data_ready 和一个 raw_xlsx')
+        if RAW_READY_MESSAGE not in assistant_message:
+            raise RuntimeError('Hermes 原始市场数据阶段缺少数据清洗引导消息')
+    elif workflow_action == 'clean_after_raw':
+        if status != 'awaiting_review' or stage != 'clean_review' or artifact_types != ['cleaned_xlsx']:
+            raise RuntimeError('Hermes 数据清洗阶段必须返回 awaiting_review/clean_review 和一个 cleaned_xlsx')
+        if IMAGE_REVIEW_MESSAGE not in assistant_message:
+            raise RuntimeError('Hermes 数据清洗阶段缺少人工图片审核引导消息')
+    elif workflow_action == 'build_data_summary':
+        if status != 'awaiting_review' or stage != 'data_review' or artifact_types != ['review_xlsx']:
+            raise RuntimeError('Hermes 数据汇总阶段必须返回 awaiting_review/data_review 和一个 review_xlsx')
+        if DATA_REVIEW_MESSAGE not in assistant_message or result.get('conclusions') not in (None, []):
+            raise RuntimeError('Hermes 数据汇总审核阶段不得生成市场结论')
+    elif workflow_action == 'accept_data_review':
+        summary = result.get('summary') if isinstance(result.get('summary'), dict) else {}
+        if status == 'needs_input' and stage == 'data_review':
+            if artifact_types:
+                raise RuntimeError('Hermes 拒绝数据汇总审核时不得返回文件')
+            if summary.get('status') != DATA_REVIEW_REJECTED_STATUS:
+                raise RuntimeError('Hermes 数据汇总审核拒绝响应缺少 data_review_rejected 状态')
+            if '上传' not in assistant_message:
+                raise RuntimeError('Hermes 数据汇总审核拒绝响应缺少重新上传指引')
+            if result.get('conclusions') not in (None, []):
+                raise RuntimeError('Hermes 数据汇总审核拒绝响应不得生成市场结论')
+            return
+        if status != 'needs_input' or stage != 'segmentation_rule_selection' or artifact_types:
+            raise RuntimeError('Hermes 数据汇总确认阶段必须停在细分规则选择且不返回文件')
+        if SEGMENTATION_MESSAGE not in assistant_message:
+            raise RuntimeError('Hermes 未提示用户选择细分市场规则')
+        counts = summary.get('review_state_counts')
+        if not isinstance(counts, dict) or counts.get('待人工审核') != 0 or counts.get('AI图片识别，待复核') != 0:
+            raise RuntimeError('数据汇总仍有待复核单元格，请人工修改完成后再上传')
+    elif workflow_action == 'generate_segment_report':
+        if status == 'needs_input' and stage == 'outlier_review':
+            summary = result.get('summary') if isinstance(result.get('summary'), dict) else {}
+            audit = summary.get('outlier_audit') if isinstance(summary.get('outlier_audit'), dict) else {}
+            if artifact_types or not (audit.get('unverified_count') or audit.get('conflict_count')):
+                raise RuntimeError('Hermes 离群复核未通过时必须返回审计计数且不得返回最终文件')
+            return
+        if status != 'completed' or stage != 'completed' or sorted(artifact_types) != ['report_zip', 'xlsx']:
+            raise RuntimeError('Hermes 最终选品报告阶段必须恰好返回 xlsx 和 report_zip')
+        summary = result.get('summary') if isinstance(result.get('summary'), dict) else {}
+        audit = summary.get('outlier_audit') if isinstance(summary.get('outlier_audit'), dict) else {}
+        if audit.get('unverified_count') != 0 or audit.get('conflict_count') != 0:
+            raise RuntimeError('Hermes 最终选品报告仍包含未验证或冲突的离群指标')
+
+
+def create_job(db: Session, user_id: int, research_type: str, payload: dict[str, Any]) -> MarketResearchJob:
+    request_id = f'mr-{uuid4().hex}'
+    job = MarketResearchJob(
+        id=request_id,
+        created_by=user_id,
+        research_type=research_type,
+        product_name=str(payload['product_name']).strip(),
+        request_json=payload,
+        status='queued',
+        stage='queued',
+        progress_percent=0,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    _executor.submit(run_job, job.id)
+    return job
+
+
+def continue_operations_job(db: Session, job: MarketResearchJob, payload: dict[str, Any]) -> MarketResearchJob:
+    if job.research_type != 'operations':
+        raise ValueError('仅运营调研任务支持人工审核后继续执行')
+    if job.status != 'awaiting_review':
+        raise ValueError('当前任务不在等待人工审核状态')
+    message = str(payload.get('message') or '').strip()
+    if not any(keyword in message for keyword in ('继续执行', '审核通过', '已修改')):
+        raise ValueError('请回复“继续执行”或“审核通过”；如上传修改文件请回复“已修改，继续执行”')
+    request_payload = dict(job.request_json or {})
+    request_payload.pop('hermes_continuation_attempt', None)
+    revised_files = payload.get('input_files') or []
+    result_stage = ''
+    if isinstance(job.result_json, dict):
+        progress = job.result_json.get('progress')
+        result_stage = str(progress.get('stage') or '') if isinstance(progress, dict) else ''
+        result_stage = result_stage or str(job.result_json.get('stage') or '')
+    review_stage = result_stage or job.stage
+    if review_stage == 'data_review':
+        if len(revised_files) != 1 or revised_files[0].get('role') != 'reviewed_data_summary':
+            raise ValueError('请上传一份已完成修改的数据汇总.xlsx，系统确认无待复核单元格后才能生成报告')
+        inspection = revised_files[0].get('inspection') if isinstance(revised_files[0], dict) else {}
+        pending_cells = int(inspection.get('pending_review_cells') or 0) if isinstance(inspection, dict) else 0
+        if pending_cells:
+            locations = inspection.get('pending_review_locations') or []
+            location_text = f'；示例位置：数据汇总!{", 数据汇总!".join(str(item) for item in locations[:10])}' if locations else ''
+            raise ValueError(f'已接收文件，但数据汇总仍有 {pending_cells} 个待复核单元格{location_text}。请修改并保存后重新上传')
+        request_payload['input_files'] = revised_files
+        request_payload['data_review_approved'] = True
+        request_payload['workflow_action'] = 'report_after_data_review'
+        next_stage = 'approved_for_report'
+        next_progress = 90
+    else:
+        if revised_files:
+            request_payload['input_files'] = revised_files
+        request_payload['review_approved'] = True
+        request_payload['workflow_action'] = 'research_after_review'
+        next_stage = 'approved_for_research'
+        next_progress = 55
+    request_payload['review_message'] = message
+    if isinstance(job.result_json, dict):
+        request_payload['cleaning_result'] = {
+            key: job.result_json.get(key)
+            for key in ('cleaning_audit', 'assistant_message', 'artifacts')
+            if job.result_json.get(key) is not None
+        }
+    job.request_json = request_payload
+    job.status = 'queued'
+    job.stage = next_stage
+    job.progress_percent = next_progress
+    job.error_message = None
+    job.finished_at = None
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    _executor.submit(run_job, job.id)
+    return job
+
+
+def continue_product_selection_job(db: Session, job: MarketResearchJob, payload: dict[str, Any]) -> MarketResearchJob:
+    if job.research_type != 'product_selection':
+        raise ValueError('仅选品调研任务支持此继续操作')
+    request_payload = dict(job.request_json or {})
+    request_payload.pop('hermes_continuation_attempt', None)
+    request_payload['user_message'] = str(payload.get('message') or '').strip()
+    input_files = payload.get('input_files') or []
+    retry_failed = False
+    if job.status == 'failed':
+        failed_action = str(request_payload.get('workflow_action') or '')
+        saved_result = job.result_json if isinstance(job.result_json, dict) else {}
+        saved_progress = saved_result.get('progress') if isinstance(saved_result.get('progress'), dict) else {}
+        saved_stage = str(saved_progress.get('stage') or saved_result.get('stage') or '')
+        saved_summary = saved_result.get('summary') if isinstance(saved_result.get('summary'), dict) else {}
+        if (
+            failed_action == 'accept_data_review'
+            and str(saved_result.get('status') or '').lower() == 'needs_input'
+            and saved_stage == 'data_review'
+            and saved_summary.get('status') == DATA_REVIEW_REJECTED_STATUS
+        ):
+            # The response was rejected only because an older backend did not
+            # model this recoverable branch. Revalidate and restore it without
+            # charging another Hermes run or reprocessing the wrong upload.
+            _validate_product_selection_result(failed_action, saved_result)
+            job.status = 'needs_input'
+            job.stage = 'data_review'
+            job.progress_percent = 85
+            job.error_message = None
+            job.finished_at = None
+            db.add(job)
+            db.commit()
+            db.refresh(job)
+            return job
+        retry_stages = {
+            'collect_raw': ('queued_for_collection_retry', 10),
+            'clean_after_raw': ('queued_for_cleaning_retry', 45),
+            'build_data_summary': ('queued_for_data_summary_retry', 58),
+            'accept_data_review': ('queued_for_data_review_retry', 78),
+            'generate_segment_report': ('queued_for_segment_report_retry', 88),
+        }
+        if failed_action not in retry_stages:
+            raise ValueError('该失败任务没有可安全重试的选品阶段')
+        next_stage, next_progress = retry_stages[failed_action]
+        retry_failed = True
+    elif job.status == 'needs_input' and job.stage == 'collect_partial':
+        request_payload['workflow_action'] = 'collect_raw'
+        next_stage, next_progress = 'queued_for_collection_retry', 10
+    elif job.status == 'needs_input' and job.stage == 'raw_data_ready':
+        cleaning_keywords = payload.get('cleaning_keywords') or []
+        if not cleaning_keywords:
+            raise ValueError('请输入至少一个数据清洗关键词')
+        request_payload['cleaning_keywords'] = cleaning_keywords
+        request_payload['workflow_action'] = 'clean_after_raw'
+        next_stage, next_progress = 'queued_for_cleaning', 45
+    elif job.status == 'awaiting_review' and job.stage == 'clean_review':
+        if len(input_files) != 1 or input_files[0].get('role') != 'reviewed_cleaned':
+            raise ValueError('请上传一份人工审核后的清洗表')
+        request_payload['input_files'] = input_files
+        request_payload['workflow_action'] = 'build_data_summary'
+        next_stage, next_progress = 'queued_for_data_summary', 58
+    elif job.status in {'awaiting_review', 'needs_input'} and job.stage == 'data_review':
+        if len(input_files) != 1 or input_files[0].get('role') != 'reviewed_data_summary':
+            raise ValueError('请上传一份人工审核后的数据汇总表')
+        inspection = input_files[0].get('inspection') if isinstance(input_files[0], dict) else {}
+        pending_cells = int(inspection.get('pending_review_cells') or 0) if isinstance(inspection, dict) else 0
+        if pending_cells:
+            raise ValueError(f'数据汇总仍有 {pending_cells} 个待复核单元格，请人工修改完成后再上传')
+        request_payload['input_files'] = input_files
+        request_payload['reviewed_data_summary'] = {
+            key: input_files[0].get(key)
+            for key in ('file_id', 'original_name', 'content_type', 'size_bytes', 'sha256', 'role')
+        }
+        request_payload['workflow_action'] = 'accept_data_review'
+        next_stage, next_progress = 'validating_data_review', 78
+    elif job.status == 'needs_input' and job.stage == 'segmentation_rule_selection':
+        rule_title = str(payload.get('segmentation_rule_title') or '').strip()
+        custom_rules = str(payload.get('custom_segmentation_rules') or '').strip()
+        if not rule_title and not custom_rules:
+            raise ValueError('请选择已有细分规则或输入自定义细分市场规则')
+        request_payload['segmentation_rule_title'] = rule_title or None
+        request_payload['custom_segmentation_rules'] = custom_rules or None
+        request_payload['workflow_action'] = 'generate_segment_report'
+        next_stage, next_progress = 'queued_for_segment_report', 88
+    elif job.status == 'needs_input' and job.stage == 'outlier_review':
+        request_payload['workflow_action'] = 'generate_segment_report'
+        next_stage, next_progress = 'queued_for_outlier_recheck', 90
+    else:
+        raise ValueError('当前选品任务不支持此继续操作')
+    if not retry_failed and isinstance(job.result_json, dict):
+        request_payload['previous_result'] = {
+            key: job.result_json.get(key)
+            for key in ('summary', 'data_quality', 'artifacts', 'evidence_index')
+            if job.result_json.get(key) is not None
+        }
+    job.request_json = request_payload
+    job.status = 'queued'
+    job.stage = next_stage
+    job.progress_percent = next_progress
+    job.error_message = None
+    job.finished_at = None
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    _executor.submit(run_job, job.id)
+    return job
+
+
+def run_job(job_id: str) -> None:
+    db = SessionLocal()
+    try:
+        job = db.query(MarketResearchJob).filter(MarketResearchJob.id == job_id).first()
+        if job is None or job.status != 'queued':
+            return
+        job.status = 'running'
+        runtime_request = dict(job.request_json or {})
+        workflow_action = str(runtime_request.get('workflow_action') or '')
+        if not workflow_action:
+            if job.research_type == 'operations':
+                workflow_action = 'clean' if runtime_request.get('input_files') else 'research'
+            else:
+                workflow_action = 'collect_raw'
+        stage_by_action = {
+            'clean': 'cleaning',
+            'research_after_review': 'hermes_research',
+            'research': 'hermes_research',
+            'report_after_data_review': 'generating_report',
+            'collect_raw': 'collecting_raw_pages',
+            'clean_after_raw': 'cleaning_raw_market_data',
+            'build_data_summary': 'building_data_summary',
+            'accept_data_review': 'validating_data_review',
+            'generate_segment_report': 'generating_segment_report',
+        }
+        job.stage = stage_by_action.get(workflow_action, 'hermes_research')
+        progress_by_action = {
+            'clean': 10, 'collect_raw': 10, 'clean_after_raw': 55,
+            'build_data_summary': 62, 'accept_data_review': 80,
+            'generate_segment_report': 90,
+        }
+        job.progress_percent = max(job.progress_percent, progress_by_action.get(workflow_action, 60))
+        job.started_at = _utcnow()
+        db.add(job)
+        db.commit()
+
+        settings = get_settings()
+        runtime_payload = dict(job.request_json or {})
+        runtime_payload['workflow_action'] = workflow_action
+        if job.research_type == 'product_selection' and workflow_action == 'collect_raw':
+            cos_phase = 'selection_raw'
+        elif job.research_type == 'product_selection' and workflow_action == 'clean_after_raw':
+            cos_phase = 'selection_clean'
+        elif job.research_type == 'product_selection' and workflow_action == 'build_data_summary':
+            cos_phase = 'selection_data_review'
+        elif job.research_type == 'product_selection' and workflow_action == 'accept_data_review':
+            cos_phase = 'selection_rule_prompt'
+        elif workflow_action == 'clean':
+            cos_phase = 'clean'
+        elif job.research_type == 'operations' and workflow_action in {'research', 'research_after_review'}:
+            cos_phase = 'research'
+        else:
+            cos_phase = 'final'
+        if settings.market_research_cos_enabled:
+            hermes_files, upload_targets = prepare_cos_transport(
+                job.id,
+                job.research_type,
+                job.product_name,
+                list(runtime_payload.get('input_files') or []),
+                phase=cos_phase,
+            )
+            runtime_payload['input_files'] = hermes_files
+            runtime_payload['artifact_upload_targets'] = upload_targets
+
+        prompt = (
+            build_operations_prompt(job.id, runtime_payload)
+            if job.research_type == 'operations'
+            else build_product_selection_prompt(job.id, runtime_payload)
+        )
+        result = call_hermes_agent_json(prompt, timeout_seconds=settings.market_research_timeout_seconds)
+        if not result:
+            raise RuntimeError('Hermes 返回为空或不是有效 JSON')
+
+        if _is_hermes_intermediate_result(result):
+            continuation_attempt = int(runtime_request.get('hermes_continuation_attempt') or 0) + 1
+            if continuation_attempt > MAX_HERMES_CONTINUATIONS:
+                raise RuntimeError(f'Hermes 连续 {MAX_HERMES_CONTINUATIONS} 次只返回中间进度，已停止自动续执行')
+            next_request = dict(job.request_json or {})
+            next_request['hermes_continuation_attempt'] = continuation_attempt
+            job.request_json = next_request
+            job.result_json = result
+            job.status = 'queued'
+            job.stage = stage_by_action.get(workflow_action, 'hermes_research')
+            job.progress_percent = min(95, max(job.progress_percent, progress_by_action.get(workflow_action, 60)) + 2)
+            job.error_message = None
+            job.finished_at = None
+            db.add(job)
+            db.commit()
+            logger.info(
+                'Hermes returned intermediate progress for %s action=%s continuation=%d/%d',
+                job.id, workflow_action, continuation_attempt, MAX_HERMES_CONTINUATIONS,
+            )
+            _executor.submit(run_job, job.id)
+            return
+
+        raw_result_status = str(result.get('status') or 'completed').strip().lower()
+        result_status = normalize_market_research_status(raw_result_status)
+        if result_status != raw_result_status:
+            result = dict(result)
+            result['source_status'] = raw_result_status
+            result['status'] = result_status
+        # Preserve the exact Hermes response before contract/COS validation so a
+        # rejected response remains auditable instead of silently retaining an
+        # older successful stage result.
+        job.result_json = result
+        db.add(job)
+        db.commit()
+        if job.research_type == 'product_selection':
+            _validate_product_selection_result(workflow_action, result)
+        else:
+            validate_market_research_result(result, job.research_type, workflow_action)
+        progress = result.get('progress')
+        result_stage = str(progress.get('stage') or '') if isinstance(progress, dict) else ''
+        result_stage = result_stage or str(result.get('stage') or '')
+        should_verify_cos = result_status in {'completed', 'partial', 'awaiting_review'} or (
+            cos_phase == 'selection_raw' and result_status == 'needs_input' and result_stage == 'raw_data_ready'
+        )
+        if settings.market_research_cos_enabled and should_verify_cos:
+            if job.research_type == 'product_selection':
+                artifact_phase = cos_phase
+            else:
+                artifact_phase = ('data_review' if result_status == 'awaiting_review' and result_stage == 'data_review'
+                                  else 'clean' if result_status == 'awaiting_review' else 'final')
+            verify_cos_artifacts(job.id, result, phase=artifact_phase)
+        job.status = result_status if result_status in FINAL_STATUSES else 'completed'
+        job.stage = result_stage or job.status
+        if job.status == 'needs_input' and job.stage == 'collect_partial':
+            job.progress_percent = 10
+        elif job.status in {'awaiting_review', 'needs_input'}:
+            job.progress_percent = 85 if job.stage == 'data_review' else 50
+        else:
+            job.progress_percent = 100
+        job.result_json = result
+        if job.status == 'failed':
+            errors = result.get('errors')
+            if isinstance(errors, list) and errors:
+                job.error_message = str(errors[0])[:4000]
+        job.finished_at = None if job.status in {'awaiting_review', 'needs_input'} else _utcnow()
+        db.add(job)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.exception('Market research job failed: %s', job_id)
+        job = db.query(MarketResearchJob).filter(MarketResearchJob.id == job_id).first()
+        if job is not None:
+            job.status = 'failed'
+            job.stage = 'failed'
+            job.progress_percent = 100
+            job.error_message = str(exc)[:4000]
+            job.finished_at = _utcnow()
+            db.add(job)
+            db.commit()
+    finally:
+        db.close()
+
+
+def job_to_dict(job: MarketResearchJob) -> dict[str, Any]:
+    public_request = dict(job.request_json or {})
+    public_files = []
+    for item in public_request.get('input_files') or []:
+        if isinstance(item, dict):
+            public_files.append({key: item.get(key) for key in ('file_id', 'original_name', 'content_type', 'size_bytes', 'sha256', 'role')})
+    if 'input_files' in public_request:
+        public_request['input_files'] = public_files
+    return {
+        'id': job.id,
+        'research_type': job.research_type,
+        'product_name': job.product_name,
+        'status': job.status,
+        'stage': job.stage,
+        'progress_percent': job.progress_percent,
+        'request': public_request,
+        'result': job.result_json,
+        'error_message': job.error_message,
+        'started_at': job.started_at,
+        'finished_at': job.finished_at,
+        'created_at': job.created_at,
+        'updated_at': job.updated_at,
+        'downloads': download_urls(
+            job.id,
+            review_stage=(
+                job.stage if job.status == 'awaiting_review' or (job.status == 'needs_input' and job.stage == 'data_review')
+                else 'raw_data_ready' if job.status == 'needs_input' and job.stage == 'raw_data_ready'
+                else None
+            ),
+            research_type=job.research_type,
+        ) if job.result_json else {},
+    }

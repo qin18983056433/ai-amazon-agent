@@ -598,7 +598,7 @@ except Exception as e:
 
 ```yaml
 Hermes API地址: http://192.168.10.19:8642/v1/chat/completions
-API Key: 4ca28c34c08dd5fc8daa610a6a52d8d782c3dd4783a8171cda8ac8f991cefc84
+API Key: 从 `.env` 的 `HERMES_AGENT_API_KEY` 读取，禁止写入文档
 模型: hermes-agent (底层为 DeepSeek)
 
 技能文件位置:

@@ -1,0 +1,45 @@
+{
+	auto_https off
+	admin off
+}
+
+http://127.0.0.1:8080 {
+	bind 127.0.0.1
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	@reports path /api/v1/reports /api/v1/reports/*
+	handle @reports {
+		reverse_proxy 192.168.10.19:8001 {
+			transport http {
+				dial_timeout 10s
+				response_header_timeout 300s
+			}
+		}
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000 {
+			transport http {
+				dial_timeout 10s
+				response_header_timeout 1800s
+			}
+		}
+	}
+
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+
+	handle {
+		root * {$AI_AMAZON_AGENT_WEB_ROOT}
+		try_files {path} /index.html
+		file_server
+	}
+}

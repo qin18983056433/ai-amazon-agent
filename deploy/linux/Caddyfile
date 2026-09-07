@@ -1,0 +1,45 @@
+{
+	auto_https off
+	admin off
+}
+
+:8080 {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	@reports path /api/v1/reports /api/v1/reports/*
+	handle @reports {
+		reverse_proxy host.docker.internal:8001 {
+			transport http {
+				dial_timeout 10s
+				response_header_timeout 300s
+			}
+		}
+	}
+
+	handle /api/* {
+		reverse_proxy api:8000 {
+			transport http {
+				dial_timeout 10s
+				response_header_timeout 1800s
+			}
+		}
+	}
+
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}
+

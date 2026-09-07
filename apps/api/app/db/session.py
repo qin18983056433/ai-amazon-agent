@@ -16,6 +16,7 @@ def init_db() -> None:
     from app.models import image_history  # noqa: F401
     from app.models import image_template  # noqa: F401
     from app.models import listing_workflow  # noqa: F401
+    from app.models import market_research  # noqa: F401
     from app.models import user  # noqa: F401
     from app.models import video_generation  # noqa: F401
     from app.models import image_workspace  # noqa: F401

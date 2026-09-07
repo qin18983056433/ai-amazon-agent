@@ -69,7 +69,7 @@ class WorkflowHistoryItem(BaseModel):
     status: str
     current_step: str
     steps_completed: int = 0
-    steps_total: int = 5
+    steps_total: int = 6
     created_at: datetime
     updated_at: datetime
 

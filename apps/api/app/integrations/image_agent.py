@@ -368,7 +368,7 @@ def call_flux2_agent(
     )
 
     try:
-        with urlopen(request, timeout=settings.image_agent_timeout_seconds) as response:
+        with urlopen(request, timeout=settings.flux2_timeout_seconds) as response:
             raw_body = response.read().decode('utf-8', errors='ignore')
             raw = json.loads(raw_body)
     except HTTPError as exc:

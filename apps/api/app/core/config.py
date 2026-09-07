@@ -18,18 +18,31 @@ class Settings(BaseSettings):
     hermes_agent_api_key: str = ""
     hermes_agent_model: str = "hermes-agent"
     hermes_agent_timeout_seconds: int = 300
+    market_research_timeout_seconds: int = 1800
+    market_research_artifact_dir: str = './data/market-research'
+    market_research_upload_dir: str = './data/market-research/uploads'
+    market_research_hermes_upload_dir: str = ''
+    market_research_hermes_artifact_dir: str = '/home/leping/.hermes/artifacts'
+    market_research_artifact_mirror_dir: str = ''
+    market_research_cos_enabled: bool = False
+    market_research_cos_service_base_url: str = 'http://192.168.10.12:8899'
+    market_research_cos_internal_token: str = ''
+    market_research_cos_url_ttl_seconds: int = 7200
+    market_research_cos_request_timeout_seconds: int = 180
+    market_research_cos_trust_env_proxy: bool = False
 
     image_agent_base_url: str = "https://api.ephone.ai/v1"
     image_agent_api_key: str = ""
     image_agent_model: str = "image-agent"
     image_agent_timeout_seconds: int = 600
+    flux2_timeout_seconds: int = 1800
     image_agent_poll_timeout_seconds: int = 300
     image_agent_poll_interval_seconds: int = 5
     image_agent_poll_max_attempts: int = 180
     image_agent_total_wait_timeout_seconds: int = 900
     minimax_h3_timeout_seconds: int = 60
 
-    image_upload_base_url: str = "http://192.168.10.12:8899"
+    image_upload_base_url: str = "http://127.0.0.1:8899"
     image_upload_timeout_seconds: int = 120
 
     nas_archive_enabled: bool = True

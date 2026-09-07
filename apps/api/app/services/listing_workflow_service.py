@@ -9,7 +9,7 @@ from fastapi import HTTPException, status
 
 from app.models.listing_workflow import ListingWorkflow, ListingWorkflowStep
 
-STEP_ORDER = ['basic', 'review', 'rufus', 'keywords', 'listing']
+STEP_ORDER = ['basic', 'review', 'rufus', 'keywords', 'market', 'listing']
 
 
 def _now() -> datetime:
@@ -80,6 +80,17 @@ def upsert_step(
     if status in {'success', 'failed'}:
         step.finished_at = _now()
     db.add(step)
+    workflow = db.query(ListingWorkflow).filter(ListingWorkflow.id == workflow_id).first()
+    if workflow is not None:
+        workflow.current_step = step_name
+        workflow.active_panel = step_name
+        if status == 'success' and step_name == 'listing':
+            workflow.status = 'completed'
+        elif status in {'running', 'success'}:
+            workflow.status = 'in_progress'
+        elif status == 'failed':
+            workflow.status = 'failed'
+        db.add(workflow)
     db.commit()
     db.refresh(step)
     return step
@@ -144,6 +155,8 @@ def list_user_workflows(
     for wf in workflows:
         steps = list_steps(db, wf.id)
         completed = sum(1 for s in steps if s.status == 'success')
+        step_names = {s.step_name for s in steps}
+        legacy_completed = 'listing' in step_names and 'market' not in step_names
         items.append({
             'id': wf.id,
             'product_name': wf.product_name,
@@ -154,7 +167,7 @@ def list_user_workflows(
             'status': wf.status,
             'current_step': wf.current_step,
             'steps_completed': completed,
-            'steps_total': 5,
+            'steps_total': 5 if legacy_completed else 6,
             'created_at': wf.created_at,
             'updated_at': wf.updated_at,
         })

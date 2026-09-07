@@ -66,33 +66,6 @@ function clearAction() {
 <template>
   <main class="agent-shell">
     <section class="agent-hero">
-      <div class="hero-copy reveal-card">
-        <p class="eyebrow">Leping Hermes Control</p>
-        <h1>乐萍智能体</h1>
-        <p>
-          这是企业级 AI 控制台中的智能协作层。它连接 Hermes-agent，支持面向企业微信和内部运营流程的统一对话、任务协助与应用入口分发。
-        </p>
-        <div class="status-row">
-          <span>Hermes-agent</span>
-          <span>企业微信已连接</span>
-          <span>工作流协作中枢</span>
-        </div>
-        <div class="agent-metrics">
-          <div>
-            <b>3</b>
-            <span>协作方向</span>
-          </div>
-          <div>
-            <b>1</b>
-            <span>统一入口</span>
-          </div>
-          <div>
-            <b>24/7</b>
-            <span>在线响应</span>
-          </div>
-        </div>
-      </div>
-
       <section class="chat-card reveal-card">
         <div class="panel-header">
           <span></span><span></span><span></span>
@@ -248,10 +221,8 @@ function clearAction() {
   margin-inline: auto;
 }
 .agent-hero {
-  display: grid;
-  grid-template-columns: minmax(0, 0.85fr) minmax(420px, 1fr);
-  gap: clamp(24px, 5vw, 70px);
-  align-items: start;
+  display: block;
+  width: min(1380px, 100%);
 }
 .actions-board {
   margin-top: 1.25rem;
@@ -345,7 +316,9 @@ h2 {
 .chat-card {
   position: relative;
   overflow: hidden;
-  padding: 1rem;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 1.25rem;
 }
 .chat-card::before {
   position: absolute;
@@ -387,7 +360,8 @@ h2 {
 }
 .messages {
   display: grid;
-  max-height: 430px;
+  min-height: 440px;
+  max-height: min(58vh, 620px);
   gap: 0.9rem;
   overflow: auto;
   padding-right: 0.35rem;
@@ -544,9 +518,6 @@ a:focus-visible {
   outline-offset: 3px;
 }
 @media (max-width: 960px) {
-  .agent-hero {
-    grid-template-columns: 1fr;
-  }
   .action-card {
     grid-column: 1 / -1;
   }

@@ -5,5 +5,6 @@ from app.models.listing_workflow import ListingWorkflow, ListingWorkflowStep
 from app.models.report_record import ReportRecord
 from app.models.image_workspace import ImageFolder, ImageJob
 from app.models.image_queue import ImageTaskBatch, ImageTaskBatchItem
+from app.models.market_research import MarketResearchJob
 
-__all__ = ['User', 'PromptTemplate', 'VideoGenerationJob', 'ImageTemplate', 'ListingWorkflow', 'ListingWorkflowStep', 'ReportRecord', 'ImageFolder', 'ImageJob', 'ImageTaskBatch', 'ImageTaskBatchItem']
+__all__ = ['User', 'PromptTemplate', 'VideoGenerationJob', 'ImageTemplate', 'ListingWorkflow', 'ListingWorkflowStep', 'ReportRecord', 'ImageFolder', 'ImageJob', 'ImageTaskBatch', 'ImageTaskBatchItem', 'MarketResearchJob']

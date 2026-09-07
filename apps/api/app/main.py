@@ -6,11 +6,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.db.session import init_db
+from app.services.market_research_service import recover_incomplete_jobs
+from app.services.flux_image_jobs import recover_incomplete_flux_jobs
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    recover_incomplete_jobs()
+    recover_incomplete_flux_jobs()
     yield
 
 

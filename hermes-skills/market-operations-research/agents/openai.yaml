@@ -1,0 +1,4 @@
+interface:
+  display_name: "Market Operations Research"
+  short_description: "基于SellerSprite与Xiyou的可审计亚马逊运营市场调研"
+  default_prompt: "Use $market-operations-research to run an evidence-based Amazon operations market research task."

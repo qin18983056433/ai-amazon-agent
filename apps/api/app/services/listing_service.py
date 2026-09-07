@@ -47,6 +47,19 @@ def parse_keywords_from_xlsx(content: bytes) -> tuple[list[str], int]:
     return keywords, total_rows
 
 
+def _compact_market_analysis(value: dict | None) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    status = str(value.get('status') or '').lower()
+    if status not in {'completed', 'partial'}:
+        return None
+    allowed = (
+        'schema_version', 'request_id', 'status', 'scope', 'summary', 'marketplaces',
+        'cross_market_comparison', 'conclusions', 'data_quality', 'evidence_index', 'warnings',
+    )
+    return {key: value[key] for key in allowed if key in value}
+
+
 def _build_listing_prompt(body: ListingGenerateRequest) -> str:
     kw = body.keyword_analysis or {}
     keywords_result = {
@@ -72,6 +85,7 @@ def _build_listing_prompt(body: ListingGenerateRequest) -> str:
         'keywords_result': keywords_result,
         'review_analysis': body.review_analysis,
         'rufus_analysis': body.rufus_analysis,
+        'market_analysis': _compact_market_analysis(body.market_analysis),
         'keywords': body.keywords,
         'selling_points': body.selling_points,
         'tone': body.tone,
@@ -87,7 +101,7 @@ def _build_listing_prompt(body: ListingGenerateRequest) -> str:
 
 要求：
 1. 只输出 JSON 对象，顶层必须包含 listing 对象。
-2. 如果已有 review_analysis / rufus_analysis / keywords_result，请直接使用，不要重复分析。
+2. 如果已有 review_analysis / rufus_analysis / keywords_result / market_analysis，请直接使用，不要重复分析。
 3. keywords_result 内部请重点使用 classification 与 placement_strategy 进行埋词。
 4. 必须返回以下字段：
    - title
@@ -95,6 +109,11 @@ def _build_listing_prompt(body: ListingGenerateRequest) -> str:
    - description
    - search_terms 或 backend_search_terms（20个词，空格分隔，不超过240字符）
    - used_keywords
+   - product_selling_points（带 evidence_refs、confidence、caveat）
+   - image_prompts（1张主图、恰好6张副图，每张包含 prompt、negative_prompt、overlay_text、evidence_refs）
+   - aplus_video（30秒、16:9、6个连续分镜、完整 generation_prompt）
+   - decision_rationale（论点、证据引用、置信度和限制）
+   - evidence_index（可追溯到输入 JSON 路径）
 
 标题规范：
 - 结构：[品牌] + [ABA核心大词] + [针对竞品痛点的核心改良点] + [COSMO场景] + [属性]
@@ -129,6 +148,20 @@ def _build_listing_prompt(body: ListingGenerateRequest) -> str:
 - 不使用夸张用语（best, #1, guaranteed）
 - 不出现竞品品牌名
 - 禁止使用中文全角括号【】，必须用英文半角方括号 [ ]
+- 不得编造市场数字、评论频次、产品性能、认证或测试结果
+- 市场分析为 partial 时必须保留限制并降低相关结论置信度
+
+视觉内容规范：
+- 主图纯白背景、单一产品主体，无文字、水印、角标或无依据配件
+- 六张副图优先覆盖核心卖点、结构细节、尺寸、场景、差异化、包装数量
+- 图片和视频生成 Prompt 使用英文，消费者可见文字按目标站点本地化
+- 无可靠外观信息时要求严格参考后续产品参考图，不得臆造结构
+- A+ 视频默认30秒、16:9、6个约5秒分镜
+
+论证规范：
+- Title、五点、产品卖点、关键图片与视频场景应通过 evidence_refs 关联 evidence_index
+- evidence_index 的 source_path 必须能追溯到 product_info、market_analysis、review_analysis、rufus_analysis 或 keyword_analysis
+- 数据不足时输出 caveat，且不得把推测写成事实
 
 6. 不要输出 markdown，不要输出解释文字。
 """.strip()
@@ -147,6 +180,12 @@ def generate_listing(body: ListingGenerateRequest) -> ListingGenerateResponse:
     search_terms = listing_data.get('backend_search_terms', listing_data.get('search_terms', ''))
     used_keywords = listing_data.get('used_keywords', body.keywords[:20])
     aplus_content = listing_data.get('aplus_content')
+    schema_version = result_text.get('schema_version') or listing_data.get('schema_version')
+    product_selling_points = listing_data.get('product_selling_points') or []
+    image_prompts = listing_data.get('image_prompts')
+    aplus_video = listing_data.get('aplus_video')
+    decision_rationale = listing_data.get('decision_rationale') or []
+    evidence_index = listing_data.get('evidence_index') or []
 
     if isinstance(bullet_points, str):
         bullet_points = [bullet_points]
@@ -158,11 +197,17 @@ def generate_listing(body: ListingGenerateRequest) -> ListingGenerateResponse:
         task_id=str(uuid4()),
         status='completed',
         result=ListingResult(
+            schema_version=str(schema_version) if schema_version else None,
             title=title,
             bullet_points=bullet_points,
             description=description,
             search_terms=search_terms,
             used_keywords=used_keywords,
             aplus_content=aplus_content,
+            product_selling_points=product_selling_points if isinstance(product_selling_points, list) else [],
+            image_prompts=image_prompts if isinstance(image_prompts, dict) else None,
+            aplus_video=aplus_video if isinstance(aplus_video, dict) else None,
+            decision_rationale=decision_rationale if isinstance(decision_rationale, list) else [],
+            evidence_index=evidence_index if isinstance(evidence_index, list) else [],
         ),
     )
