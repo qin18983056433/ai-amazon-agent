@@ -190,11 +190,12 @@ def _run_next_items(db: Session, batch: ImageTaskBatch, current_user: User) -> N
             db.commit()
             continue
 
-        if next_item.model == 'gpt-image-2' and size_info.gpt_image_2_compatible:
+        if next_item.model.lower() == 'gpt-image-2':
             quota = get_gpt_image_2_quota(db, current_user)
-            if not quota['unlimited'] and int(quota['remaining_count'] or 0) <= 0:
+            remaining_count = int(quota['remaining_count'] or 0)
+            if not quota['unlimited'] and remaining_count < next_item.n:
                 next_item.status = 'failed'
-                next_item.error_message = '本月 gpt-image-2 请求次数已用完'
+                next_item.error_message = f'本月仅剩 {remaining_count} 张运营 AI 作图额度，请调整生成张数'
                 next_item.finished_at = _utcnow()
                 db.add(next_item)
                 db.commit()

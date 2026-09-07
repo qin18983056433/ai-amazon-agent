@@ -17,5 +17,6 @@ class ImageQuotaUsage(Base):
     year_month: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
     model_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     used_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    counting_mode: Mapped[str] = mapped_column(String(16), nullable=False, default='images')
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)

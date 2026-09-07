@@ -25,7 +25,7 @@ class ImageJobCreate(BaseModel):
     size: str = Field(default='auto', max_length=32)
     model: str = Field(default='gpt-image-2', max_length=64)
     flux_job_id: str | None = Field(default=None, max_length=128)
-    n: int = Field(default=4, ge=1, le=4)
+    n: int = Field(default=1, ge=1, le=3)
     folder_id: int | None = None
 
 

@@ -117,7 +117,7 @@ def _build_payload(
     reference_image_url: str | None = None,
     style_hint: str | None = None,
     model: str = PRIMARY_MODEL,
-    n: int = 4,
+    n: int = 1,
     quality: str = 'auto',
     size: str = 'auto',
 ) -> dict:
@@ -128,7 +128,7 @@ def _build_payload(
         'prompt': final_prompt,
         'quality': quality,
         'size': size,
-        'n': int(max(1, min(10, n))),
+        'n': int(max(1, min(3, n))),
     }
     if reference_image_url:
         input_payload['images'] = [reference_image_url]
@@ -209,7 +209,7 @@ def _generate_with_model(
     reference_image_url: str | None,
     style_hint: str | None,
     model: str,
-    n: int = 4,
+    n: int = 1,
     quality: str = 'auto',
     size: str = 'auto',
 ) -> tuple[list[str], str, dict, str, str]:
@@ -405,7 +405,7 @@ def call_image_agent(
     prompt: str,
     reference_image_url: str | None = None,
     style_hint: str | None = None,
-    n: int = 4,
+    n: int = 1,
     quality: str = 'auto',
     size: str = 'auto',
 ) -> str:
@@ -413,7 +413,7 @@ def call_image_agent(
     if not settings.image_agent_api_key:
         raise RuntimeError('Image agent API key is empty')
 
-    normalized_n = int(max(1, min(10, n)))
+    normalized_n = int(max(1, min(3, n)))
     size_info = inspect_image_size(size)
     normalized_size = size_info.normalized
     last_error: RuntimeError | None = None

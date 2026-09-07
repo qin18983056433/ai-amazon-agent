@@ -17,6 +17,7 @@ from app.schemas.image_agent import (
     ImageTemplateResponse,
 )
 from app.schemas.image_history import ImageHistoryCreate
+from app.services.image_quota import consume_gpt_image_2_quota, ensure_gpt_image_2_quota
 
 router = APIRouter(prefix='/image', tags=['image'])
 
@@ -29,6 +30,10 @@ async def generate_image_prompt(
     file: UploadFile | None = File(default=None),
     db: Session = Depends(get_db),
 ) -> ImageGenerateResponse:
+    try:
+        ensure_gpt_image_2_quota(db, current_user, 1)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     reference_image_url = None
     if file is not None:
         content = await file.read()
@@ -82,6 +87,8 @@ async def generate_image_prompt(
         created_by=current_user.id,
     )
     db.add(history_item)
+    generated_count = len(image_urls) if image_urls else (1 if candidate else 0)
+    consume_gpt_image_2_quota(db, current_user, generated_count)
     db.commit()
 
     return ImageGenerateResponse(

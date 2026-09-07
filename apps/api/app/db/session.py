@@ -20,12 +20,15 @@ def init_db() -> None:
     from app.models import user  # noqa: F401
     from app.models import video_generation  # noqa: F401
     from app.models import image_workspace  # noqa: F401
+    from app.models import image_quota  # noqa: F401
+    from app.models import product_analytics  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
     ensure_user_columns()
     ensure_owner_columns()
     ensure_listing_workflow_columns()
     ensure_image_workspace_columns()
+    ensure_image_quota_columns()
 
 
 def ensure_user_columns() -> None:
@@ -130,6 +133,16 @@ def ensure_image_workspace_columns() -> None:
                 conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archive_error TEXT"))
             if "nas_archive_retry_count" not in columns:
                 conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archive_retry_count INTEGER NOT NULL DEFAULT 0"))
+
+
+def ensure_image_quota_columns() -> None:
+    inspector = inspect(engine)
+    if not inspector.has_table('image_quota_usage'):
+        return
+    columns = {column['name'] for column in inspector.get_columns('image_quota_usage')}
+    if 'counting_mode' not in columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE image_quota_usage ADD COLUMN counting_mode VARCHAR(16) NOT NULL DEFAULT 'requests'"))
 
 
 def get_db() -> Generator[Session, None, None]:

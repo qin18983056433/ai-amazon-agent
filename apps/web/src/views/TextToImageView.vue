@@ -34,7 +34,7 @@ const prompt = ref('')
 const selectedModel = ref('gpt-image-2')
 const quality = ref('auto')
 const size = ref('1600x1600')
-const n = ref(4)
+const n = ref(1)
 const sizeOptions = ['1600x1600', '1920x1088', '1088x1920', '2048x2048']
 const loading = ref(false)
 const uploading = ref(false)
@@ -257,9 +257,13 @@ async function submitJob() {
   size.value = inspectedSize.normalized
   loading.value = true
   try {
-    const requestedCount = Math.min(4, Math.max(1, Number(n.value) || 1))
-    if (selectedModel.value === 'gpt-image-2' && inspectedSize.gptImage2Compatible && !quotaUnlimited.value && (quotaRemaining.value ?? 0) <= 0) {
-      error.value = '本月 gpt-image-2 请求次数已用完，请切换 FLUX2 或等待下月刷新'
+    const requestedCount = Math.min(3, Math.max(1, Number(n.value) || 1))
+    if (selectedModel.value === 'gpt-image-2' && !quotaUnlimited.value && (quotaRemaining.value ?? 0) <= 0) {
+      error.value = '本月运营 AI 作图额度已用完，请等待下月刷新或联系领导审批增加额度'
+      return
+    }
+    if (selectedModel.value === 'gpt-image-2' && !quotaUnlimited.value && quotaRemaining.value !== null && requestedCount > quotaRemaining.value) {
+      error.value = `本月仅剩 ${quotaRemaining.value} 张图片额度，请将生成张数调低后重试`
       return
     }
     const controller = selectedModel.value === 'FLUX2' ? new AbortController() : null
@@ -289,7 +293,7 @@ async function submitJob() {
     resultImages.value = job.output_images
     resultCountInfo.value = `请求 ${requestedCount} 张，实际返回 ${job.output_images.length} 张；使用模型：${job.model_used}`
     if (job.model_used === 'gpt-image-2' && !quotaUnlimited.value && quotaRemaining.value !== null) {
-      quotaRemaining.value = Math.max(0, quotaRemaining.value - 1)
+      quotaRemaining.value = Math.max(0, quotaRemaining.value - job.output_images.length)
     }
     if (selectedModel.value === 'gpt-image-2') {
       await loadQuota()
@@ -490,7 +494,7 @@ function resetForm() {
   selectedModel.value = 'gpt-image-2'
   quality.value = 'auto'
   size.value = '1600x1600'
-  n.value = 4
+  n.value = 1
   uploadedImages.value = []
   resultImages.value = []
   resultCountInfo.value = ''
@@ -543,7 +547,7 @@ function fillQueueItemFromCurrent(item: QueueDraftItem) {
   item.quality = selectedModel.value === 'FLUX2' ? 'auto' : quality.value
   item.size = size.value
   item.model = selectedModel.value
-  item.n = Math.min(4, Math.max(1, Number(n.value) || 1))
+  item.n = Math.min(3, Math.max(1, Number(n.value) || 1))
   queueDraftDirty.value = true
 }
 
@@ -563,7 +567,7 @@ function appendPromptLinesToQueue() {
     quality: selectedModel.value === 'FLUX2' ? 'auto' : quality.value,
     size: size.value,
     model: selectedModel.value,
-    n: Math.min(4, Math.max(1, Number(n.value) || 1)),
+    n: Math.min(3, Math.max(1, Number(n.value) || 1)),
   }))
   queueDraftDirty.value = true
 }
@@ -615,7 +619,7 @@ function normalizeImportedRow(raw: Record<string, unknown>, rowIndex: number): {
     warnings.push(`第 ${lineNumber} 行张数 ${rawN || '(空)'} 超出范围，已回退为 1`)
     nValue = 1
   }
-  nValue = Math.min(4, Math.max(1, Math.round(nValue)))
+  nValue = Math.min(3, Math.max(1, Math.round(nValue)))
 
   return {
     item: createQueueDraftItem({
@@ -712,7 +716,7 @@ function buildQueuePayload(): ImageTaskBatchPayload {
       quality: item.model === 'FLUX2' ? 'auto' : (item.quality || 'auto'),
       size: item.size.trim() || '1024x1024',
       model: item.model,
-      n: Math.min(4, Math.max(1, Number(item.n) || 1)),
+      n: Math.min(3, Math.max(1, Number(item.n) || 1)),
       flux_job_id: item.flux_job_id.trim() || undefined,
     }))
     .filter((item) => item.prompt)
@@ -947,13 +951,13 @@ onUnmounted(() => {
         </label>
 
         <div class="notice-card">
-          <p class="notice-text">❗❗目前每位同事每月有100次gpt-image-2的请求次数，次月刷新。后续会逐步开放。</p>
+          <p class="notice-text">运营 AI 作图单次默认 1 张，生成张数最多手动填写 3 张，单个运营每月最多生成 50 张图片。默认不能透支下月的量，超量需要领导批准。一个自然年循环一次。AI 作图水平高的可以增加额度；如果高频差图，将降低月额度。</p>
           <p class="notice-text">FLUX2为公司的本地模型，为了防止服务器崩溃做了并发限制，如遇生成时间较长请耐心等待。😊</p>
           <p class="quota-text" v-if="selectedModel === 'gpt-image-2'">
-            <template v-if="quotaLoading">本月剩余次数：加载中…</template>
-            <template v-else-if="quotaError">本月剩余次数：获取失败，请刷新重试</template>
-            <template v-else-if="quotaUnlimited">当前账号为管理员账号，gpt-image-2 次数不限。</template>
-            <template v-else>本月剩余次数：{{ quotaRemaining ?? '--' }} / {{ quotaMonthlyLimit ?? 100 }}</template>
+            <template v-if="quotaLoading">本月剩余图片：加载中…</template>
+            <template v-else-if="quotaError">本月图片额度：获取失败，请刷新重试</template>
+            <template v-else-if="quotaUnlimited">当前账号为管理员账号，运营 AI 作图张数不限。</template>
+            <template v-else>本月剩余图片：{{ quotaRemaining ?? '--' }} / {{ quotaMonthlyLimit ?? 50 }} 张</template>
           </p>
         </div>
 
@@ -993,7 +997,7 @@ onUnmounted(() => {
         <div class="field-row two-columns">
           <label class="field">
             <span>生成张数</span>
-            <input v-model.number="n" type="number" min="1" max="4" />
+            <input v-model.number="n" type="number" min="1" max="3" />
           </label>
 
           <div class="field">
@@ -1137,7 +1141,7 @@ onUnmounted(() => {
               </label>
               <label class="field">
                 <span>张数</span>
-                <input v-model.number="item.n" type="number" min="1" max="4" @input="queueDraftDirty = true" />
+                <input v-model.number="item.n" type="number" min="1" max="3" @input="queueDraftDirty = true" />
               </label>
             </div>
             <div v-if="item.expanded" class="queue-item-detail-block">

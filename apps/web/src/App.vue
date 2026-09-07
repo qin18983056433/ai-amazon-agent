@@ -1,11 +1,23 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
-import { RouterLink, RouterView, useRouter } from 'vue-router'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { clearToken, fetchMe, hasToken, type CurrentUser } from './api/auth'
+import FeedbackWidget from './components/FeedbackWidget.vue'
+import { moduleForPath, recordPageView } from './api/productAnalytics'
 
 const router = useRouter()
+const route = useRoute()
 const user = ref<CurrentUser | null>(null)
 const authBanner = ref('')
+let lastTrackedPage = ''
+
+function trackCurrentPage() {
+  if (!user.value) return
+  const key = `${user.value.id}:${route.fullPath}`
+  if (key === lastTrackedPage) return
+  lastTrackedPage = key
+  void recordPageView(moduleForPath(route.path), route.fullPath).catch(() => undefined)
+}
 
 async function loadUser() {
   if (!hasToken()) {
@@ -16,6 +28,7 @@ async function loadUser() {
   try {
     user.value = await fetchMe()
     authBanner.value = ''
+    trackCurrentPage()
   } catch (err) {
     user.value = null
     authBanner.value = err instanceof Error ? err.message : '会话已失效，请重新登录'
@@ -32,6 +45,7 @@ async function logout() {
 }
 
 function handleAuthChanged() {
+  lastTrackedPage = ''
   void loadUser()
 }
 
@@ -53,6 +67,8 @@ onMounted(() => {
   window.addEventListener('auth-restored', handleAuthRestored)
   window.addEventListener('auth-expired', handleAuthExpired as EventListener)
 })
+
+watch(() => route.fullPath, () => trackCurrentPage())
 
 onUnmounted(() => {
   window.removeEventListener('auth-changed', handleAuthChanged)
@@ -83,6 +99,7 @@ onUnmounted(() => {
           <RouterLink to="/workspace">工作台</RouterLink>
           <RouterLink to="/agent">乐萍智能体</RouterLink>
           <RouterLink v-if="user?.is_superuser" to="/workspace/admin-history" class="admin-link">历史记录管理</RouterLink>
+          <RouterLink v-if="user?.is_superuser" to="/workspace/admin-analytics" class="admin-link">使用与反馈</RouterLink>
           <button v-if="user" type="button" class="nav-button" @click="logout">退出</button>
           <RouterLink v-else to="/login">登录</RouterLink>
         </nav>
@@ -92,6 +109,7 @@ onUnmounted(() => {
       <div v-if="authBanner" class="auth-banner">{{ authBanner }}</div>
       <RouterView />
     </main>
+    <FeedbackWidget :authenticated="Boolean(user)" />
   </div>
 </template>
 
@@ -103,6 +121,7 @@ onUnmounted(() => {
   font-family: 'Noto Sans SC', Inter, system-ui, sans-serif;
 }
 .header {
+  box-sizing: border-box;
   position: sticky;
   top: 0;
   z-index: 50;
@@ -282,7 +301,7 @@ onUnmounted(() => {
   }
   .nav {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(74px, 1fr));
     width: 100%;
   }
   .nav a,

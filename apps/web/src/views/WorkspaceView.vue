@@ -66,7 +66,7 @@ const cards = [
   --accent: #60a5fa;
   --accent-2: #a78bfa;
   min-height: calc(100vh - 84px);
-  padding: 48px 24px 64px;
+  padding: 34px 24px 56px;
   color: var(--text);
   background:
     radial-gradient(circle at 10% 0%, rgba(96, 165, 250, 0.2), transparent 30%),
@@ -75,12 +75,12 @@ const cards = [
 }
 .hero,
 .grid {
-  width: min(1180px, 100%);
+  width: min(1360px, 100%);
   margin-inline: auto;
 }
 .hero {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(360px, 420px);
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 380px);
   gap: 1.25rem;
   align-items: stretch;
 }
@@ -93,7 +93,7 @@ const cards = [
   box-shadow: 0 24px 80px rgba(0, 0, 0, 0.24);
 }
 .hero-copy {
-  padding: 2rem;
+  padding: 1.5rem;
 }
 .hero-panel {
   padding: 1rem;
@@ -156,15 +156,15 @@ p {
 }
 .grid {
   display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 1rem;
-  margin-top: 1.4rem;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.85rem;
+  margin-top: 1rem;
 }
 .card {
-  grid-column: span 4;
   display: grid;
-  gap: 0.7rem;
-  padding: 1.3rem;
+  min-height: 150px;
+  gap: 0.5rem;
+  padding: 1rem;
   color: inherit;
   text-decoration: none;
   transition: transform 0.22s ease, border-color 0.22s ease;
@@ -205,7 +205,10 @@ p {
     grid-template-columns: 1fr;
   }
   .card {
-    grid-column: span 6;
+    min-height: 140px;
+  }
+  .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 @media (max-width: 640px) {
@@ -217,7 +220,7 @@ p {
     grid-template-columns: 1fr;
   }
   .card {
-    grid-column: 1 / -1;
+    min-height: 0;
   }
 }
 </style>

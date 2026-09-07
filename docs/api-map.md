@@ -55,6 +55,7 @@ View 页面
 | `/workspace/admin-history/folder/:folderId` | `AdminUserHistoryView.vue` | 管理后台历史详情（文件夹路由形式） |
 | `/workspace/admin-history/:username` | `AdminUserHistoryView.vue` | 管理后台历史详情（用户名） |
 | `/workspace/admin-users` | `AdminUsersView.vue` | 用户管理 |
+| `/workspace/admin-analytics` | `AdminAnalyticsView.vue` | 管理员查看用户×模块使用统计和反馈处理 |
 | `/workspace/video-generation` | `VideoGenerationView.vue` | 视频生成工作区 |
 | `/workspace/ad-optimizer` | `AdOptimizerView.vue` | 广告优化页 |
 | `/agent` | `AgentView.vue` | 乐萍智能体 |
@@ -499,6 +500,28 @@ View 页面
 
 - 这是全项目中外部依赖最多的一页之一。
 - 任何图片问题都要区分：任务创建、上游生成、轮询、上传持久化、NAS 归档。
+- GPT 图片额度按实际成功返回的图片张数统计，不按请求次数统计；单次默认 1 张、最多 3 张。
+- `hxx`、`ysy`、`lcrzxh` 每月 100 张，其他普通用户每月 50 张，管理员不限制。
+
+---
+
+## 3.10.1 全局反馈与使用统计
+
+**前端组件与页面**
+
+- `components/FeedbackWidget.vue`：所有页面的侧边反馈入口，自动附带页面、模块、浏览器和视口上下文。
+- `AdminAnalyticsView.vue`：管理员查看页面访问、API 请求和反馈处理状态。
+- `src/api/productAnalytics.ts`：页面访问、反馈和管理员统计 API。
+
+| 前端函数 | HTTP | 后端接口 | 作用 |
+|---|---|---|---|
+| `recordPageView` | `POST` | `/api/v1/analytics/usage/page-view` | 记录一次用户页面访问 |
+| `submitFeedback` | `POST` | `/api/v1/analytics/feedback` | 提交问题、建议、吐槽或其他反馈 |
+| `fetchAdminUsage` | `GET` | `/api/v1/analytics/admin/usage` | 按用户和模块汇总使用频率与 API 请求 |
+| `fetchAdminFeedback` | `GET` | `/api/v1/analytics/admin/feedback` | 管理员查看反馈 |
+| `updateFeedbackStatus` | `PATCH` | `/api/v1/analytics/admin/feedback/{id}` | 更新反馈处理状态 |
+
+后端 `UsageTrackingMiddleware` 仅为已登录用户记录业务 API 请求，统计失败不得影响正常业务响应。数据按“用户 + 日期 + 模块”聚合，避免为每次视频轮询写入独立明细行。
 
 ---
 

@@ -20,7 +20,7 @@ from app.integrations.image_upload import upload_image_from_url
 from app.models.image_workspace import ImageJob
 from app.models.user import User
 from app.schemas.image_workspace import ImageJobCreate, ImageJobResponse
-from app.services.image_quota import consume_gpt_image_2_quota
+from app.services.image_quota import consume_gpt_image_2_quota, ensure_gpt_image_2_quota
 from app.services.image_size import inspect_image_size
 
 
@@ -178,6 +178,11 @@ def generate_image_job(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     normalized_size = size_info.normalized
+    if selected_model.lower() == 'gpt-image-2':
+        try:
+            ensure_gpt_image_2_quota(db, current_user, payload.n)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     try:
         if selected_model.upper() == 'FLUX2':
             raw = call_flux2_agent(
@@ -229,8 +234,8 @@ def generate_image_job(
     fallback_used = model_used == 'gpt-image-2-dev'
     task_id_primary = str(parsed.get('task_id_primary') or parsed.get('flux_job_id') or '') or None
     task_id_fallback = str(parsed.get('task_id_fallback') or '') or None
-    if output_images and selected_model == 'gpt-image-2' and model_used == 'gpt-image-2':
-        consume_gpt_image_2_quota(db, current_user)
+    if output_images and selected_model.lower() == 'gpt-image-2':
+        consume_gpt_image_2_quota(db, current_user, len(output_images))
 
     job = existing_job or ImageJob(created_by=current_user.id)
     job.prompt = payload.prompt

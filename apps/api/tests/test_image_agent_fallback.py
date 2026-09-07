@@ -9,6 +9,7 @@ from app.integrations.image_agent import (
     PRIMARY_MODEL,
     ImageAgentCompletedOutputError,
     ImageAgentTaskFailedError,
+    _build_payload,
     _extract_image_urls,
     call_image_agent,
 )
@@ -72,6 +73,10 @@ class ImageAgentFallbackTests(unittest.TestCase):
     def test_extracts_url_from_root_result_shape(self) -> None:
         payload = {'status': 'completed', 'result': {'url': 'https://example.com/root-result.png'}}
         self.assertEqual(_extract_image_urls(payload), ['https://example.com/root-result.png'])
+
+    def test_image_payload_defaults_to_one_and_caps_at_three(self) -> None:
+        self.assertEqual(_build_payload('test')['input']['n'], 1)
+        self.assertEqual(_build_payload('test', n=9)['input']['n'], 3)
 
 
 if __name__ == '__main__':
