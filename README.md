@@ -93,7 +93,7 @@ ai-amazon-agent/
 - 模板、历史、图片队列管理
 - 图片上传 / COS 持久化 / NAS 归档
 - Teable / Hermes / ComfyUI / 外部 image agent 集成
-- 管理员可查看市场调研 Skill，并以“只读正式镜像 → 不可变草稿 → Diff → 离线校验”的方式维护规则；草稿不会直接发布到 Hermes
+- 管理员可查看市场调研 Skill，并以“只读基线 → 不可变草稿 → Diff/离线校验 → 任务排空 → 原子发布/reload/健康检查 → 可回滚版本”的方式维护规则；发布审计可同步为独立 GitHub PR
 
 ### 后端目录结构
 

@@ -32,6 +32,13 @@ class Settings(BaseSettings):
     market_research_cos_trust_env_proxy: bool = False
     skill_catalog_root: str = ''
     skill_management_root: str = './data/skill-management'
+    skill_manager_base_url: str = 'http://hermes-skill-manager:8787'
+    skill_manager_internal_token: str = ''
+    skill_manager_timeout_seconds: int = 120
+    skill_git_sync_enabled: bool = False
+    skill_git_github_token: str = ''
+    skill_git_repository: str = 'amazonAgent/leping'
+    skill_git_base_branch: str = 'main'
 
     image_agent_base_url: str = "https://api.ephone.ai/v1"
     image_agent_api_key: str = ""
@@ -46,6 +53,9 @@ class Settings(BaseSettings):
 
     image_upload_base_url: str = "http://127.0.0.1:8899"
     image_upload_timeout_seconds: int = 120
+    image_direct_upload_enabled: bool = True
+    image_direct_upload_ttl_seconds: int = 600
+    image_direct_upload_max_size_mb: int = 20
 
     nas_archive_enabled: bool = True
     nas_archive_root_path: str = r"\\192.168.10.98\AI视觉"

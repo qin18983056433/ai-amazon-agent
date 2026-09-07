@@ -69,6 +69,15 @@ services:
       MARKET_RESEARCH_COS_SERVICE_BASE_URL: http://cos-upload:8899
       SKILL_CATALOG_ROOT: /app/hermes-skills
       SKILL_MANAGEMENT_ROOT: /app/data/skill-management
+      SKILL_MANAGER_BASE_URL: http://hermes-skill-manager:8787
+      SKILL_MANAGER_INTERNAL_TOKEN: ${SKILL_MANAGER_INTERNAL_TOKEN:-}
+      SKILL_GIT_SYNC_ENABLED: ${SKILL_GIT_SYNC_ENABLED:-false}
+      SKILL_GIT_GITHUB_TOKEN: ${SKILL_GIT_GITHUB_TOKEN:-}
+      SKILL_GIT_REPOSITORY: ${SKILL_GIT_REPOSITORY:-amazonAgent/leping}
+      SKILL_GIT_BASE_BRANCH: ${SKILL_GIT_BASE_BRANCH:-main}
+      IMAGE_DIRECT_UPLOAD_ENABLED: ${IMAGE_DIRECT_UPLOAD_ENABLED:-true}
+      IMAGE_DIRECT_UPLOAD_TTL_SECONDS: ${IMAGE_DIRECT_UPLOAD_TTL_SECONDS:-600}
+      IMAGE_DIRECT_UPLOAD_MAX_SIZE_MB: ${MAX_FILE_SIZE_MB:-20}
       NAS_ARCHIVE_ROOT_PATH: /data/nas
     volumes:
       - ./runtime/api-data:/app/data
@@ -95,6 +104,40 @@ services:
       - edge
     security_opt:
       - no-new-privileges:true
+    logging: *default-logging
+
+  hermes-skill-manager:
+    profiles: ["skill-management"]
+    build:
+      context: ../..
+      dockerfile: deploy/linux/hermes-skill-manager.Dockerfile
+    restart: unless-stopped
+    init: true
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      HERMES_SKILLS_ROOT: /hermes/skills/amazon
+      HERMES_SKILL_RELEASES_ROOT: /hermes/releases
+      SKILL_MANAGER_INTERNAL_TOKEN: ${SKILL_MANAGER_INTERNAL_TOKEN:-}
+      HERMES_RELOAD_URL: ${HERMES_RELOAD_URL:-}
+      HERMES_HEALTH_URL: ${HERMES_HEALTH_URL:-}
+      HERMES_CONTROL_TOKEN: ${HERMES_CONTROL_TOKEN:-}
+      ALLOW_NOOP_RELOAD: "false"
+    volumes:
+      - ${HERMES_SKILLS_HOST_PATH:-./runtime/hermes-skills-placeholder}:/hermes/skills/amazon
+      - ${HERMES_RELEASES_HOST_PATH:-./runtime/hermes-skill-releases}:/hermes/releases
+    networks:
+      - backend
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=5)"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 20s
     logging: *default-logging
 
   gateway:

@@ -88,6 +88,46 @@ export interface SkillDiff {
   unified_diff: string
 }
 
+export interface SkillRuntimeStatus {
+  available: boolean
+  skill_name: string
+  version_id?: string | null
+  sha256?: string | null
+  reload_status?: string | null
+  health_status?: string | null
+  publish_operation_id?: string | null
+  detail?: string | null
+}
+
+export interface SkillReleaseItem {
+  id: string
+  skill_name: string
+  action: 'publish' | 'rollback'
+  source_version_id?: string | null
+  target_version_id?: string | null
+  status: string
+  created_by: string
+  change_note: string
+  from_sha256?: string | null
+  to_sha256?: string | null
+  manager_release_id?: string | null
+  git_status: string
+  error_message?: string | null
+  result?: Record<string, unknown> | null
+  created_at: string
+  finished_at?: string | null
+}
+
+export interface SkillManagerVersionItem {
+  version_id: string
+  skill_name: string
+  sha256: string
+  created_at: string
+  created_by: string
+  change_note: string
+  active: boolean
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const token = getToken()
   if (!token) throw new Error('请先登录')
@@ -145,6 +185,38 @@ export function fetchSkillDraftDiff(name: string, versionId: string): Promise<Sk
 
 export function validateSkillDraft(name: string, versionId: string): Promise<SkillValidationResult> {
   return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/drafts/${encodeURIComponent(versionId)}/validate`, {
+    method: 'POST',
+  })
+}
+
+export function fetchSkillRuntime(name: string): Promise<SkillRuntimeStatus> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/runtime`)
+}
+
+export function fetchSkillReleases(name: string): Promise<SkillReleaseItem[]> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/releases`)
+}
+
+export function fetchSkillRuntimeVersions(name: string): Promise<SkillManagerVersionItem[]> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/runtime-versions`)
+}
+
+export function publishSkillDraft(name: string, versionId: string): Promise<SkillReleaseItem> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/publish`, {
+    method: 'POST',
+    body: JSON.stringify({ version_id: versionId }),
+  })
+}
+
+export function rollbackSkill(name: string, targetVersionId: string, changeNote: string): Promise<SkillReleaseItem> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/rollback`, {
+    method: 'POST',
+    body: JSON.stringify({ target_version_id: targetVersionId, change_note: changeNote }),
+  })
+}
+
+export function syncSkillReleaseGit(name: string, releaseId: string): Promise<SkillReleaseItem> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/releases/${encodeURIComponent(releaseId)}/sync-git`, {
     method: 'POST',
   })
 }

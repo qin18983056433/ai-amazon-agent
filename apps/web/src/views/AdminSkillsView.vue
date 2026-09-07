@@ -8,6 +8,12 @@ import {
   fetchSkillDraft,
   fetchSkillDraftDiff,
   fetchSkillVersions,
+  fetchSkillRuntime,
+  fetchSkillReleases,
+  fetchSkillRuntimeVersions,
+  publishSkillDraft,
+  rollbackSkill,
+  syncSkillReleaseGit,
   saveSkillDraft,
   validateSkillDraft,
   type SkillDetail,
@@ -17,6 +23,9 @@ import {
   type SkillSummaryItem,
   type SkillValidationResult,
   type SkillVersionItem,
+  type SkillRuntimeStatus,
+  type SkillReleaseItem,
+  type SkillManagerVersionItem,
 } from '../api/adminSkills'
 
 const route = useRoute()
@@ -37,6 +46,10 @@ const editorContent = ref('')
 const changeNote = ref('')
 const saving = ref(false)
 const versionLoading = ref(false)
+const publishLoading = ref(false)
+const runtime = ref<SkillRuntimeStatus | null>(null)
+const releases = ref<SkillReleaseItem[]>([])
+const runtimeVersions = ref<SkillManagerVersionItem[]>([])
 
 const skillName = computed(() => typeof route.params.skillName === 'string' ? route.params.skillName : '')
 const groupedFiles = computed(() => {
@@ -94,6 +107,71 @@ function cancelEdit() {
 async function refreshVersions() {
   if (!detail.value) return
   versions.value = await fetchSkillVersions(detail.value.name)
+}
+
+async function refreshReleaseState() {
+  if (!detail.value) return
+  const name = detail.value.name
+  runtime.value = await fetchSkillRuntime(name)
+  releases.value = await fetchSkillReleases(name)
+  runtimeVersions.value = runtime.value.available ? await fetchSkillRuntimeVersions(name) : []
+}
+
+async function publishSelectedDraft() {
+  if (!detail.value || !selectedDraft.value || !validation.value?.valid || !runtime.value?.available) return
+  if (!window.confirm(`确认发布草稿 ${selectedDraft.value.version_id}？发布期间该调研模块会短暂停止接收新任务。`)) return
+  publishLoading.value = true
+  actionError.value = ''
+  actionMessage.value = ''
+  try {
+    const release = await publishSkillDraft(detail.value.name, selectedDraft.value.version_id)
+    actionMessage.value = `发布成功：${release.manager_release_id || release.id}。Hermes 已 reload 并通过健康检查；Git 同步进入待处理队列。`
+    await Promise.all([refreshVersions(), refreshReleaseState()])
+    const currentPath = selectedFile.value?.path || 'SKILL.md'
+    await loadFile(currentPath)
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : 'Skill 发布失败；正式版本未改变或已自动回滚'
+    await refreshReleaseState().catch(() => undefined)
+  } finally {
+    publishLoading.value = false
+  }
+}
+
+async function rollbackRuntimeVersion(version: SkillManagerVersionItem) {
+  if (!detail.value || version.active) return
+  if (!window.confirm(`确认回滚到 ${version.version_id}？当前运行版本会先自动归档。`)) return
+  publishLoading.value = true
+  actionError.value = ''
+  actionMessage.value = ''
+  try {
+    const release = await rollbackSkill(detail.value.name, version.version_id, `管理员回滚到 ${version.version_id}`)
+    actionMessage.value = `回滚成功：当前运行版本为 ${release.manager_release_id || release.id}。`
+    await refreshReleaseState()
+    await loadFile(selectedFile.value?.path || 'SKILL.md')
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : 'Skill 回滚失败；系统已保留原运行版本'
+    await refreshReleaseState().catch(() => undefined)
+  } finally {
+    publishLoading.value = false
+  }
+}
+
+async function syncReleaseGit(release: SkillReleaseItem) {
+  if (!detail.value || release.status !== 'completed' || release.git_status === 'pr_created') return
+  publishLoading.value = true
+  actionError.value = ''
+  actionMessage.value = ''
+  try {
+    const updated = await syncSkillReleaseGit(detail.value.name, release.id)
+    const pullUrl = typeof updated.result?.github_pull_url === 'string' ? updated.result.github_pull_url : ''
+    actionMessage.value = pullUrl ? `GitHub PR 已创建：${pullUrl}` : 'GitHub PR 已创建。'
+    await refreshReleaseState()
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : 'GitHub 同步失败；Hermes 当前运行版本不受影响'
+    await refreshReleaseState().catch(() => undefined)
+  } finally {
+    publishLoading.value = false
+  }
 }
 
 async function saveDraft() {
@@ -173,7 +251,7 @@ async function load() {
   try {
     if (skillName.value) {
       detail.value = await fetchAdminSkill(skillName.value)
-      await refreshVersions()
+      await Promise.all([refreshVersions(), refreshReleaseState()])
       const initial = detail.value.files.find((item) => item.path === 'SKILL.md' && item.viewable)
         || detail.value.files.find((item) => item.viewable)
       if (initial) await loadFile(initial.path)
@@ -196,7 +274,7 @@ onMounted(() => { void load() })
     <div class="skills-container">
       <div class="skills-topline">
         <RouterLink class="back-link" to="/workspace/market-research">← 返回市场调研</RouterLink>
-        <span>管理员 Skill 管理 · 第二期</span>
+        <span>管理员 Skill 管理 · 第三期</span>
       </div>
 
       <section class="skills-hero">
@@ -240,6 +318,12 @@ onMounted(() => { void load() })
             <span>文件数量</span>
             <strong>{{ detail.file_count }}</strong>
             <small>文本内容只读，二进制模板仅显示摘要</small>
+          </article>
+          <article>
+            <span>Hermes 运行状态</span>
+            <strong>{{ runtime?.available ? (runtime.version_id || '已连接') : '未连接，禁止发布' }}</strong>
+            <small v-if="runtime?.available">reload {{ runtime.reload_status || '未知' }} · health {{ runtime.health_status || '未知' }}</small>
+            <small v-else>{{ runtime?.detail || 'Skill Manager 未配置' }}</small>
           </article>
         </section>
 
@@ -316,7 +400,7 @@ onMounted(() => { void load() })
         <section class="version-workspace">
           <aside class="version-list">
             <div class="version-title"><div><p class="section-label">版本历史</p><h2>基线与草稿</h2></div><span>{{ versions.length }}</span></div>
-            <p>基线永久保留。草稿只供审核，当前没有发布或回滚入口。</p>
+            <p>基线永久保留。草稿通过校验后可发布；正式切换由独立 Skill Manager 原子执行。</p>
             <button
               v-for="version in versions"
               :key="version.version_id"
@@ -333,7 +417,10 @@ onMounted(() => { void load() })
           <article class="diff-panel">
             <div class="diff-heading">
               <div><p class="section-label">Draft Review</p><h2>{{ selectedDraft ? selectedDraft.change_note : '选择一个草稿查看差异' }}</h2></div>
-              <button v-if="selectedDraft" type="button" :disabled="versionLoading" @click="runValidation">{{ versionLoading ? '处理中…' : '重新离线校验' }}</button>
+              <div class="diff-actions" v-if="selectedDraft">
+                <button type="button" :disabled="versionLoading || publishLoading" @click="runValidation">{{ versionLoading ? '处理中…' : '重新离线校验' }}</button>
+                <button class="publish" type="button" :disabled="publishLoading || !validation?.valid || !runtime?.available" @click="publishSelectedDraft">{{ publishLoading ? '发布处理中…' : '发布到 Hermes' }}</button>
+              </div>
             </div>
             <div v-if="validation" :class="['validation-box', validation.valid ? 'passed' : 'failed']">
               <strong>{{ validation.valid ? '离线校验通过' : '离线校验未通过' }}</strong>
@@ -341,7 +428,30 @@ onMounted(() => { void load() })
               <ul v-if="validation.issues.length"><li v-for="issue in validation.issues" :key="`${issue.code}-${issue.message}`"><b>{{ issue.severity === 'error' ? '错误' : '提醒' }}</b>{{ issue.message }}</li></ul>
             </div>
             <pre v-if="selectedDiff" class="diff-content"><code>{{ selectedDiff.unified_diff || '草稿与当前镜像没有文本差异。' }}</code></pre>
-            <p v-else class="diff-empty">选择左侧草稿后，这里会显示统一 Diff。第二期不会把任何草稿应用到 Hermes。</p>
+            <p v-else class="diff-empty">选择左侧草稿后查看 Diff。只有离线校验通过、任务已排空且 Skill Manager 健康时才允许发布。</p>
+          </article>
+        </section>
+
+        <section class="release-workspace">
+          <article>
+            <div class="release-heading"><div><p class="section-label">Runtime Versions</p><h2>可回滚运行版本</h2></div><span>{{ runtimeVersions.length }}</span></div>
+            <p v-if="!runtime?.available" class="diff-empty">Skill Manager 不可用，发布与回滚入口已自动关闭；员工现有任务不受影响。</p>
+            <div v-else class="release-list">
+              <div v-for="version in runtimeVersions" :key="version.version_id" :class="['release-row', { active: version.active }]">
+                <div><strong>{{ version.version_id }}</strong><small>{{ version.change_note }} · {{ formatTime(version.created_at) }}</small><code>{{ shortHash(version.sha256) }}…</code></div>
+                <button type="button" :disabled="version.active || publishLoading" @click="rollbackRuntimeVersion(version)">{{ version.active ? '当前版本' : '回滚到此版本' }}</button>
+              </div>
+            </div>
+          </article>
+          <article>
+            <div class="release-heading"><div><p class="section-label">Audit Log</p><h2>发布审计</h2></div><span>{{ releases.length }}</span></div>
+            <div class="release-list">
+              <div v-for="release in releases" :key="release.id" class="release-row audit">
+                <div><strong>{{ release.action === 'publish' ? '发布' : '回滚' }} · {{ release.status }}</strong><small>{{ release.change_note }} · {{ release.created_by }} · {{ formatTime(release.created_at) }}</small><code>{{ release.id }} · Git {{ release.git_status }}</code><a v-if="typeof release.result?.github_pull_url === 'string'" :href="release.result.github_pull_url" target="_blank" rel="noopener">查看 GitHub PR</a><em v-if="release.error_message">{{ release.error_message }}</em></div>
+                <button v-if="release.status === 'completed' && release.git_status !== 'pr_created'" type="button" :disabled="publishLoading" @click="syncReleaseGit(release)">同步 GitHub PR</button>
+              </div>
+              <p v-if="!releases.length" class="diff-empty">尚无发布记录。</p>
+            </div>
           </article>
         </section>
       </template>
@@ -369,7 +479,7 @@ onMounted(() => { void load() })
 .skill-overview-card code { color:#fde68a; }
 .skill-overview-card p,.skill-overview-card small,.skill-meta-grid small { margin:0; color:#94a3b8; line-height:1.65; }
 .skill-overview-card strong { align-self:end; color:#a5f3fc; }
-.skill-meta-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.skill-meta-grid { grid-template-columns:repeat(4,minmax(0,1fr)); }
 .skill-meta-grid article { display:grid; gap:8px; padding:20px; }
 .skill-meta-grid strong { line-height:1.45; }
 .principle-card { margin-top:18px; padding:26px; }
@@ -430,6 +540,8 @@ onMounted(() => { void load() })
 .version-list button > span { justify-self:start; border-radius:999px; padding:3px 7px; color:#a5f3fc; background:rgba(8,145,178,.13); font-size:10px; font-weight:850; }
 .version-list button > small { color:#64748b; }
 .diff-panel { min-width:0; padding:22px; }
+.diff-actions { display:flex; gap:9px; }
+.diff-actions .publish { border-color:rgba(52,211,153,.38); color:#a7f3d0; background:rgba(6,78,59,.28); }
 .validation-box { display:grid; gap:6px; margin-top:15px; border-radius:13px; padding:13px 15px; }
 .validation-box.passed { border:1px solid rgba(52,211,153,.28); color:#a7f3d0; background:rgba(6,78,59,.18); }
 .validation-box.failed { border:1px solid rgba(248,113,113,.28); color:#fecaca; background:rgba(127,29,29,.18); }
@@ -438,6 +550,20 @@ onMounted(() => { void load() })
 .validation-box li b { margin-right:8px; }
 .diff-content { max-height:560px; margin:16px 0 0; overflow:auto; border-radius:14px; padding:18px; color:#dbeafe; background:#020617; font:13px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
 .diff-empty { margin-top:18px; color:#94a3b8; line-height:1.7; }
-@media (max-width:900px){.skill-meta-grid,.responsibility-grid{grid-template-columns:1fr}.principle-card ol{grid-template-columns:1fr 1fr}.file-browser,.version-workspace{grid-template-columns:1fr}.file-tree{max-height:340px;border-right:0;border-bottom:1px solid rgba(148,163,184,.14)}.version-list{max-height:380px;border-right:0;border-bottom:1px solid rgba(148,163,184,.14)}}
+.release-workspace { display:grid; grid-template-columns:1fr 1fr; gap:18px; margin-top:18px; }
+.release-workspace > article { min-width:0; border:1px solid rgba(148,163,184,.16); border-radius:22px; padding:21px; background:rgba(15,23,42,.72); }
+.release-heading { display:flex; justify-content:space-between; gap:12px; }
+.release-heading h2 { margin:0; font-size:21px; }
+.release-heading > span { color:#67e8f9; font-weight:900; }
+.release-list { display:grid; gap:10px; margin-top:16px; }
+.release-row { display:flex; align-items:center; justify-content:space-between; gap:14px; border:1px solid rgba(148,163,184,.12); border-radius:13px; padding:13px; background:rgba(2,6,23,.38); }
+.release-row.active { border-color:rgba(52,211,153,.35); }
+.release-row > div { display:grid; min-width:0; gap:5px; }
+.release-row small,.release-row code { color:#64748b; overflow-wrap:anywhere; }
+.release-row em { color:#fecaca; font-style:normal; }
+.release-row button { flex:none; border:1px solid rgba(103,232,249,.25); border-radius:9px; padding:8px 10px; color:#cffafe; background:rgba(8,145,178,.14); cursor:pointer; }
+.release-row button:disabled { opacity:.55; cursor:default; }
+@media (max-width:1100px){.skill-meta-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.release-workspace{grid-template-columns:1fr}}
+@media (max-width:900px){.responsibility-grid{grid-template-columns:1fr}.principle-card ol{grid-template-columns:1fr 1fr}.file-browser,.version-workspace{grid-template-columns:1fr}.file-tree{max-height:340px;border-right:0;border-bottom:1px solid rgba(148,163,184,.14)}.version-list{max-height:380px;border-right:0;border-bottom:1px solid rgba(148,163,184,.14)}}
 @media (max-width:620px){.skills-shell{padding:22px 12px 56px}.skill-overview-grid,.principle-card ol{grid-template-columns:1fr}.skills-topline{align-items:flex-start}.file-content,.diff-panel{padding:15px}.file-heading,.diff-heading{display:grid}.file-heading-actions{align-items:flex-start;flex-direction:column}.safety-note{align-items:flex-start;flex-direction:column}.skill-editor textarea{min-height:430px}}
 </style>

@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from app.core.config import get_settings
-from app.services.skill_catalog import MAX_VIEW_BYTES, _file_sha256, _skill_root
+from app.services.skill_catalog import MAX_VIEW_BYTES, _file_sha256, _skill_root, get_skill_detail, get_skill_file
 
 
 EDITABLE_FILE_RE = re.compile(r'^(SKILL\.md|references/[A-Za-z0-9._-]+\.md)$')
@@ -206,13 +206,12 @@ def create_draft(
         raise ValueError('Skill draft content is empty, invalid, or too large')
     if len(change_note.strip()) < 2:
         raise ValueError('Skill draft change note must contain at least 2 characters')
-    source_file = _skill_root(skill_name) / Path(*PurePosixPath(relative).parts)
-    if not source_file.is_file() or source_file.is_symlink():
-        raise FileNotFoundError('Editable Skill file not found')
-    actual_base = _file_sha256(source_file)
+    source = get_skill_file(skill_name, relative)
+    actual_base = source['sha256']
     if actual_base != base_sha256:
         raise RuntimeError('Skill source changed after the editor was opened; reload before saving')
     baseline = ensure_baseline(skill_name, root)
+    active_version = get_skill_detail(skill_name)['version']
     version_id = f'draft-{datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")}-{uuid.uuid4().hex[:8]}'
     target = _version_root(skill_name, version_id, root)
     with _LOCK:
@@ -230,7 +229,7 @@ def create_draft(
                 'created_at': _now(),
                 'created_by': created_by,
                 'change_note': change_note.strip(),
-                'base_version': baseline['version_id'],
+                'base_version': active_version or baseline['version_id'],
                 'base_sha256': actual_base,
                 'content_sha256': hashlib.sha256(encoded).hexdigest(),
                 'validation': None,
@@ -260,8 +259,7 @@ def get_draft(skill_name: str, version_id: str, root: Path | None = None) -> dic
 
 def diff_draft(skill_name: str, version_id: str, root: Path | None = None) -> dict[str, Any]:
     draft = get_draft(skill_name, version_id, root)
-    source_file = _skill_root(skill_name) / Path(*PurePosixPath(draft['file_path']).parts)
-    source = source_file.read_text(encoding='utf-8')
+    source = get_skill_file(skill_name, draft['file_path'])['content']
     unified = ''.join(difflib.unified_diff(
         source.splitlines(keepends=True),
         draft['content'].splitlines(keepends=True),
@@ -328,8 +326,7 @@ def validate_draft(skill_name: str, version_id: str, root: Path | None = None) -
     checks = ['editable_path', 'utf8_and_size', 'frontmatter_identity', 'relative_references', 'secret_scan', 'integrity_hash']
     _validate_frontmatter(skill_name, file_path, content, issues)
     _validate_links(skill_name, file_path, content, issues)
-    current_source = _skill_root(skill_name) / Path(*PurePosixPath(file_path).parts)
-    if _file_sha256(current_source) != draft['base_sha256']:
+    if get_skill_file(skill_name, file_path)['sha256'] != draft['base_sha256']:
         issues.append({'severity': 'error', 'code': 'source_changed', 'message': '正式镜像已发生变化，请基于最新内容重新创建草稿', 'file_path': file_path})
     if SECRET_ASSIGNMENT_RE.search(content):
         issues.append({'severity': 'error', 'code': 'possible_secret', 'message': '检测到疑似硬编码密钥或 Token，禁止进入发布流程', 'file_path': file_path})

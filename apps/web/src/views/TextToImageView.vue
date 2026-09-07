@@ -38,6 +38,7 @@ const n = ref(1)
 const sizeOptions = ['1600x1600', '1920x1088', '1088x1920', '2048x2048']
 const loading = ref(false)
 const uploading = ref(false)
+const uploadProgress = ref('')
 const error = ref('')
 const fluxCancelling = ref(false)
 const fluxJobId = ref('')
@@ -360,14 +361,19 @@ async function onUploadImages(event: Event) {
   const files = Array.from(input.files || [])
   if (!files.length) return
   uploading.value = true
+  uploadProgress.value = '正在准备上传…'
   error.value = ''
   try {
-    const res = await uploadReferenceImages(files)
+    const res = await uploadReferenceImages(files, (progress) => {
+      const stage = { preparing: '准备凭证', uploading: '直传 COS', verifying: '校验文件', fallback: '兼容上传', completed: '已完成' }[progress.stage]
+      uploadProgress.value = `${stage}：${progress.fileName} · ${progress.completed}/${progress.total} · ${progress.percent}%`
+    })
     uploadedImages.value = res.items.map((item) => item.url)
   } catch (e) {
     error.value = e instanceof Error ? e.message : '上传失败'
   } finally {
     uploading.value = false
+    uploadProgress.value = ''
     if (fileInputRef.value) fileInputRef.value.value = ''
   }
 }
@@ -1009,6 +1015,7 @@ onUnmounted(() => {
               </div>
               <input ref="fileInputRef" class="hidden-input" type="file" accept="image/*" multiple @change="onUploadImages" />
               <p class="muted">已上传 {{ uploadedImages.length }} 张</p>
+              <p v-if="uploadProgress" class="muted upload-progress">{{ uploadProgress }}</p>
             </div>
           </div>
         </div>

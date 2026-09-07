@@ -1,8 +1,9 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_admin
+from app.api.deps import get_current_admin, get_db
 from app.models.user import User
 from app.schemas.admin_skills import (
     SkillDetailResponse,
@@ -13,9 +14,25 @@ from app.schemas.admin_skills import (
     SkillSummaryItem,
     SkillValidationResult,
     SkillVersionItem,
+    SkillManagerVersionItem,
+    SkillPublishRequest,
+    SkillReleaseItem,
+    SkillRollbackRequest,
+    SkillRuntimeStatus,
 )
 from app.services.skill_catalog import get_skill_detail, get_skill_file, list_skill_summaries
 from app.services.skill_drafts import create_draft, diff_draft, get_draft, list_versions, validate_draft
+from app.services.skill_publish import (
+    SkillManagerError,
+    list_releases,
+    manager_status,
+    manager_versions,
+    publish_draft,
+    publish_gate_status,
+    release_to_dict,
+    rollback_skill,
+    sync_release_to_github,
+)
 
 
 router = APIRouter(prefix='/admin/skills', tags=['admin-skills'])
@@ -29,6 +46,84 @@ def _management_error(exc: Exception) -> HTTPException:
     if isinstance(exc, RuntimeError):
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.get('/{skill_name}/runtime', response_model=SkillRuntimeStatus)
+def skill_runtime(skill_name: str, _: Annotated[User, Depends(get_current_admin)]) -> dict:
+    operation = publish_gate_status().get(skill_name)
+    try:
+        value = manager_status(skill_name)
+        return {
+            'available': True,
+            'skill_name': skill_name,
+            'version_id': value.get('version_id'),
+            'sha256': value.get('sha256'),
+            'reload_status': value.get('reload_status'),
+            'health_status': value.get('health_status'),
+            'publish_operation_id': operation,
+        }
+    except (KeyError, SkillManagerError) as exc:
+        return {'available': False, 'skill_name': skill_name, 'publish_operation_id': operation, 'detail': str(exc)}
+
+
+@router.get('/{skill_name}/releases', response_model=list[SkillReleaseItem])
+def skill_releases(
+    skill_name: str,
+    _: Annotated[User, Depends(get_current_admin)],
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    try:
+        return list_releases(db, skill_name)
+    except KeyError as exc:
+        raise _management_error(exc) from exc
+
+
+@router.get('/{skill_name}/runtime-versions', response_model=list[SkillManagerVersionItem])
+def skill_runtime_versions(skill_name: str, _: Annotated[User, Depends(get_current_admin)]) -> list[dict]:
+    try:
+        return manager_versions(skill_name)
+    except (KeyError, SkillManagerError) as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+
+@router.post('/{skill_name}/publish', response_model=SkillReleaseItem)
+def publish_skill(
+    skill_name: str,
+    payload: SkillPublishRequest,
+    current_admin: Annotated[User, Depends(get_current_admin)],
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return release_to_dict(publish_draft(db, skill_name, payload.version_id, current_admin))
+    except (KeyError, FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _management_error(exc) from exc
+
+
+@router.post('/{skill_name}/rollback', response_model=SkillReleaseItem)
+def rollback_runtime_skill(
+    skill_name: str,
+    payload: SkillRollbackRequest,
+    current_admin: Annotated[User, Depends(get_current_admin)],
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return release_to_dict(rollback_skill(db, skill_name, payload.target_version_id, payload.change_note, current_admin))
+    except (KeyError, FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _management_error(exc) from exc
+
+
+@router.post('/{skill_name}/releases/{release_id}/sync-git', response_model=SkillReleaseItem)
+def sync_skill_release_git(
+    skill_name: str,
+    release_id: str,
+    _: Annotated[User, Depends(get_current_admin)],
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        release = sync_release_to_github(db, release_id, skill_name)
+        return release_to_dict(release)
+    except (KeyError, FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise _management_error(exc) from exc
 
 
 @router.get('', response_model=list[SkillSummaryItem])

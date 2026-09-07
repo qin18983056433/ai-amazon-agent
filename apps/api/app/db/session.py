@@ -22,6 +22,7 @@ def init_db() -> None:
     from app.models import image_workspace  # noqa: F401
     from app.models import image_quota  # noqa: F401
     from app.models import product_analytics  # noqa: F401
+    from app.models import skill_release  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
     ensure_user_columns()
@@ -29,6 +30,7 @@ def init_db() -> None:
     ensure_listing_workflow_columns()
     ensure_image_workspace_columns()
     ensure_image_quota_columns()
+    ensure_market_research_skill_columns()
 
 
 def ensure_user_columns() -> None:
@@ -143,6 +145,22 @@ def ensure_image_quota_columns() -> None:
     if 'counting_mode' not in columns:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE image_quota_usage ADD COLUMN counting_mode VARCHAR(16) NOT NULL DEFAULT 'requests'"))
+
+
+def ensure_market_research_skill_columns() -> None:
+    inspector = inspect(engine)
+    if not inspector.has_table('market_research_jobs'):
+        return
+    columns = {column['name'] for column in inspector.get_columns('market_research_jobs')}
+    additions = {
+        'skill_name': 'VARCHAR(128)',
+        'skill_version': 'VARCHAR(128)',
+        'skill_sha256': 'VARCHAR(64)',
+    }
+    with engine.begin() as conn:
+        for name, sql_type in additions.items():
+            if name not in columns:
+                conn.execute(text(f'ALTER TABLE market_research_jobs ADD COLUMN {name} {sql_type}'))
 
 
 def get_db() -> Generator[Session, None, None]:

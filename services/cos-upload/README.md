@@ -28,6 +28,13 @@
 - 签名方法只允许 `GET` 和 `PUT`。
 - COS Secret 和内部 Token 只从 `deploy/linux/.env` 注入，不得写入代码或镜像。
 
+## 图片直传
+
+- `/internal/images/presign` 只接受服务间 Bearer Token，并由服务端生成 `input-images/YYYY/MM/DD/{uuid}.扩展名`，调用端不能指定对象键。
+- `/internal/images/verify` 只接受上述固定键格式，并核对对象大小和 Content-Type。
+- 短期 PUT 地址不含 COS Secret。浏览器完成上传后仍须通过业务 API 完成用户归属校验。
+- 公开图片 Bucket 需配置仅允许业务域名的 `PUT` CORS；旧 `/upload` 继续保留作逐文件兼容通道。
+
 ## 测试
 
 ```bash

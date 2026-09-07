@@ -16,6 +16,7 @@ from app.integrations.market_research_cos import prepare_cos_transport, verify_c
 from app.models.market_research import MarketResearchJob
 from app.services.market_research_artifacts import download_urls
 from app.services.market_research_contract import normalize_market_research_status, validate_market_research_result
+from app.services.skill_publish import market_task_admission, runtime_identity
 
 
 logger = logging.getLogger(__name__)
@@ -252,6 +253,26 @@ def _validate_product_selection_result(workflow_action: str, result: dict[str, A
             raise RuntimeError('Hermes 最终选品报告仍包含未验证或冲突的离群指标')
 
 
+def _commit_and_submit(db: Session, job: MarketResearchJob) -> MarketResearchJob:
+    with market_task_admission(job.research_type):
+        skill_name, skill_version, skill_sha256 = runtime_identity(db, job.research_type)
+        request_payload = dict(job.request_json or {})
+        history = list(request_payload.get('skill_execution_history') or [])
+        identity = {'skill_name': skill_name, 'skill_version': skill_version, 'skill_sha256': skill_sha256}
+        if not history or history[-1] != identity:
+            history.append(identity)
+        request_payload['skill_execution_history'] = history
+        job.request_json = request_payload
+        job.skill_name = skill_name
+        job.skill_version = skill_version
+        job.skill_sha256 = skill_sha256
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+        _executor.submit(run_job, job.id)
+    return job
+
+
 def create_job(db: Session, user_id: int, research_type: str, payload: dict[str, Any]) -> MarketResearchJob:
     request_id = f'mr-{uuid4().hex}'
     job = MarketResearchJob(
@@ -264,11 +285,7 @@ def create_job(db: Session, user_id: int, research_type: str, payload: dict[str,
         stage='queued',
         progress_percent=0,
     )
-    db.add(job)
-    db.commit()
-    db.refresh(job)
-    _executor.submit(run_job, job.id)
-    return job
+    return _commit_and_submit(db, job)
 
 
 def continue_operations_job(db: Session, job: MarketResearchJob, payload: dict[str, Any]) -> MarketResearchJob:
@@ -322,11 +339,7 @@ def continue_operations_job(db: Session, job: MarketResearchJob, payload: dict[s
     job.progress_percent = next_progress
     job.error_message = None
     job.finished_at = None
-    db.add(job)
-    db.commit()
-    db.refresh(job)
-    _executor.submit(run_job, job.id)
-    return job
+    return _commit_and_submit(db, job)
 
 
 def continue_product_selection_job(db: Session, job: MarketResearchJob, payload: dict[str, Any]) -> MarketResearchJob:
@@ -429,11 +442,7 @@ def continue_product_selection_job(db: Session, job: MarketResearchJob, payload:
     job.progress_percent = next_progress
     job.error_message = None
     job.finished_at = None
-    db.add(job)
-    db.commit()
-    db.refresh(job)
-    _executor.submit(run_job, job.id)
-    return job
+    return _commit_and_submit(db, job)
 
 
 def run_job(job_id: str) -> None:
@@ -610,6 +619,9 @@ def job_to_dict(job: MarketResearchJob) -> dict[str, Any]:
         'request': public_request,
         'result': job.result_json,
         'error_message': job.error_message,
+        'skill_name': job.skill_name,
+        'skill_version': job.skill_version,
+        'skill_sha256': job.skill_sha256,
         'started_at': job.started_at,
         'finished_at': job.finished_at,
         'created_at': job.created_at,

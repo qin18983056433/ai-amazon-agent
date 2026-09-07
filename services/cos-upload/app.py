@@ -47,7 +47,7 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 logger = logging.getLogger("cos-upload-service")
 
 client = CosS3Client(CosConfig(Region=REGION, SecretId=SECRET_ID, SecretKey=SECRET_KEY, Scheme="https"))
-app = FastAPI(title="COS Upload Service", version="1.2.1")
+app = FastAPI(title="COS Upload Service", version="1.3.0")
 
 
 class ArtifactPresignItem(BaseModel):
@@ -73,11 +73,28 @@ class ArtifactVerifyRequest(BaseModel):
     items: list[ArtifactVerifyItem] = Field(..., min_length=1, max_length=10)
 
 
-def _require_internal_api(authorization: str | None) -> None:
+class ImagePresignRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_type: str = Field(..., min_length=1, max_length=255)
+    size_bytes: int = Field(..., gt=0)
+    expires_seconds: int = Field(default=600, ge=60, le=1800)
+
+
+class ImageVerifyRequest(BaseModel):
+    object_key: str = Field(..., min_length=1, max_length=1024)
+    size_bytes: int = Field(..., gt=0)
+    content_type: str = Field(..., min_length=1, max_length=255)
+
+
+def _require_internal_token(authorization: str | None) -> None:
     if not INTERNAL_API_TOKEN:
-        raise HTTPException(status_code=503, detail="internal artifact API is not configured")
+        raise HTTPException(status_code=503, detail="internal API is not configured")
     if authorization != f"Bearer {INTERNAL_API_TOKEN}":
         raise HTTPException(status_code=401, detail="invalid internal service credential")
+
+
+def _require_internal_api(authorization: str | None) -> None:
+    _require_internal_token(authorization)
     if not MARKET_RESEARCH_COS_BUCKET:
         raise HTTPException(status_code=503, detail="private market research COS bucket is not configured")
     if MARKET_RESEARCH_COS_BUCKET == BUCKET:
@@ -96,6 +113,16 @@ def _validate_market_research_key(object_key: str) -> str:
     )
     if not re.fullmatch(pattern, key):
         raise HTTPException(status_code=400, detail="invalid market research object key")
+    return key
+
+
+def _validate_image_key(object_key: str) -> str:
+    key = object_key.strip()
+    if key.startswith('/') or '\\' in key or any(part in {'', '.', '..'} for part in key.split('/')):
+        raise HTTPException(status_code=400, detail='invalid image object key')
+    prefix = re.escape(UPLOAD_PREFIX)
+    if not re.fullmatch(rf'{prefix}/[0-9]{{4}}/[0-9]{{2}}/[0-9]{{2}}/[0-9a-f]{{32}}\.(png|jpg|jpeg|webp|gif|bmp|svg)', key):
+        raise HTTPException(status_code=400, detail='invalid image object key')
     return key
 
 
@@ -294,6 +321,66 @@ def verify_artifacts(
             }
         )
     return {"verified": verified}
+
+
+@app.post('/internal/images/presign')
+def presign_image_upload(
+    payload: ImagePresignRequest,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    _require_internal_token(authorization)
+    max_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
+    if payload.size_bytes > max_bytes:
+        raise HTTPException(status_code=413, detail=f'file is larger than {MAX_FILE_SIZE_MB}MB')
+    if not payload.content_type.startswith('image/'):
+        raise HTTPException(status_code=400, detail='only image files are allowed')
+    content_type = guess_content_type(payload.filename, payload.content_type)
+    object_key = _validate_image_key(build_object_key(payload.filename))
+    ttl = min(payload.expires_seconds, 1800)
+    headers = {'Content-Type': content_type}
+    url = client.get_presigned_url(
+        Bucket=BUCKET,
+        Key=object_key,
+        Method='PUT',
+        Expired=ttl,
+        Headers=headers,
+    )
+    return {
+        'object_key': object_key,
+        'upload_url': url,
+        'headers': headers,
+        'expires_at': (datetime.now(timezone.utc) + timedelta(seconds=ttl)).isoformat(),
+    }
+
+
+@app.post('/internal/images/verify')
+def verify_image_upload(
+    payload: ImageVerifyRequest,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    _require_internal_token(authorization)
+    if payload.size_bytes > MAX_FILE_SIZE_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f'file is larger than {MAX_FILE_SIZE_MB}MB')
+    key = _validate_image_key(payload.object_key)
+    try:
+        response = client.head_object(Bucket=BUCKET, Key=key)
+    except Exception as exc:
+        logger.warning('direct_image_verify_failed key=%s error=%s', key, exc)
+        raise HTTPException(status_code=502, detail='unable to verify uploaded image in COS') from exc
+    actual_size = int(response.get('Content-Length') or 0)
+    actual_type = str(response.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+    expected_type = guess_content_type(Path(key).name, payload.content_type).lower()
+    if actual_size != payload.size_bytes:
+        raise HTTPException(status_code=409, detail='uploaded image size mismatch')
+    if actual_type and actual_type != expected_type:
+        raise HTTPException(status_code=409, detail='uploaded image content-type mismatch')
+    return {
+        'object_key': key,
+        'size_bytes': actual_size,
+        'content_type': actual_type or expected_type,
+        'public_url': f'{PUBLIC_BASE_URL}/{key}',
+        'etag': str(response.get('ETag') or '').strip('"') or None,
+    }
 
 
 @app.post("/upload")

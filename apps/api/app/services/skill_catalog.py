@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -90,6 +91,28 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _active_root(skill_name: str) -> Path | None:
+    configured = str(getattr(get_settings(), 'skill_management_root', '') or '').strip() or './data/skill-management'
+    root = Path(configured).expanduser().resolve() / skill_name / 'active'
+    manifest_path = root / 'manifest.json'
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return root if manifest.get('skill_name') == skill_name else None
+
+
+def _effective_path(skill_name: str, relative: str, source_path: Path) -> Path:
+    active = _active_root(skill_name)
+    if active is not None:
+        override = active / 'files' / Path(*PurePosixPath(relative).parts)
+        if override.is_file() and not override.is_symlink():
+            return override
+    return source_path
+
+
 def _category(relative_path: str) -> str:
     if relative_path == 'SKILL.md':
         return '主规则'
@@ -113,7 +136,7 @@ def _language(path: Path) -> str:
     }.get(path.suffix.lower(), 'text')
 
 
-def _files(skill_root: Path) -> list[dict[str, Any]]:
+def _files(skill_root: Path, skill_name: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for path in sorted(
         item for item in skill_root.rglob('*')
@@ -127,12 +150,13 @@ def _files(skill_root: Path) -> list[dict[str, Any]]:
         except ValueError:
             continue
         relative = path.relative_to(skill_root).as_posix()
-        size = path.stat().st_size
+        effective = _effective_path(skill_name, relative, path)
+        size = effective.stat().st_size
         items.append({
             'path': relative,
             'category': _category(relative),
             'size_bytes': size,
-            'sha256': _file_sha256(path),
+            'sha256': _file_sha256(effective),
             'viewable': path.suffix.lower() in TEXT_EXTENSIONS and size <= MAX_VIEW_BYTES,
             'editable': relative in EDITABLE_PATHS or (relative.startswith('references/') and path.suffix.lower() == '.md'),
         })
@@ -141,20 +165,24 @@ def _files(skill_root: Path) -> list[dict[str, Any]]:
 
 def _summary(skill_name: str, root: Path | None = None) -> dict[str, Any]:
     skill_root = _skill_root(skill_name, root)
-    files = _files(skill_root)
+    files = _files(skill_root, skill_name)
     tree_digest = hashlib.sha256()
     for item in files:
         tree_digest.update(item['path'].encode('utf-8'))
         tree_digest.update(item['sha256'].encode('ascii'))
     sha256 = tree_digest.hexdigest()
+    active = _active_root(skill_name)
+    active_manifest: dict[str, Any] = {}
+    if active is not None:
+        active_manifest = json.loads((active / 'manifest.json').read_text(encoding='utf-8'))
     return {
         'name': skill_name,
         **SKILL_CATALOG[skill_name],
-        'version': f'bundle-{sha256[:12]}',
+        'version': str(active_manifest.get('version_id') or f'bundle-{sha256[:12]}'),
         'sha256': sha256,
         'file_count': len(files),
-        'source_label': '项目随版本发布的 Skill 镜像（只读）',
-        'runtime_status': '同名 Skill 由 Hermes 运行；实时部署版本将在发布管理阶段接入校验',
+        'source_label': 'Hermes 已发布快照' if active_manifest else '项目随版本发布的 Skill 镜像（只读）',
+        'runtime_status': '已记录最近一次原子发布结果' if active_manifest else '尚无本系统发布记录，展示项目基线镜像',
     }
 
 
@@ -164,7 +192,7 @@ def list_skill_summaries(root: Path | None = None) -> list[dict[str, Any]]:
 
 def get_skill_detail(skill_name: str, root: Path | None = None) -> dict[str, Any]:
     skill_root = _skill_root(skill_name, root)
-    return {**_summary(skill_name, root), 'files': _files(skill_root)}
+    return {**_summary(skill_name, root), 'files': _files(skill_root, skill_name)}
 
 
 def get_skill_file(skill_name: str, file_path: str, root: Path | None = None) -> dict[str, Any]:
@@ -185,8 +213,9 @@ def get_skill_file(skill_name: str, file_path: str, root: Path | None = None) ->
         raise ValueError('Invalid Skill file path') from exc
     if not candidate.is_file():
         raise FileNotFoundError('Skill file not found')
-    size = candidate.stat().st_size
-    if candidate.suffix.lower() not in TEXT_EXTENSIONS or size > MAX_VIEW_BYTES:
+    effective = _effective_path(skill_name, pure_path.as_posix(), candidate)
+    size = effective.stat().st_size
+    if effective.suffix.lower() not in TEXT_EXTENSIONS or size > MAX_VIEW_BYTES:
         raise ValueError('This Skill file is not available as text')
     return {
         'skill_name': skill_name,
@@ -194,8 +223,8 @@ def get_skill_file(skill_name: str, file_path: str, root: Path | None = None) ->
         'category': _category(pure_path.as_posix()),
         'language': _language(candidate),
         'size_bytes': size,
-        'sha256': _file_sha256(candidate),
-        'content': candidate.read_text(encoding='utf-8'),
+        'sha256': _file_sha256(effective),
+        'content': effective.read_text(encoding='utf-8'),
         'editable': pure_path.as_posix() in EDITABLE_PATHS or (
             pure_path.as_posix().startswith('references/') and candidate.suffix.lower() == '.md'
         ),

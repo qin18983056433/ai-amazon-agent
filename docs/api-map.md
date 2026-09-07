@@ -457,6 +457,13 @@ View 页面
 | 前端函数 | HTTP | 后端接口 | 后端模块 |
 |---|---|---|---|
 | `uploadReferenceImages` | `POST` | `/api/v1/image/upload` | `image.py` |
+
+新版优先使用两阶段 COS 直传：
+
+- `POST /api/v1/image/uploads/presign`：按当前用户、文件名、类型和大小签发短期上传凭证。
+- 浏览器直接 `PUT` 到 COS；最多两张并发，每张独立进度与失败边界。
+- `POST /api/v1/image/uploads/complete`：校验用户绑定凭证，并由内部 COS 服务核对对象大小和类型后返回公共 URL。
+- `/api/v1/image/upload` 继续作为逐文件兼容兜底，不再把最多五张图合并成一个长连接请求。
 | `generateImagePrompt` | `POST` | `/api/v1/image/generate` | `image.py` |
 | `listReferenceTemplates` | `GET` | `/api/v1/image/templates` | `image.py` |
 | `createReferenceTemplate` | `POST` | `/api/v1/image/templates` | `image.py` |
@@ -810,3 +817,14 @@ View 页面
 - 草稿和初始基线存入 `SKILL_MANAGEMENT_ROOT`；Docker 默认 `/app/data/skill-management`，由现有 API 数据卷持久化。
 - 第二期没有发布、删除或回滚接口，不修改 Hermes 正式目录，不执行 `/reload-skills`，不影响正在运行的市场调研任务。
 - 离线校验包含：路径白名单、UTF-8/大小、Skill frontmatter 名称、相对引用存在性、疑似密钥扫描、内容哈希和源版本冲突检查。
+
+## Skill 安全发布与回滚（第三期）
+
+- `GET /api/v1/admin/skills/{skill_name}/runtime`：读取独立 Hermes Skill Manager 的活动版本、SHA、reload 和健康状态。
+- `POST /api/v1/admin/skills/{skill_name}/publish`：重新校验草稿、关闭对应任务入口、确认任务排空后执行原子发布。
+- `GET /api/v1/admin/skills/{skill_name}/runtime-versions`：读取不可变运行版本。
+- `POST /api/v1/admin/skills/{skill_name}/rollback`：将指定不可变快照原子恢复为活动版本。
+- `GET /api/v1/admin/skills/{skill_name}/releases`：读取发布/回滚审计记录。
+- `POST /api/v1/admin/skills/{skill_name}/releases/{release_id}/sync-git`：可选地创建独立 `skill-release/*` 分支和面向 `main` 的 GitHub PR，不直接写主分支。
+
+独立 Skill Manager 只管理两个市场调研 Skill，且只允许替换 `SKILL.md` 和 `references/*.md`。切换前后都校验树哈希；Hermes reload 或健康检查失败时自动恢复旧目录。每个市场调研任务记录本次执行实际使用的 Skill 名称、版本与 SHA。

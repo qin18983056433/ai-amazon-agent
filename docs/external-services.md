@@ -18,6 +18,7 @@
 | Image Agent | 文生图上游任务提交与轮询 | FastAPI 后端 | 是，图片工作区依赖 |
 | FLUX2 本地服务 | 本地图片生成 / 取消任务 | FastAPI 后端 | 是，部分图片链路依赖 |
 | Image Upload Service | 图片上传与 COS 持久化 | FastAPI 后端 | 是，图库持久化依赖 |
+| Hermes Skill Manager | 两个市场调研 Skill 的原子发布、reload、健康检查与回滚 | 管理员 API（内网服务间鉴权） | 否；不可用时仅关闭发布功能 |
 | ComfyUI | 视频生成工作流执行 | FastAPI 后端 | 是，视频工作区依赖 |
 | NAS 共享目录 | 图片/视频等历史归档 | FastAPI 后端 | 中，归档依赖 |
 | Reports Service | 日报/半月报服务 | Vite 前端代理 | 中，日报页面依赖 |

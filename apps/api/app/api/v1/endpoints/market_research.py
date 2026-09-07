@@ -59,7 +59,10 @@ def create_operations_job(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> MarketResearchJobResponse:
-    job = create_job(db, current_user.id, 'operations', _prepare_payload(payload, current_user.id))
+    try:
+        job = create_job(db, current_user.id, 'operations', _prepare_payload(payload, current_user.id))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return MarketResearchJobResponse(**job_to_dict(job))
 
 
@@ -91,7 +94,10 @@ def create_product_selection_job(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> MarketResearchJobResponse:
-    job = create_job(db, current_user.id, 'product_selection', _prepare_payload(payload, current_user.id))
+    try:
+        job = create_job(db, current_user.id, 'product_selection', _prepare_payload(payload, current_user.id))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return MarketResearchJobResponse(**job_to_dict(job))
 
 

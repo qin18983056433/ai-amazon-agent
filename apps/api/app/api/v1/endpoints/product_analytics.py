@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -31,14 +31,15 @@ def _feedback_item(row: UserFeedback, username: str) -> FeedbackItem:
     )
 
 
-@router.post('/usage/page-view', status_code=status.HTTP_204_NO_CONTENT)
+@router.post('/usage/page-view', status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
 def record_page_view(
     body: PageViewCreate,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> None:
+) -> Response:
     record_module_usage(db, user_id=current_user.id, module_key=body.module_key, page_views=1)
     db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post('/feedback', response_model=FeedbackItem, status_code=status.HTTP_201_CREATED)

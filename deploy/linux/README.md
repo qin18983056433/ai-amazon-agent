@@ -32,6 +32,22 @@ docker compose --env-file .env -f compose.yaml up -d cos-upload api gateway
 `review.xlsx`、`report.xlsx`、`report.md`。不得放宽为任意
 `reports/*.xlsx`；详细规则见 `services/cos-upload/README.md`。
 
+## 浏览器直传 COS
+
+参考图上传由 API 签发 10 分钟短期 PUT 地址，浏览器直接上传到图片 Bucket，再由 API 调用内部 COS 服务核验对象大小和类型。旧 `/api/v1/image/upload` 保留为逐文件兼容兜底。
+
+图片 Bucket 的 CORS 应只允许实际业务来源（例如 `https://agent.csleping.com` 和本地开发地址），允许 `PUT,HEAD,GET`，允许请求头 `Content-Type`，并暴露 `ETag`。Bucket 密钥仍只保存在 `.env`，不会发送到浏览器。
+
+## 第三期 Skill 发布管理
+
+Skill Manager 位于独立的 `skill-management` profile，不随普通业务容器自动启动。正式启用前需在 `.env` 填写独立内部 Token、Hermes Skill 父目录、不可变发布归档目录及 Hermes 受控 reload/health URL：
+
+```bash
+docker compose --env-file .env -f compose.yaml --profile skill-management up -d --build hermes-skill-manager
+```
+
+发布只允许两个白名单市场调研 Skill 的 `SKILL.md` 与 `references/*.md`。服务会归档当前版本、在同一文件系统原子切换、触发 Hermes reload 和健康检查；任一步失败都会恢复旧目录。API 在切换期间拒绝该模块新任务，并把 Git 待同步清单写入 `/app/data/skill-management/git-outbox`。默认不连接 GitHub；配置专用最小权限 Token 后，管理员可将某条成功发布记录同步为独立 `skill-release/*` 分支和面向 `main` 的 PR，不会直接改写主分支。
+
 首次切换时应先单独启动并验证上传服务，再重建 API：
 
 ```bash
@@ -49,7 +65,7 @@ API 即可回滚；数据库和 Gateway 不需要重启。
 
 - PostgreSQL：Docker 卷 `ai-amazon-agent_postgres-data-v18`
 - 市场调研附件：`deploy/linux/runtime/api-data`
-- Skill 初始基线与管理员草稿：`deploy/linux/runtime/api-data/skill-management`；第二期仅保存和校验，不会发布到 Hermes。
+- Skill 基线、草稿、活动快照、发布审计和 Git 待同步清单：`deploy/linux/runtime/api-data/skill-management`。
 - NAS：由 `.env` 中的 `NAS_HOST_PATH` 控制；正式挂载前保持禁用。
 - COS：对象直接存储在腾讯云，容器本身没有需要持久化的业务卷。
 

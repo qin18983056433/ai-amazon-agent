@@ -15,6 +15,7 @@ apps/api/data/market-research/
 apps/api/data/skill-management/
 apps/api/logs/
 apps/web/logs/
+.local-logs/
 *.local
 deploy/linux/runtime/
 deploy/linux/cloudflared/
