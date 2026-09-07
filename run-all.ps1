@@ -46,8 +46,13 @@ Start-Sleep -Seconds 2
 
 Write-Host "Starting frontend on 0.0.0.0:$webPort..." -ForegroundColor Cyan
 $webArgs = @('run', 'dev', '--', '--host', '0.0.0.0')
-$webEnv = @{ VITE_API_TARGET = $apiTarget }
-$webProcess = Start-Process -FilePath 'npm' -ArgumentList $webArgs -WorkingDirectory $webDir -PassThru -WindowStyle Normal -Environment $webEnv
+$previousApiTarget = $env:VITE_API_TARGET
+try {
+    $env:VITE_API_TARGET = $apiTarget
+    $webProcess = Start-Process -FilePath 'npm.cmd' -ArgumentList $webArgs -WorkingDirectory $webDir -PassThru -WindowStyle Normal
+} finally {
+    $env:VITE_API_TARGET = $previousApiTarget
+}
 
 Write-Host ''
 Write-Host 'Services started:' -ForegroundColor Green
