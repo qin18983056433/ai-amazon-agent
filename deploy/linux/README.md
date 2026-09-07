@@ -49,6 +49,7 @@ API 即可回滚；数据库和 Gateway 不需要重启。
 
 - PostgreSQL：Docker 卷 `ai-amazon-agent_postgres-data-v18`
 - 市场调研附件：`deploy/linux/runtime/api-data`
+- Skill 初始基线与管理员草稿：`deploy/linux/runtime/api-data/skill-management`；第二期仅保存和校验，不会发布到 Hermes。
 - NAS：由 `.env` 中的 `NAS_HOST_PATH` 控制；正式挂载前保持禁用。
 - COS：对象直接存储在腾讯云，容器本身没有需要持久化的业务卷。
 

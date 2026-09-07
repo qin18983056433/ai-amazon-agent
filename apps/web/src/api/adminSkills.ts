@@ -28,6 +28,7 @@ export interface SkillFileItem {
   size_bytes: number
   sha256: string
   viewable: boolean
+  editable: boolean
 }
 
 export interface SkillDetail extends SkillSummaryItem {
@@ -42,12 +43,62 @@ export interface SkillFileContent {
   size_bytes: number
   sha256: string
   content: string
+  editable: boolean
 }
 
-async function requestJson<T>(url: string): Promise<T> {
+export interface SkillValidationIssue {
+  severity: 'error' | 'warning'
+  code: string
+  message: string
+  file_path?: string | null
+}
+
+export interface SkillValidationResult {
+  valid: boolean
+  checks: string[]
+  issues: SkillValidationIssue[]
+  validated_at: string
+}
+
+export interface SkillVersionItem {
+  version_id: string
+  kind: 'baseline' | 'draft'
+  status: 'archived' | 'draft'
+  skill_name: string
+  file_path?: string | null
+  created_at: string
+  created_by: string
+  change_note: string
+  base_version: string
+  base_sha256: string
+  content_sha256?: string | null
+  validation?: SkillValidationResult | null
+}
+
+export interface SkillDraft extends SkillVersionItem {
+  content: string
+}
+
+export interface SkillDiff {
+  version_id: string
+  skill_name: string
+  file_path: string
+  base_sha256: string
+  content_sha256: string
+  unified_diff: string
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const token = getToken()
   if (!token) throw new Error('请先登录')
-  const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...init?.headers,
+      Authorization: `Bearer ${token}`,
+    },
+  })
   if (response.status === 401) notifyAuthExpired()
   if (!response.ok) {
     const payload = await response.json().catch(() => ({})) as { detail?: string }
@@ -68,4 +119,32 @@ export function fetchAdminSkill(name: string): Promise<SkillDetail> {
 export function fetchAdminSkillFile(name: string, path: string): Promise<SkillFileContent> {
   const encodedPath = path.split('/').map(encodeURIComponent).join('/')
   return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/files/${encodedPath}`)
+}
+
+export function fetchSkillVersions(name: string): Promise<SkillVersionItem[]> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/versions`)
+}
+
+export function saveSkillDraft(
+  name: string,
+  payload: { file_path: string; content: string; base_sha256: string; change_note: string },
+): Promise<SkillDraft> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/drafts`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function fetchSkillDraft(name: string, versionId: string): Promise<SkillDraft> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/drafts/${encodeURIComponent(versionId)}`)
+}
+
+export function fetchSkillDraftDiff(name: string, versionId: string): Promise<SkillDiff> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/drafts/${encodeURIComponent(versionId)}/diff`)
+}
+
+export function validateSkillDraft(name: string, versionId: string): Promise<SkillValidationResult> {
+  return requestJson(`/api/v1/admin/skills/${encodeURIComponent(name)}/drafts/${encodeURIComponent(versionId)}/validate`, {
+    method: 'POST',
+  })
 }

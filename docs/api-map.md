@@ -798,3 +798,15 @@ View 页面
 - `GET /api/v1/admin/skills/{skill_name}/files/{file_path}`：管理员读取白名单 Skill 下的文本文件内容。
 - 当前只允许 `market-operations-research` 与 `market-product-selection-research`；接口没有写入、发布或回滚能力。
 - 第一阶段展示的是随项目版本发布的只读 Skill 镜像，不声明为 Hermes 主机实时版本。
+
+## Skill 草稿与版本管理（第二期）
+
+- `GET /api/v1/admin/skills/{skill_name}/versions`：创建/返回不可变初始基线及草稿版本历史。
+- `POST /api/v1/admin/skills/{skill_name}/drafts`：基于文件 SHA-256 乐观锁保存新的 Markdown 草稿版本。
+- `GET /api/v1/admin/skills/{skill_name}/drafts/{version_id}`：读取一个不可变草稿。
+- `GET /api/v1/admin/skills/{skill_name}/drafts/{version_id}/diff`：比较草稿与当前项目镜像的统一 Diff。
+- `POST /api/v1/admin/skills/{skill_name}/drafts/{version_id}/validate`：执行不调用 MCP 的离线安全与结构校验。
+- 仅 `SKILL.md` 和 `references/*.md` 可编辑；脚本、YAML、XLSX、资源文件、密钥及 Hermes 配置不可通过网页修改。
+- 草稿和初始基线存入 `SKILL_MANAGEMENT_ROOT`；Docker 默认 `/app/data/skill-management`，由现有 API 数据卷持久化。
+- 第二期没有发布、删除或回滚接口，不修改 Hermes 正式目录，不执行 `/reload-skills`，不影响正在运行的市场调研任务。
+- 离线校验包含：路径白名单、UTF-8/大小、Skill frontmatter 名称、相对引用存在性、疑似密钥扫描、内容哈希和源版本冲突检查。

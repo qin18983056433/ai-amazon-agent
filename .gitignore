@@ -12,6 +12,7 @@ build/
 node_modules/
 apps/web/dist/
 apps/api/data/market-research/
+apps/api/data/skill-management/
 apps/api/logs/
 apps/web/logs/
 *.local

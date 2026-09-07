@@ -5,9 +5,18 @@ import {
   fetchAdminSkill,
   fetchAdminSkillFile,
   fetchAdminSkills,
+  fetchSkillDraft,
+  fetchSkillDraftDiff,
+  fetchSkillVersions,
+  saveSkillDraft,
+  validateSkillDraft,
   type SkillDetail,
+  type SkillDiff,
+  type SkillDraft,
   type SkillFileContent,
   type SkillSummaryItem,
+  type SkillValidationResult,
+  type SkillVersionItem,
 } from '../api/adminSkills'
 
 const route = useRoute()
@@ -17,6 +26,17 @@ const selectedFile = ref<SkillFileContent | null>(null)
 const loading = ref(true)
 const fileLoading = ref(false)
 const error = ref('')
+const actionError = ref('')
+const actionMessage = ref('')
+const versions = ref<SkillVersionItem[]>([])
+const selectedDraft = ref<SkillDraft | null>(null)
+const selectedDiff = ref<SkillDiff | null>(null)
+const validation = ref<SkillValidationResult | null>(null)
+const editorOpen = ref(false)
+const editorContent = ref('')
+const changeNote = ref('')
+const saving = ref(false)
+const versionLoading = ref(false)
 
 const skillName = computed(() => typeof route.params.skillName === 'string' ? route.params.skillName : '')
 const groupedFiles = computed(() => {
@@ -33,16 +53,115 @@ function shortHash(value: string): string {
   return value.slice(0, 12)
 }
 
+function formatTime(value: string): string {
+  return new Date(value).toLocaleString('zh-CN', { hour12: false })
+}
+
 async function loadFile(path: string) {
   if (!detail.value) return
   fileLoading.value = true
   error.value = ''
   try {
     selectedFile.value = await fetchAdminSkillFile(detail.value.name, path)
+    selectedDraft.value = null
+    selectedDiff.value = null
+    validation.value = null
+    editorOpen.value = false
+    editorContent.value = selectedFile.value.content
+    changeNote.value = ''
   } catch (err) {
     error.value = err instanceof Error ? err.message : 'Skill 文件读取失败'
   } finally {
     fileLoading.value = false
+  }
+}
+
+function beginEdit() {
+  if (!selectedFile.value?.editable) return
+  editorContent.value = selectedFile.value.content
+  changeNote.value = ''
+  actionError.value = ''
+  actionMessage.value = ''
+  editorOpen.value = true
+}
+
+function cancelEdit() {
+  editorOpen.value = false
+  editorContent.value = selectedFile.value?.content || ''
+  changeNote.value = ''
+}
+
+async function refreshVersions() {
+  if (!detail.value) return
+  versions.value = await fetchSkillVersions(detail.value.name)
+}
+
+async function saveDraft() {
+  if (!detail.value || !selectedFile.value) return
+  actionError.value = ''
+  actionMessage.value = ''
+  if (editorContent.value === selectedFile.value.content) {
+    actionError.value = '内容没有变化，无需保存草稿。'
+    return
+  }
+  if (changeNote.value.trim().length < 2) {
+    actionError.value = '请填写至少 2 个字符的修改说明。'
+    return
+  }
+  saving.value = true
+  try {
+    const draft = await saveSkillDraft(detail.value.name, {
+      file_path: selectedFile.value.path,
+      content: editorContent.value,
+      base_sha256: selectedFile.value.sha256,
+      change_note: changeNote.value.trim(),
+    })
+    selectedDraft.value = draft
+    selectedDiff.value = await fetchSkillDraftDiff(detail.value.name, draft.version_id)
+    validation.value = await validateSkillDraft(detail.value.name, draft.version_id)
+    await refreshVersions()
+    editorOpen.value = false
+    actionMessage.value = validation.value.valid
+      ? '草稿已保存并通过离线校验；尚未发布，不会影响员工任务。'
+      : '草稿已保存，但离线校验未通过；第三期发布功能将禁止发布此草稿。'
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : '草稿保存失败'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function openVersion(version: SkillVersionItem) {
+  if (!detail.value || version.kind !== 'draft') return
+  versionLoading.value = true
+  actionError.value = ''
+  try {
+    const [draft, diff] = await Promise.all([
+      fetchSkillDraft(detail.value.name, version.version_id),
+      fetchSkillDraftDiff(detail.value.name, version.version_id),
+    ])
+    selectedDraft.value = draft
+    selectedDiff.value = diff
+    validation.value = draft.validation || null
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : '草稿版本读取失败'
+  } finally {
+    versionLoading.value = false
+  }
+}
+
+async function runValidation() {
+  if (!detail.value || !selectedDraft.value) return
+  versionLoading.value = true
+  actionError.value = ''
+  try {
+    validation.value = await validateSkillDraft(detail.value.name, selectedDraft.value.version_id)
+    await refreshVersions()
+    actionMessage.value = validation.value.valid ? '离线校验通过。' : '离线校验未通过，请根据问题修改后另存新草稿。'
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : '离线校验失败'
+  } finally {
+    versionLoading.value = false
   }
 }
 
@@ -54,6 +173,7 @@ async function load() {
   try {
     if (skillName.value) {
       detail.value = await fetchAdminSkill(skillName.value)
+      await refreshVersions()
       const initial = detail.value.files.find((item) => item.path === 'SKILL.md' && item.viewable)
         || detail.value.files.find((item) => item.viewable)
       if (initial) await loadFile(initial.path)
@@ -76,7 +196,7 @@ onMounted(() => { void load() })
     <div class="skills-container">
       <div class="skills-topline">
         <RouterLink class="back-link" to="/workspace/market-research">← 返回市场调研</RouterLink>
-        <span>管理员只读视图</span>
+        <span>管理员 Skill 管理 · 第二期</span>
       </div>
 
       <section class="skills-hero">
@@ -170,11 +290,58 @@ onMounted(() => { void load() })
           <article class="file-content">
             <div v-if="selectedFile" class="file-heading">
               <div><span>{{ selectedFile.category }}</span><h2>{{ selectedFile.path }}</h2></div>
-              <code>{{ shortHash(selectedFile.sha256) }}…</code>
+              <div class="file-heading-actions">
+                <code>{{ shortHash(selectedFile.sha256) }}…</code>
+                <button v-if="selectedFile.editable && !editorOpen" type="button" @click="beginEdit">编辑 Markdown</button>
+              </div>
             </div>
             <p v-if="fileLoading" class="file-state">正在读取文件…</p>
+            <div v-else-if="selectedFile && editorOpen" class="skill-editor">
+              <div class="safety-note"><strong>草稿模式</strong><span>保存后不会修改正式 Skill，也不会触发 Hermes reload。</span></div>
+              <textarea v-model="editorContent" spellcheck="false" :aria-label="`编辑 ${selectedFile.path}`"></textarea>
+              <label>修改说明<input v-model="changeNote" maxlength="240" placeholder="例如：补充数据审核失败时的处理规则"></label>
+              <div class="editor-actions">
+                <button type="button" class="ghost" :disabled="saving" @click="cancelEdit">取消</button>
+                <button type="button" class="primary" :disabled="saving" @click="saveDraft">{{ saving ? '保存并校验中…' : '保存草稿并离线校验' }}</button>
+              </div>
+            </div>
             <pre v-else-if="selectedFile"><code>{{ selectedFile.content }}</code></pre>
             <p v-else class="file-state">请选择可查看的文本文件。</p>
+          </article>
+        </section>
+
+        <p v-if="actionError" class="action-banner error">{{ actionError }}</p>
+        <p v-if="actionMessage" class="action-banner success">{{ actionMessage }}</p>
+
+        <section class="version-workspace">
+          <aside class="version-list">
+            <div class="version-title"><div><p class="section-label">版本历史</p><h2>基线与草稿</h2></div><span>{{ versions.length }}</span></div>
+            <p>基线永久保留。草稿只供审核，当前没有发布或回滚入口。</p>
+            <button
+              v-for="version in versions"
+              :key="version.version_id"
+              type="button"
+              :disabled="version.kind === 'baseline'"
+              :class="{ active: selectedDraft?.version_id === version.version_id, baseline: version.kind === 'baseline' }"
+              @click="openVersion(version)"
+            >
+              <div><strong>{{ version.kind === 'baseline' ? '初始基线' : version.change_note }}</strong><small>{{ version.version_id }}</small></div>
+              <span>{{ version.kind === 'baseline' ? '不可变' : (version.validation?.valid ? '校验通过' : version.validation ? '校验失败' : '待校验') }}</span>
+              <small>{{ formatTime(version.created_at) }} · {{ version.created_by }}</small>
+            </button>
+          </aside>
+          <article class="diff-panel">
+            <div class="diff-heading">
+              <div><p class="section-label">Draft Review</p><h2>{{ selectedDraft ? selectedDraft.change_note : '选择一个草稿查看差异' }}</h2></div>
+              <button v-if="selectedDraft" type="button" :disabled="versionLoading" @click="runValidation">{{ versionLoading ? '处理中…' : '重新离线校验' }}</button>
+            </div>
+            <div v-if="validation" :class="['validation-box', validation.valid ? 'passed' : 'failed']">
+              <strong>{{ validation.valid ? '离线校验通过' : '离线校验未通过' }}</strong>
+              <span>已执行 {{ validation.checks.length }} 项检查 · {{ formatTime(validation.validated_at) }}</span>
+              <ul v-if="validation.issues.length"><li v-for="issue in validation.issues" :key="`${issue.code}-${issue.message}`"><b>{{ issue.severity === 'error' ? '错误' : '提醒' }}</b>{{ issue.message }}</li></ul>
+            </div>
+            <pre v-if="selectedDiff" class="diff-content"><code>{{ selectedDiff.unified_diff || '草稿与当前镜像没有文本差异。' }}</code></pre>
+            <p v-else class="diff-empty">选择左侧草稿后，这里会显示统一 Diff。第二期不会把任何草稿应用到 Hermes。</p>
           </article>
         </section>
       </template>
@@ -231,8 +398,46 @@ onMounted(() => { void load() })
 .file-heading span { color:#67e8f9; font-size:12px; font-weight:900; }
 .file-heading h2 { margin:5px 0 0; font-size:20px; overflow-wrap:anywhere; }
 .file-heading code { color:#94a3b8; }
+.file-heading-actions { display:flex; align-items:center; gap:12px; }
+.file-heading-actions button,.diff-heading button { border:1px solid rgba(103,232,249,.28); border-radius:10px; padding:8px 11px; color:#cffafe; background:rgba(8,145,178,.16); font-weight:800; cursor:pointer; }
 .file-content pre { max-height:670px; margin:0; overflow:auto; border-radius:14px; padding:18px; color:#dbeafe; background:#020617; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
 .file-state { color:#94a3b8; }
-@media (max-width:900px){.skill-meta-grid,.responsibility-grid{grid-template-columns:1fr}.principle-card ol{grid-template-columns:1fr 1fr}.file-browser{grid-template-columns:1fr}.file-tree{max-height:340px;border-right:0;border-bottom:1px solid rgba(148,163,184,.14)}}
-@media (max-width:620px){.skills-shell{padding:22px 12px 56px}.skill-overview-grid,.principle-card ol{grid-template-columns:1fr}.skills-topline{align-items:flex-start}.file-content{padding:15px}.file-heading{display:grid}}
+.skill-editor { display:grid; gap:14px; }
+.safety-note { display:flex; align-items:center; gap:10px; border:1px solid rgba(250,204,21,.22); border-radius:12px; padding:11px 13px; color:#fde68a; background:rgba(120,53,15,.15); font-size:13px; }
+.safety-note span { color:#cbd5e1; }
+.skill-editor textarea { width:100%; min-height:560px; resize:vertical; border:1px solid rgba(103,232,249,.22); border-radius:14px; padding:17px; color:#e0f2fe; background:#020617; font:13px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace; box-sizing:border-box; }
+.skill-editor label { display:grid; gap:7px; color:#cbd5e1; font-size:13px; font-weight:800; }
+.skill-editor input { border:1px solid rgba(148,163,184,.24); border-radius:11px; padding:11px 13px; color:#f8fafc; background:#0f172a; }
+.editor-actions { display:flex; justify-content:flex-end; gap:10px; }
+.editor-actions button { border-radius:11px; padding:10px 15px; font-weight:850; cursor:pointer; }
+.editor-actions .ghost { border:1px solid rgba(148,163,184,.2); color:#cbd5e1; background:transparent; }
+.editor-actions .primary { border:0; color:#042f2e; background:#67e8f9; }
+.editor-actions button:disabled,.diff-heading button:disabled { opacity:.55; cursor:wait; }
+.action-banner { margin:14px 0 0; border-radius:13px; padding:12px 15px; }
+.action-banner.error { border:1px solid rgba(248,113,113,.3); color:#fecaca; background:rgba(127,29,29,.18); }
+.action-banner.success { border:1px solid rgba(52,211,153,.3); color:#a7f3d0; background:rgba(6,78,59,.18); }
+.version-workspace { display:grid; grid-template-columns:minmax(280px,390px) minmax(0,1fr); min-height:520px; margin-top:18px; overflow:hidden; border:1px solid rgba(148,163,184,.16); border-radius:22px; background:rgba(15,23,42,.72); }
+.version-list { max-height:720px; overflow:auto; padding:19px; border-right:1px solid rgba(148,163,184,.14); }
+.version-title,.diff-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:14px; }
+.version-title h2,.diff-heading h2 { margin:0; font-size:21px; }
+.version-title > span { display:grid; min-width:30px; height:30px; place-items:center; border-radius:50%; color:#67e8f9; background:rgba(8,145,178,.18); font-weight:900; }
+.version-list > p { color:#94a3b8; font-size:12px; line-height:1.55; }
+.version-list > button { display:grid; width:100%; gap:8px; margin-top:9px; border:1px solid rgba(148,163,184,.12); border-radius:13px; padding:12px; color:#cbd5e1; background:rgba(2,6,23,.38); text-align:left; cursor:pointer; }
+.version-list > button.active { border-color:rgba(103,232,249,.45); background:rgba(8,145,178,.16); }
+.version-list > button.baseline { cursor:default; border-color:rgba(250,204,21,.18); }
+.version-list button div { display:grid; gap:4px; }
+.version-list button div small { color:#64748b; overflow-wrap:anywhere; }
+.version-list button > span { justify-self:start; border-radius:999px; padding:3px 7px; color:#a5f3fc; background:rgba(8,145,178,.13); font-size:10px; font-weight:850; }
+.version-list button > small { color:#64748b; }
+.diff-panel { min-width:0; padding:22px; }
+.validation-box { display:grid; gap:6px; margin-top:15px; border-radius:13px; padding:13px 15px; }
+.validation-box.passed { border:1px solid rgba(52,211,153,.28); color:#a7f3d0; background:rgba(6,78,59,.18); }
+.validation-box.failed { border:1px solid rgba(248,113,113,.28); color:#fecaca; background:rgba(127,29,29,.18); }
+.validation-box span { color:#94a3b8; font-size:12px; }
+.validation-box ul { display:grid; gap:6px; margin:6px 0 0; padding-left:20px; }
+.validation-box li b { margin-right:8px; }
+.diff-content { max-height:560px; margin:16px 0 0; overflow:auto; border-radius:14px; padding:18px; color:#dbeafe; background:#020617; font:13px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+.diff-empty { margin-top:18px; color:#94a3b8; line-height:1.7; }
+@media (max-width:900px){.skill-meta-grid,.responsibility-grid{grid-template-columns:1fr}.principle-card ol{grid-template-columns:1fr 1fr}.file-browser,.version-workspace{grid-template-columns:1fr}.file-tree{max-height:340px;border-right:0;border-bottom:1px solid rgba(148,163,184,.14)}.version-list{max-height:380px;border-right:0;border-bottom:1px solid rgba(148,163,184,.14)}}
+@media (max-width:620px){.skills-shell{padding:22px 12px 56px}.skill-overview-grid,.principle-card ol{grid-template-columns:1fr}.skills-topline{align-items:flex-start}.file-content,.diff-panel{padding:15px}.file-heading,.diff-heading{display:grid}.file-heading-actions{align-items:flex-start;flex-direction:column}.safety-note{align-items:flex-start;flex-direction:column}.skill-editor textarea{min-height:430px}}
 </style>

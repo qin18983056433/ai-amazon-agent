@@ -68,6 +68,7 @@ services:
       IMAGE_UPLOAD_BASE_URL: http://cos-upload:8899
       MARKET_RESEARCH_COS_SERVICE_BASE_URL: http://cos-upload:8899
       SKILL_CATALOG_ROOT: /app/hermes-skills
+      SKILL_MANAGEMENT_ROOT: /app/data/skill-management
       NAS_ARCHIVE_ROOT_PATH: /data/nas
     volumes:
       - ./runtime/api-data:/app/data

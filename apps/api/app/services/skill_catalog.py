@@ -9,6 +9,7 @@ from app.core.config import get_settings
 
 TEXT_EXTENSIONS = {'.md', '.yaml', '.yml', '.json', '.py', '.txt'}
 MAX_VIEW_BYTES = 512 * 1024
+EDITABLE_PATHS = {'SKILL.md'}
 
 SKILL_CATALOG: dict[str, dict[str, Any]] = {
     'market-operations-research': {
@@ -114,7 +115,13 @@ def _language(path: Path) -> str:
 
 def _files(skill_root: Path) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    for path in sorted(item for item in skill_root.rglob('*') if item.is_file() and not item.is_symlink()):
+    for path in sorted(
+        item for item in skill_root.rglob('*')
+        if item.is_file()
+        and not item.is_symlink()
+        and '__pycache__' not in item.parts
+        and item.suffix.lower() != '.pyc'
+    ):
         try:
             path.resolve().relative_to(skill_root)
         except ValueError:
@@ -127,6 +134,7 @@ def _files(skill_root: Path) -> list[dict[str, Any]]:
             'size_bytes': size,
             'sha256': _file_sha256(path),
             'viewable': path.suffix.lower() in TEXT_EXTENSIONS and size <= MAX_VIEW_BYTES,
+            'editable': relative in EDITABLE_PATHS or (relative.startswith('references/') and path.suffix.lower() == '.md'),
         })
     return items
 
@@ -188,4 +196,7 @@ def get_skill_file(skill_name: str, file_path: str, root: Path | None = None) ->
         'size_bytes': size,
         'sha256': _file_sha256(candidate),
         'content': candidate.read_text(encoding='utf-8'),
+        'editable': pure_path.as_posix() in EDITABLE_PATHS or (
+            pure_path.as_posix().startswith('references/') and candidate.suffix.lower() == '.md'
+        ),
     }
