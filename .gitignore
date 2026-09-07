@@ -13,6 +13,7 @@ node_modules/
 apps/web/dist/
 apps/api/data/market-research/
 apps/api/logs/
+apps/web/logs/
 *.local
 deploy/linux/runtime/
 deploy/linux/cloudflared/

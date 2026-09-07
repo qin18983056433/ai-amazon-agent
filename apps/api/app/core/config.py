@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     market_research_cos_url_ttl_seconds: int = 7200
     market_research_cos_request_timeout_seconds: int = 180
     market_research_cos_trust_env_proxy: bool = False
+    skill_catalog_root: str = ''
 
     image_agent_base_url: str = "https://api.ephone.ai/v1"
     image_agent_api_key: str = ""

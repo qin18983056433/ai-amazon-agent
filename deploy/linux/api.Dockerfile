@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=10001:10001 apps/api/app ./app
 COPY --chown=10001:10001 apps/api/sql ./sql
 COPY --chown=10001:10001 workflows /workflows
+COPY --chown=10001:10001 hermes-skills /app/hermes-skills
 
 RUN mkdir -p /app/data/market-research/uploads \
     && chown -R 10001:10001 /app

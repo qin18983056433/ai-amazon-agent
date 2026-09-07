@@ -791,3 +791,10 @@ View 页面
    - Hermes Agent、Image Agent、Image Upload、ComfyUI、Teable、报表服务的职责与接口边界
 
 这样 Codex 在做改动时，不仅知道“调了哪个接口”，还知道“这个接口后面依赖哪个外部系统”。
+# 管理员 Skill 透明化（第一期，只读）
+
+- `GET /api/v1/admin/skills`：管理员查看市场调研 Skill、运作思路、职责、依赖和项目镜像版本。
+- `GET /api/v1/admin/skills/{skill_name}`：管理员查看单个白名单 Skill 的文件目录。
+- `GET /api/v1/admin/skills/{skill_name}/files/{file_path}`：管理员读取白名单 Skill 下的文本文件内容。
+- 当前只允许 `market-operations-research` 与 `market-product-selection-research`；接口没有写入、发布或回滚能力。
+- 第一阶段展示的是随项目版本发布的只读 Skill 镜像，不声明为 Hermes 主机实时版本。

@@ -30,6 +30,8 @@ const router = createRouter({
     { path: '/workspace/admin-history/:username', name: 'workspace-admin-history-user', component: AdminUserHistoryView, props: true },
     { path: '/workspace/admin-users', name: 'workspace-admin-users', component: AdminUsersView },
     { path: '/workspace/admin-analytics', name: 'workspace-admin-analytics', component: () => import('../views/AdminAnalyticsView.vue') },
+    { path: '/workspace/admin-skills', name: 'workspace-admin-skills', component: () => import('../views/AdminSkillsView.vue') },
+    { path: '/workspace/admin-skills/:skillName', name: 'workspace-admin-skill-detail', component: () => import('../views/AdminSkillsView.vue') },
     { path: '/workspace/video-generation', name: 'workspace-video-generation', component: VideoGenerationView },
     { path: '/workspace/video-generation/minimax-h3', name: 'workspace-video-generation-minimax-h3', component: () => import('../views/MiniMaxH3VideoView.vue') },
     { path: '/workspace/ad-optimizer', name: 'workspace-ad-optimizer', component: AdOptimizerView },
