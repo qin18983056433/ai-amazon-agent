@@ -15,16 +15,6 @@ http://127.0.0.1:8080 {
 		-Server
 	}
 
-	@reports path /api/v1/reports /api/v1/reports/*
-	handle @reports {
-		reverse_proxy 192.168.10.19:8001 {
-			transport http {
-				dial_timeout 10s
-				response_header_timeout 300s
-			}
-		}
-	}
-
 	handle /api/* {
 		reverse_proxy 127.0.0.1:8000 {
 			transport http {

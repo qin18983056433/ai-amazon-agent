@@ -98,6 +98,8 @@ onUnmounted(() => {
           <RouterLink to="/">首页</RouterLink>
           <RouterLink to="/workspace">工作台</RouterLink>
           <RouterLink to="/agent">乐萍智能体</RouterLink>
+          <RouterLink v-if="user" to="/workspace/account">账号设置</RouterLink>
+          <RouterLink v-if="user?.is_superuser" to="/workspace/admin-users" class="admin-link">用户管理</RouterLink>
           <RouterLink v-if="user?.is_superuser" to="/workspace/admin-history" class="admin-link">历史记录管理</RouterLink>
           <RouterLink v-if="user?.is_superuser" to="/workspace/admin-analytics" class="admin-link">使用与反馈</RouterLink>
           <button v-if="user" type="button" class="nav-button" @click="logout">退出</button>

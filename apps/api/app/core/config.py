@@ -11,6 +11,20 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 60 * 24 * 7
     cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173,http://0.0.0.0:5173"
 
+    smtp_host: str = ""
+    smtp_port: int = 465
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_use_ssl: bool = True
+    smtp_use_starttls: bool = False
+    email_code_expire_minutes: int = 10
+    email_code_cooldown_seconds: int = 60
+    email_code_daily_limit: int = 10
+
+    reports_service_base_url: str = "http://192.168.10.19:8001"
+    reports_service_timeout_seconds: int = 60
+
     teable_base_url: str = "http://192.168.10.19:3000"
     teable_api_key: str = ""
 
@@ -75,6 +89,10 @@ class Settings(BaseSettings):
     @property
     def comfyui_base_url_stripped(self) -> str:
         return self.comfyui_base_url.rstrip("/")
+
+    @property
+    def reports_service_base_url_stripped(self) -> str:
+        return self.reports_service_base_url.rstrip("/")
 
     @property
     def cors_origin_list(self) -> list[str]:

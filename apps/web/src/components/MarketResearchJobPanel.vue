@@ -34,6 +34,17 @@ const canDownloadRaw = computed(() => props.job?.status === 'needs_input' && pro
 const isCollectionPartial = computed(() => props.job?.status === 'needs_input' && props.job.stage === 'collect_partial')
 const awaitingDataReview = computed(() => props.job?.status === 'awaiting_review' && props.job.stage === 'data_review')
 const canDownloadCleaned = computed(() => props.job?.status === 'awaiting_review' && !awaitingDataReview.value)
+const failureLabels: Record<string, string> = {
+  TOOL_APPROVAL_REQUIRED: '后台工具需要人工批准',
+  TOOL_COMMAND_BLOCKED: '后台工具命令已被拦截',
+  MCP_TOOL_UNAVAILABLE: '数据工具暂不可用',
+  MCP_AUTH_FAILED: '数据工具鉴权失败',
+  INPUT_FILE_UNAVAILABLE: '输入文件不可用',
+  ARTIFACT_UPLOAD_FAILED: '结果文件上传失败',
+  HERMES_TIMEOUT: 'Hermes 调用超时',
+  HERMES_CONNECTION_FAILED: 'Hermes 连接失败',
+}
+const failureLabel = computed(() => failureLabels[props.job?.error_code || ''] || '任务执行失败')
 
 async function download(format: 'xlsx' | 'md' | 'report_zip') {
   if (!props.job || downloading.value) return
@@ -129,14 +140,19 @@ function summaryText(): string {
     </div>
     <div v-if="awaitingDataReview" class="message attention-message review-download">
       <strong>数据汇总仍有待复核内容，分析报告尚未生成</strong>
-      <p>{{ result.assistant_message || '请下载数据汇总表，人工修改所有“待人工审核”和“AI图片识别，待复核”单元格，再把修改后的表格上传。' }}</p>
+      <p>{{ result.assistant_message || '请下载数据汇总表。可以修改待复核内容，也可以删除不相关商品整行；最终保留的商品不能含“待人工审核”或“AI图片识别，待复核”，报告将只分析保留的 ASIN。' }}</p>
       <button type="button" :disabled="!!downloading" @click="downloadReview">{{ downloading ? '正在下载…' : '下载待审核数据汇总' }}</button>
     </div>
     <p v-if="downloadError" class="form-error">{{ downloadError }}</p>
     <p v-if="job.status === 'running' || job.status === 'queued'" class="running-note">
       当前阶段：{{ job.stage }}。市场调研可能需要数分钟，可离开页面后从历史任务继续查看。
     </p>
-    <div v-if="job.error_message" class="message error-message">{{ job.error_message }}</div>
+    <div v-if="job.status === 'failed'" class="message error-message">
+      <strong>{{ failureLabel }}</strong>
+      <p>{{ job.error_message || '请检查输入和服务状态。' }}</p>
+      <p v-if="job.retryable">原任务的阶段、审核文件和已有缓存会保留，可安全重试当前阶段。</p>
+      <p v-else>该错误未标记为可重试，请先检查错误原因。</p>
+    </div>
 
     <template v-if="job.result">
       <p v-if="summaryText()" class="executive-summary">{{ summaryText() }}</p>

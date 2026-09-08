@@ -8,15 +8,16 @@ from app.models.product_analytics import ModuleUsageDaily
 
 
 API_MODULE_PREFIXES = (
-    ('/api/v1/image-workspace', 'text_to_image'),
-    ('/api/v1/image-queue', 'text_to_image'),
-    ('/api/v1/image-history', 'text_to_image'),
-    ('/api/v1/template-management', 'text_to_image'),
-    ('/api/v1/image', 'text_to_image'),
-    ('/api/v1/listing', 'listing'),
-    ('/api/v1/market-research', 'market_research'),
-    ('/api/v1/minimax-h3', 'video_generation'),
-    ('/api/v1/video', 'video_generation'),
+    ('/api/v1/image-workspace', 'visual'),
+    ('/api/v1/image-queue', 'visual'),
+    ('/api/v1/image-history', 'visual'),
+    ('/api/v1/template-management', 'visual'),
+    ('/api/v1/image', 'visual'),
+    ('/api/v1/listing', 'listing_draft'),
+    ('/api/v1/market-research', 'market_competitor'),
+    ('/api/v1/reports', 'reports'),
+    ('/api/v1/minimax-h3', 'visual'),
+    ('/api/v1/video', 'visual'),
     ('/api/v1/agent', 'agent'),
 )
 BUSINESS_TIMEZONE = timezone(timedelta(hours=8))

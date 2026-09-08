@@ -25,6 +25,33 @@ FINAL_STATUSES = {'completed', 'partial', 'awaiting_review', 'needs_input', 'fai
 RECOVERABLE_STATUSES = {'queued', 'running'}
 HERMES_INTERMEDIATE_STATUSES = {'in_progress', 'processing'}
 MAX_HERMES_CONTINUATIONS = 12
+STAGE_BY_ACTION = {
+    'clean': 'cleaning',
+    'research_after_review': 'hermes_research',
+    'research': 'hermes_research',
+    'report_after_data_review': 'generating_report',
+    'collect_raw': 'collecting_raw_pages',
+    'clean_after_raw': 'cleaning_raw_market_data',
+    'build_data_summary': 'building_data_summary',
+    'accept_data_review': 'validating_data_review',
+    'generate_segment_report': 'generating_segment_report',
+}
+PROGRESS_BY_ACTION = {
+    'clean': 10,
+    'collect_raw': 10,
+    'clean_after_raw': 55,
+    'build_data_summary': 62,
+    'accept_data_review': 80,
+    'generate_segment_report': 90,
+}
+HERMES_FAST_FAILURE_CODES = {
+    'TOOL_APPROVAL_REQUIRED',
+    'TOOL_COMMAND_BLOCKED',
+    'MCP_TOOL_UNAVAILABLE',
+    'MCP_AUTH_FAILED',
+    'INPUT_FILE_UNAVAILABLE',
+    'ARTIFACT_UPLOAD_FAILED',
+}
 RAW_READY_MESSAGE = '原始产品市场数据文件已生成，请在右侧下载，数据清洗请输入需要清洗的关键词，我会按现有的清洗规则进行数据清洗'
 IMAGE_REVIEW_MESSAGE = '请审核当前已清洗完成的表格'
 DATA_REVIEW_MESSAGE = '数据汇总表已生成，请下载并人工核对'
@@ -38,6 +65,39 @@ COLLECT_PARTIAL_MESSAGE = (
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _structured_failure_metadata(result: dict[str, Any] | None) -> tuple[str, bool, str] | None:
+    if not isinstance(result, dict) or str(result.get('status') or '').strip().lower() != 'failed':
+        return None
+    raw_code = str(result.get('code') or '').strip().upper()
+    code = raw_code if raw_code in HERMES_FAST_FAILURE_CODES else 'HERMES_TASK_FAILED'
+    errors = result.get('errors')
+    message = ''
+    if isinstance(errors, list):
+        message = next((str(item).strip() for item in errors if str(item).strip()), '')
+    if not message:
+        message = str(result.get('error') or result.get('message') or 'Hermes 任务执行失败').strip()
+    return code, bool(result.get('retryable')), message[:4000]
+
+
+def _job_failure_metadata(job: MarketResearchJob) -> tuple[str | None, bool | None]:
+    if job.status != 'failed':
+        return None, None
+    supports_retry = getattr(job, 'research_type', None) == 'product_selection'
+    structured = _structured_failure_metadata(job.result_json if isinstance(job.result_json, dict) else None)
+    if structured:
+        return structured[0], structured[1] and supports_retry
+    message = str(job.error_message or '').lower()
+    if 'timed out' in message or 'timeout' in message:
+        return 'HERMES_TIMEOUT', supports_retry
+    if 'connection failed' in message or 'connection refused' in message:
+        return 'HERMES_CONNECTION_FAILED', supports_retry
+    return 'MARKET_RESEARCH_FAILED', False
+
+
+def _failure_stage(workflow_action: str, current_stage: str | None = None) -> str:
+    return STAGE_BY_ACTION.get(workflow_action, current_stage or 'failed')
 
 
 def recover_incomplete_jobs() -> int:
@@ -459,24 +519,8 @@ def run_job(job_id: str) -> None:
                 workflow_action = 'clean' if runtime_request.get('input_files') else 'research'
             else:
                 workflow_action = 'collect_raw'
-        stage_by_action = {
-            'clean': 'cleaning',
-            'research_after_review': 'hermes_research',
-            'research': 'hermes_research',
-            'report_after_data_review': 'generating_report',
-            'collect_raw': 'collecting_raw_pages',
-            'clean_after_raw': 'cleaning_raw_market_data',
-            'build_data_summary': 'building_data_summary',
-            'accept_data_review': 'validating_data_review',
-            'generate_segment_report': 'generating_segment_report',
-        }
-        job.stage = stage_by_action.get(workflow_action, 'hermes_research')
-        progress_by_action = {
-            'clean': 10, 'collect_raw': 10, 'clean_after_raw': 55,
-            'build_data_summary': 62, 'accept_data_review': 80,
-            'generate_segment_report': 90,
-        }
-        job.progress_percent = max(job.progress_percent, progress_by_action.get(workflow_action, 60))
+        job.stage = STAGE_BY_ACTION.get(workflow_action, 'hermes_research')
+        job.progress_percent = max(job.progress_percent, PROGRESS_BY_ACTION.get(workflow_action, 60))
         job.started_at = _utcnow()
         db.add(job)
         db.commit()
@@ -527,8 +571,8 @@ def run_job(job_id: str) -> None:
             job.request_json = next_request
             job.result_json = result
             job.status = 'queued'
-            job.stage = stage_by_action.get(workflow_action, 'hermes_research')
-            job.progress_percent = min(95, max(job.progress_percent, progress_by_action.get(workflow_action, 60)) + 2)
+            job.stage = STAGE_BY_ACTION.get(workflow_action, 'hermes_research')
+            job.progress_percent = min(95, max(job.progress_percent, PROGRESS_BY_ACTION.get(workflow_action, 60)) + 2)
             job.error_message = None
             job.finished_at = None
             db.add(job)
@@ -570,7 +614,7 @@ def run_job(job_id: str) -> None:
                                   else 'clean' if result_status == 'awaiting_review' else 'final')
             verify_cos_artifacts(job.id, result, phase=artifact_phase)
         job.status = result_status if result_status in FINAL_STATUSES else 'completed'
-        job.stage = result_stage or job.status
+        job.stage = result_stage or (_failure_stage(workflow_action, job.status) if job.status == 'failed' else job.status)
         if job.status == 'needs_input' and job.stage == 'collect_partial':
             job.progress_percent = 10
         elif job.status in {'awaiting_review', 'needs_input'}:
@@ -579,9 +623,14 @@ def run_job(job_id: str) -> None:
             job.progress_percent = 100
         job.result_json = result
         if job.status == 'failed':
-            errors = result.get('errors')
-            if isinstance(errors, list) and errors:
-                job.error_message = str(errors[0])[:4000]
+            failure = _structured_failure_metadata(result)
+            if failure:
+                code, retryable, message = failure
+                job.error_message = message
+                logger.warning(
+                    'Hermes market research task failed: job_id=%s action=%s code=%s retryable=%s',
+                    job.id, workflow_action, code, retryable,
+                )
         job.finished_at = None if job.status in {'awaiting_review', 'needs_input'} else _utcnow()
         db.add(job)
         db.commit()
@@ -590,8 +639,9 @@ def run_job(job_id: str) -> None:
         logger.exception('Market research job failed: %s', job_id)
         job = db.query(MarketResearchJob).filter(MarketResearchJob.id == job_id).first()
         if job is not None:
+            failed_action = str((job.request_json or {}).get('workflow_action') or '')
             job.status = 'failed'
-            job.stage = 'failed'
+            job.stage = _failure_stage(failed_action, job.stage)
             job.progress_percent = 100
             job.error_message = str(exc)[:4000]
             job.finished_at = _utcnow()
@@ -602,6 +652,7 @@ def run_job(job_id: str) -> None:
 
 
 def job_to_dict(job: MarketResearchJob) -> dict[str, Any]:
+    error_code, retryable = _job_failure_metadata(job)
     public_request = dict(job.request_json or {})
     public_files = []
     for item in public_request.get('input_files') or []:
@@ -619,6 +670,8 @@ def job_to_dict(job: MarketResearchJob) -> dict[str, Any]:
         'request': public_request,
         'result': job.result_json,
         'error_message': job.error_message,
+        'error_code': error_code,
+        'retryable': retryable,
         'skill_name': job.skill_name,
         'skill_version': job.skill_version,
         'skill_sha256': job.skill_sha256,

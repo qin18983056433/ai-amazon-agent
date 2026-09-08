@@ -17,6 +17,16 @@ ModuleKey = Literal[
     'agent',
     'admin',
     'other',
+    'market_competitor',
+    'review_demand',
+    'offsite_product',
+    'listing_draft',
+    'keyword_promotion',
+    'visual',
+    'listing_final',
+    'advertising',
+    'reports',
+    'logistics_automation',
 ]
 
 

@@ -21,7 +21,7 @@
 | Hermes Skill Manager | 两个市场调研 Skill 的原子发布、reload、健康检查与回滚 | 管理员 API（内网服务间鉴权） | 否；不可用时仅关闭发布功能 |
 | ComfyUI | 视频生成工作流执行 | FastAPI 后端 | 是，视频工作区依赖 |
 | NAS 共享目录 | 图片/视频等历史归档 | FastAPI 后端 | 中，归档依赖 |
-| Reports Service | 日报/半月报服务 | Vite 前端代理 | 中，日报页面依赖 |
+| Reports Service | 日报/半月报服务 | FastAPI 权限代理 | 中，日报页面依赖 |
 
 ---
 
@@ -51,7 +51,7 @@ Vue 前端
 - 文生图结果依赖 **Image Agent / FLUX2**。
 - 生成图片能否长期访问依赖 **Image Upload Service / COS 持久化**。
 - 视频能力依赖 **ComfyUI** 和本地工作流 JSON。
-- 日报页在开发环境下走 **独立 Reports Service**，不一定进入当前 FastAPI 主后端。
+- 日报页先进入主 FastAPI 完成模块权限和人员映射校验，再由后端访问 **独立 Reports Service**。
 
 ---
 
@@ -656,25 +656,25 @@ NAS 用于历史归档，主要保存：
 
 ## 12.1 职责
 
-Reports Service 是日报/半月报页面使用的独立报表服务。
+Reports Service 是日报/半月报页面使用的独立报表服务。浏览器不再直接访问它，而是先进入主 FastAPI，由主 API 校验模块权限并把普通用户强制映射到本人日报人员。
 
 当前页面：
 
 - `apps/web/src/views/DailyReportView.vue`
 
-前端代理：
+主 API 代理：
 
-- `apps/web/vite.config.ts`
+- `apps/api/app/api/v1/endpoints/reports.py`
 
 ## 12.2 代理规则
 
 当前开发环境代理：
 
 ```text
-/api/v1/reports -> 独立 Reports Service
+/api/v1/reports -> FastAPI 权限网关 -> 独立 Reports Service
 ```
 
-这意味着它不一定进入当前 `apps/api` FastAPI 服务。
+普通用户的下载请求会被转换为指定 `report_person_name` 的预览下载；管理员可以下载完整报告。独立服务的 8001 端口不应直接暴露给员工网络。
 
 ## 12.3 页面接口
 

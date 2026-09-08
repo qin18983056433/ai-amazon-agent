@@ -33,6 +33,14 @@ class ImageQuotaTests(unittest.TestCase):
         self.assertTrue(quota['unlimited'])
         self.assertIsNone(quota['monthly_limit'])
 
+    @patch('app.services.image_quota.get_or_create_usage')
+    def test_admin_configured_user_limit_overrides_username_default(self, get_usage):
+        get_usage.return_value = SimpleNamespace(used_count=8, counting_mode='images')
+        user = SimpleNamespace(id=1, username='other', is_superuser=False, gpt_image_2_monthly_limit=120)
+        quota = get_gpt_image_2_quota(MagicMock(), user)
+        self.assertEqual(quota['monthly_limit'], 120)
+        self.assertEqual(quota['remaining_count'], 112)
+
     @patch('app.services.image_quota.get_gpt_image_2_quota')
     def test_requested_count_cannot_exceed_remaining_images(self, get_quota):
         get_quota.return_value = {'remaining_count': 2, 'unlimited': False}

@@ -158,6 +158,8 @@ class MarketResearchJobResponse(BaseModel):
     request: dict[str, Any]
     result: dict[str, Any] | None = None
     error_message: str | None = None
+    error_code: str | None = None
+    retryable: bool | None = None
     skill_name: str | None = None
     skill_version: str | None = None
     skill_sha256: str | None = None

@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import MarketResearchJobPanel from '../components/MarketResearchJobPanel.vue'
 import MarketResearchUploadField from '../components/MarketResearchUploadField.vue'
+import { useResilientPolling } from '../composables/useResilientPolling'
 import {
   continueProductSelectionResearch,
   createProductSelectionResearch,
@@ -30,7 +31,6 @@ const history = ref<MarketResearchJob[]>([])
 const sending = ref(false)
 const error = ref('')
 const lastAnnounced = ref('')
-let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const finalStatuses = new Set(['awaiting_review', 'completed', 'partial', 'needs_input', 'failed'])
 const stage = computed(() => currentJob.value?.stage || '')
@@ -43,6 +43,10 @@ const uploadRole = computed<ResearchFileRole | undefined>(() => {
 const showUpload = computed(() => !!uploadRole.value)
 const canSend = computed(() => {
   if (sending.value || currentJob.value?.status === 'running' || currentJob.value?.status === 'queued') return false
+  // A failed job keeps its real workflow stage for diagnostics and safe retry.
+  // Evaluate retryability before stage-specific input requirements; otherwise a
+  // failed data_review job would require a new file while its upload field is hidden.
+  if (currentJob.value?.status === 'failed') return currentJob.value.retryable !== false
   if (stage.value === 'raw_data_ready') return !!cleaningKeywords.value.trim()
   if (stage.value === 'clean_review' || stage.value === 'data_review') return composerFiles.value.length === 1
   if (stage.value === 'segmentation_rule_selection') {
@@ -50,7 +54,6 @@ const canSend = computed(() => {
   }
   if (stage.value === 'outlier_review') return true
   if (stage.value === 'collect_partial') return true
-  if (currentJob.value?.status === 'failed') return true
   return !!messageInput.value.trim()
 })
 
@@ -61,14 +64,12 @@ function splitValues(value: string): string[] {
 function append(role: ChatRole, text: string, files?: string[]) {
   messages.value.push({ id: id(role), role, text, files })
 }
-function stopPolling() { if (pollTimer) clearInterval(pollTimer); pollTimer = null }
-
 function assistantMessage(job: MarketResearchJob): string {
   const result = job.result || {}
   if (job.status === 'needs_input' && job.stage === 'raw_data_ready') return String(result.assistant_message || '原始产品市场数据文件已生成，请在右侧下载。请输入数据清洗关键词后继续。')
   if (job.status === 'needs_input' && job.stage === 'collect_partial') return String(result.assistant_message || '原始数据采集未完整，本次没有生成残缺文件。点击发送即可按原任务断点重试。')
   if (job.status === 'awaiting_review' && job.stage === 'clean_review') return String(result.assistant_message || '自动清洗和图片嵌入已完成。请在右侧下载清洗表，人工审核图片后上传修改完成的表格。')
-  if (job.status === 'awaiting_review' && job.stage === 'data_review') return String(result.assistant_message || '数据汇总表已生成。请下载并人工核对，修改全部待复核单元格后重新上传。')
+  if (job.status === 'awaiting_review' && job.stage === 'data_review') return String(result.assistant_message || '数据汇总表已生成。请人工核对：可以修改待复核内容，也可以删除不相关商品整行；系统将以“数据汇总”中最终保留的 ASIN 作为报告范围。')
   if (job.status === 'needs_input' && job.stage === 'data_review') return String(result.assistant_message || '上传的数据汇总未通过权威文件校验，请根据提示重新上传本任务对应的审核表。')
   if (job.status === 'needs_input' && job.stage === 'segmentation_rule_selection') return String(result.assistant_message || '数据汇总审核已通过。请选择钢筋钉细分规则，或输入自定义细分市场规则。')
   if (job.status === 'needs_input' && job.stage === 'outlier_review') return String(result.assistant_message || '检测到尚未完成证据核验的离群指标，已停止生成最终结论。点击发送可按原任务重新核验。')
@@ -85,17 +86,26 @@ function announce(job: MarketResearchJob, force = false) {
   lastAnnounced.value = marker
   append('assistant', assistantMessage(job))
 }
-async function refreshJob() {
-  if (!currentJob.value) return
-  try {
-    const previousMarker = `${currentJob.value.status}:${currentJob.value.stage}`
-    currentJob.value = await getMarketResearchJob(currentJob.value.id)
-    const nextMarker = `${currentJob.value.status}:${currentJob.value.stage}`
-    if (previousMarker !== nextMarker || finalStatuses.has(currentJob.value.status)) announce(currentJob.value)
-    if (finalStatuses.has(currentJob.value.status)) { stopPolling(); await loadHistory() }
-  } catch (err) { error.value = err instanceof Error ? err.message : '任务状态获取失败' }
+async function refreshJob(): Promise<boolean> {
+  if (!currentJob.value) return false
+  const previousMarker = `${currentJob.value.status}:${currentJob.value.stage}`
+  currentJob.value = await getMarketResearchJob(currentJob.value.id)
+  const nextMarker = `${currentJob.value.status}:${currentJob.value.stage}`
+  if (previousMarker !== nextMarker || finalStatuses.has(currentJob.value.status)) announce(currentJob.value)
+  if (finalStatuses.has(currentJob.value.status)) {
+    await loadHistory()
+    return false
+  }
+  return true
 }
-function startPolling() { stopPolling(); pollTimer = setInterval(() => void refreshJob(), 5000) }
+const {
+  connectionMessage,
+  isReconnecting,
+  lastError: pollingError,
+  retryNow: retryPollingNow,
+  start: startPolling,
+  stop: stopPolling,
+} = useResilientPolling(refreshJob)
 
 async function send() {
   if (!canSend.value) return
@@ -192,11 +202,13 @@ function actionLabel(): string {
   return '发送'
 }
 function placeholder(): string {
-  if (currentJob.value?.status === 'failed') return '可补充说明，或直接点击发送重试当前阶段'
+  if (currentJob.value?.status === 'failed') return currentJob.value.retryable === false
+    ? '当前错误未标记为可重试，请先检查右侧错误信息'
+    : '可补充说明，或直接点击发送重试当前阶段'
   if (stage.value === 'collect_partial') return '可补充说明，或直接点击发送断点重试'
   if (stage.value === 'raw_data_ready') return '可补充清洗要求；数据清洗关键词请填写在上方'
   if (stage.value === 'clean_review') return '请上传修改后的清洗表，可输入：已修改，继续执行'
-  if (stage.value === 'data_review') return '请上传修改后的数据汇总表，可输入：已修改，继续执行'
+  if (stage.value === 'data_review') return '请上传审核后的数据汇总表；可删除不相关商品整行，但保留商品不能含待复核状态'
   if (stage.value === 'segmentation_rule_selection') return '可补充报告侧重点'
   if (stage.value === 'outlier_review') return '可补充指定数据源或核验说明，或直接点击发送重新核验'
   return '请输入产品原始市场关键词，例如：rebar stakes'
@@ -234,7 +246,7 @@ onUnmounted(stopPolling)
           <header class="agent-chat-header">
             <div class="agent-avatar">乐</div>
             <div><h1>乐萍市场分析智能体</h1><p>输入关键词，按五阶段流程完成选品调研</p></div>
-            <span class="agent-online">● 在线</span>
+            <span class="agent-online" :class="{ disconnected: isReconnecting }">{{ isReconnecting ? '● 连接中断' : '● 在线' }}</span>
           </header>
 
           <div class="agent-message-list">
@@ -249,6 +261,10 @@ onUnmounted(stopPolling)
           </div>
 
           <div class="agent-composer">
+            <div v-if="isReconnecting" class="poll-connection-warning" role="status">
+              <div><strong>服务连接已中断</strong><span>{{ connectionMessage }}</span><small>{{ pollingError }}</small></div>
+              <button type="button" @click="retryPollingNow">立即重连</button>
+            </div>
             <div v-if="!waitingForAction || currentJob?.status === 'completed' || currentJob?.status === 'failed'" class="cleaning-keyword-line selection-option-line marketplace-selector">
               <label for="selection-marketplace">目标站点</label>
               <select id="selection-marketplace" v-model="marketplace">
@@ -274,10 +290,11 @@ onUnmounted(stopPolling)
               <MarketResearchUploadField v-if="showUpload" v-model="composerFiles" research-type="product_selection" compact :upload-role="uploadRole" />
               <div class="composer-context">
                 <span v-if="stage === 'clean_review'">等待上传人工审核后的清洗表</span>
-                <span v-else-if="stage === 'data_review'">等待上传人工审核后的数据汇总</span>
+                <span v-else-if="stage === 'data_review'">可修改待复核内容或删除不相关商品整行</span>
                 <span v-else-if="stage === 'raw_data_ready'">填写清洗关键词后继续</span>
                 <span v-else-if="stage === 'segmentation_rule_selection'">选择现有规则或输入自定义规则</span>
                 <span v-else-if="stage === 'outlier_review'">等待离群指标取得可审计证据</span>
+                <span v-else-if="currentJob?.status === 'failed' && currentJob.retryable">将复用原任务文件与缓存，只重试当前阶段</span>
                 <span v-else>Enter 发送，Shift + Enter 换行</span>
               </div>
               <button class="composer-send" type="button" :disabled="!canSend" @click="send">{{ sending ? '发送中' : `${actionLabel()} ↑` }}</button>

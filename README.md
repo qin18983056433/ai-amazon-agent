@@ -509,6 +509,20 @@ pip install -r requirements.txt
 copy .env.example .env
 ```
 
+邮箱验证码登录、邮箱绑定和验证码改密需要在 `apps/api/.env` 配置 SMTP。QQ 邮箱使用的是 SMTP 授权码，不是邮箱登录密码：
+
+```dotenv
+SMTP_HOST=smtp.qq.com
+SMTP_PORT=465
+SMTP_USERNAME=your-account@qq.com
+SMTP_PASSWORD=填写邮箱授权码
+SMTP_FROM_EMAIL=your-account@qq.com
+SMTP_USE_SSL=true
+SMTP_USE_STARTTLS=false
+```
+
+真实邮箱和授权码只允许保存在 `.env`，不得提交到 Git。公开注册接口已移除，新账号由管理员在 `/workspace/admin-users` 创建。
+
 初始化管理员：
 
 ```bash
@@ -553,12 +567,12 @@ npm run dev
 当前代理逻辑：
 
 - `/api` -> `VITE_API_TARGET` 或默认 `http://127.0.0.1:8000`
-- `/api/v1/reports` -> 一个单独报表服务地址
+- `/api/v1/reports` -> 主 FastAPI 权限网关，再由后端请求独立报表服务
 
 这意味着：
 
 1. 前端页面能打开，不代表 API 正常
-2. `/api/v1/reports` 不是当前 FastAPI 自己处理，而是代理给另一个服务
+2. `/api/v1/reports` 会先校验当前用户的报告模块权限和日报人员映射
 3. 如果报表页面单独报错，要检查额外上游服务
 
 ---

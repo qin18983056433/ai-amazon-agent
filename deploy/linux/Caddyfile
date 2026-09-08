@@ -14,16 +14,6 @@
 		-Server
 	}
 
-	@reports path /api/v1/reports /api/v1/reports/*
-	handle @reports {
-		reverse_proxy host.docker.internal:8001 {
-			transport http {
-				dial_timeout 10s
-				response_header_timeout 300s
-			}
-		}
-	}
-
 	handle /api/* {
 		reverse_proxy api:8000 {
 			transport http {

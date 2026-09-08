@@ -6,7 +6,7 @@ import re
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from app.core.config import get_settings
 
@@ -30,11 +30,31 @@ def _build_headers() -> dict[str, str]:
     return headers
 
 
+def _is_connection_refused(exc: BaseException) -> bool:
+    """Return True only when the TCP connection was explicitly refused."""
+    pending: list[BaseException] = [exc]
+    visited: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, ConnectionRefusedError):
+            return True
+        if getattr(current, 'winerror', None) == 10061 or getattr(current, 'errno', None) in {111, 10061}:
+            return True
+        for nested in (getattr(current, 'reason', None), current.__cause__, current.__context__):
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+    return False
+
+
 def _call_chat_completion(
     messages: list[dict[str, str]],
     extra: dict | None = None,
     timeout_seconds: int | None = None,
     retries: int = 2,
+    refused_retries: int = 0,
 ) -> dict[str, Any]:
     settings = get_settings()
     url = f"{settings.hermes_agent_base_url_stripped}/chat/completions"
@@ -47,8 +67,16 @@ def _call_chat_completion(
         payload.update(extra)
 
     retries = max(0, retries)
+    refused_retries = max(0, refused_retries)
     last_exc: Exception | None = None
-    for attempt in range(retries + 1):
+    regular_attempt = 0
+    refused_attempt = 0
+    total_attempts = 0
+    # Hermes is an internal service. Always connect directly so a desktop VPN
+    # or system proxy cannot intercept LAN traffic or make it depend on proxy state.
+    opener = build_opener(ProxyHandler({}))
+    while True:
+        total_attempts += 1
         try:
             request = Request(
                 url,
@@ -56,17 +84,22 @@ def _call_chat_completion(
                 headers=_build_headers(),
                 method='POST',
             )
-            with urlopen(request, timeout=timeout_seconds or settings.hermes_agent_timeout_seconds) as response:
+            with opener.open(request, timeout=timeout_seconds or settings.hermes_agent_timeout_seconds) as response:
                 return json.loads(response.read().decode('utf-8'))
         except HTTPError as exc:
             detail = exc.read().decode('utf-8', errors='ignore')
             raise RuntimeError(f'Hermes-agent HTTP {exc.code}: {detail}') from exc
         except (URLError, TimeoutError) as exc:
             last_exc = exc
-            if attempt < retries:
-                time.sleep(2 ** attempt)
+            if _is_connection_refused(exc) and refused_attempt < refused_retries:
+                time.sleep(2 ** refused_attempt)
+                refused_attempt += 1
                 continue
-            raise RuntimeError(f'Hermes-agent connection failed after {retries + 1} attempts: {last_exc}') from last_exc
+            if regular_attempt < retries:
+                time.sleep(2 ** regular_attempt)
+                regular_attempt += 1
+                continue
+            raise RuntimeError(f'Hermes-agent connection failed after {total_attempts} attempts: {last_exc}') from last_exc
 
 
 def _extract_message_content(data: dict[str, Any]) -> str:
@@ -202,8 +235,10 @@ def call_hermes_agent_json(message: str, timeout_seconds: int | None = None) -> 
         timeout_seconds=timeout_seconds,
         # Structured jobs can invoke paid MCP/tools. A lost response does not
         # prove that the upstream request was not accepted, so automatic retry
-        # could duplicate work. Let the job fail and require a manual retry.
+        # could duplicate work. Only an explicit TCP connection refusal is safe
+        # to retry because no request reached Hermes in that case.
         retries=0,
+        refused_retries=2,
     )
     raw = _extract_message_content(data)
     parsed = _parse_json_object(raw)

@@ -1,12 +1,40 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
+from urllib.error import URLError
+from unittest.mock import MagicMock, patch
 
-from app.integrations.hermes_agent import _extract_message_content, _parse_json_object, call_hermes_agent_json
+from app.integrations.hermes_agent import (
+    _call_chat_completion,
+    _extract_message_content,
+    _is_connection_refused,
+    _parse_json_object,
+    call_hermes_agent_json,
+)
 
 
 class HermesJsonParsingTests(unittest.TestCase):
+    def test_detects_nested_connection_refused_without_matching_other_network_errors(self) -> None:
+        self.assertTrue(_is_connection_refused(URLError(ConnectionRefusedError(10061, 'refused'))))
+        self.assertFalse(_is_connection_refused(URLError(TimeoutError('timed out'))))
+
+    @patch('app.integrations.hermes_agent.time.sleep')
+    @patch('app.integrations.hermes_agent.build_opener')
+    def test_structured_connection_refusal_can_retry_without_general_retries(self, build, sleep) -> None:
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"choices": []}'
+        opener = build.return_value
+        opener.open.side_effect = [
+            URLError(ConnectionRefusedError(10061, 'refused')),
+            response,
+        ]
+
+        result = _call_chat_completion([], retries=0, refused_retries=1)
+
+        self.assertEqual(result, {'choices': []})
+        self.assertEqual(opener.open.call_count, 2)
+        sleep.assert_called_once_with(1)
+
     def test_extracts_block_message_content(self) -> None:
         data = {'choices': [{'message': {'content': [{'type': 'text', 'text': '{"status":'}, {'type': 'text', 'text': '"ok"}'}]}}]}
         self.assertEqual(_extract_message_content(data), '{"status":"ok"}')

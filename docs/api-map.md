@@ -42,8 +42,10 @@ View 页面
 | 前端路由 | 页面组件 | 说明 |
 |---|---|---|
 | `/` | `HomeView.vue` | 首页 / 工作台入口 |
-| `/login` | `LoginView.vue` | 登录 / 注册 / 重置密码 |
+| `/login` | `LoginView.vue` | 密码登录 / 邮箱验证码登录 / 邮箱验证码改密 |
 | `/workspace` | `WorkspaceView.vue` | 工作台导航页 |
+| `/workspace/account` | `AccountSettingsView.vue` | 用户绑定或更换邮箱 |
+| `/workspace/visual` | `VisualWorkspaceView.vue` | 图片与视频工作台统一入口 |
 | `/workspace/market-research` | `MarketResearchView.vue` | 市场调研分流页 |
 | `/workspace/market-research/operations` | `MarketOperationsResearchView.vue` | 运营市场调研工作区 |
 | `/workspace/market-research/product-selection` | `MarketProductSelectionView.vue` | 选品市场调研工作区 |
@@ -101,8 +103,9 @@ View 页面
 **页面作用**
 
 - 登录
-- 注册普通用户
-- 忘记密码 / 重置密码
+- 邮箱验证码登录
+- 邮箱验证码重置密码
+- 公开注册只提示联系管理员，不再提供注册 API
 
 **前端 API**
 
@@ -111,8 +114,9 @@ View 页面
 **调用的函数**
 
 - `login(username, password)`
-- `register(username, password)`
-- `forgotPassword(username, newPassword)`
+- `requestEmailCode(email, purpose)`
+- `loginWithEmail(email, code)`
+- `forgotPassword(email, code, newPassword)`
 - `fetchMe()`
 
 **对应后端接口**
@@ -120,13 +124,15 @@ View 页面
 | 前端函数 | HTTP | 后端接口 | 后端模块 |
 |---|---|---|---|
 | `login` | `POST` | `/api/v1/auth/login` | `auth.py` |
-| `register` | `POST` | `/api/v1/auth/register` | `auth.py` |
+| `requestEmailCode` | `POST` | `/api/v1/auth/email-code` | `auth.py` |
+| `loginWithEmail` | `POST` | `/api/v1/auth/email-login` | `auth.py` |
 | `forgotPassword` | `POST` | `/api/v1/auth/forgot-password` | `auth.py` |
 | `fetchMe` | `GET` | `/api/v1/auth/me` | `auth.py` |
 
 **备注**
 
-- 登录成功后会回到首页，再由首页或路由后续进入业务页。
+- 新账号只能由管理员通过 `/api/v1/admin/users` 创建。
+- SMTP 授权信息只从 `.env` 读取。
 
 ---
 
@@ -138,7 +144,7 @@ View 页面
 
 **前端 API**
 
-- 当前未见明确业务 API 依赖
+- `fetchMe()` 读取十个模块的访问权限
 
 **对应后端接口**
 
@@ -146,7 +152,7 @@ View 页面
 
 **备注**
 
-- 更偏导航聚合页，如后续增加卡片统计，再补接口映射。
+- 桌面端按 5×2 展示十个模块；未开发或无权限模块以暗色展示。
 
 ---
 
@@ -231,8 +237,8 @@ View 页面
 
 **后端模块**
 
-- 注意：开发环境下 `/api/v1/reports` 在前端代理中被转发到一个**单独报表服务**，不是当前 FastAPI 主服务直接承接。
-- 代理定义见：`apps/web/vite.config.ts`
+- `/api/v1/reports` 由当前 FastAPI 的 `reports.py` 承接，再代理到独立报表服务。
+- 普通用户的人员参数由后端强制使用账号的 `report_person_name`，不能由浏览器覆盖。
 
 **备注**
 
@@ -634,8 +640,9 @@ View 页面
 **页面作用**
 
 - 管理员查看用户列表
-- 编辑用户名/密码/状态/权限
-- 删除用户
+- 创建新账号
+- 编辑用户名、邮箱、密码、启用状态、管理员权限、十个模块权限、日报人员和图片额度
+- 停用用户
 
 **前端 API**
 
@@ -644,6 +651,7 @@ View 页面
 **调用的函数**
 
 - `fetchAdminUsers()`
+- `createAdminUser(payload)`
 - `updateAdminUser(userId, payload)`
 - `deleteAdminUser(userId)`
 
@@ -652,6 +660,7 @@ View 页面
 | 前端函数 | HTTP | 后端接口 | 后端模块 |
 |---|---|---|---|
 | `fetchAdminUsers` | `GET` | `/api/v1/admin/users` | `admin_users.py` |
+| `createAdminUser` | `POST` | `/api/v1/admin/users` | `admin_users.py` |
 | `updateAdminUser` | `PATCH` | `/api/v1/admin/users/{userId}` | `admin_users.py` |
 | `deleteAdminUser` | `DELETE` | `/api/v1/admin/users/{userId}` | `admin_users.py` |
 
@@ -730,16 +739,16 @@ View 页面
 
 ## 5. 特殊链路说明
 
-## 5.1 报表服务不是主 FastAPI 直接提供
+## 5.1 报表服务通过主 FastAPI 权限代理提供
 
-`DailyReportView.vue` 使用的 `/api/v1/reports` 相关接口，在开发环境中通过 `vite.config.ts` 代理到单独的报表服务：
+`DailyReportView.vue` 使用的 `/api/v1/reports` 相关接口先进入 FastAPI 权限网关，再由后端访问单独的报表服务：
 
-- `/api/v1/reports` -> `http://192.168.10.19:8001`
+- 浏览器 `/api/v1/reports` -> 主 FastAPI -> `REPORTS_SERVICE_BASE_URL`
 
 因此：
 
-- 报表页报错，不一定是 `apps/api` 的问题
-- 改报表页接口时，要先确认目标服务
+- 报表页报错需要同时检查主 API 的用户映射和独立 Reports Service
+- 独立服务端口不应直接暴露给普通员工
 
 ---
 

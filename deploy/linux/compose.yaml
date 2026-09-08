@@ -63,6 +63,7 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-amazon_agent}
       CORS_ORIGINS: https://agent.csleping.com,http://127.0.0.1:18080
+      REPORTS_SERVICE_BASE_URL: ${REPORTS_SERVICE_BASE_URL:-http://host.docker.internal:8001}
       MARKET_RESEARCH_ARTIFACT_DIR: /app/data/market-research
       MARKET_RESEARCH_UPLOAD_DIR: /app/data/market-research/uploads
       IMAGE_UPLOAD_BASE_URL: http://cos-upload:8899

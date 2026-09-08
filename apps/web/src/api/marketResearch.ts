@@ -29,6 +29,8 @@ export interface MarketResearchJob {
   request: Record<string, unknown>
   result: Record<string, any> | null
   error_message: string | null
+  error_code?: string | null
+  retryable?: boolean | null
   started_at: string | null
   finished_at: string | null
   created_at: string
@@ -77,6 +79,7 @@ export interface ProductSelectionPayload {
   new_product_days: number
   input_mode?: 'mcp_only' | 'upload_only' | 'hybrid'
   input_files?: ResearchInputFileRef[]
+  user_message?: string
 }
 
 async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {

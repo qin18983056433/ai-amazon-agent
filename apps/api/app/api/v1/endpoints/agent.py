@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.api.deps import get_current_user
+from app.core.modules import user_has_module_access
 from app.integrations.hermes_agent import call_hermes_agent, suggest_whitelist_action
 from app.models.user import User
 from app.schemas.agent import AgentChatRequest, AgentChatResponse, AgentActionResult
@@ -10,6 +11,23 @@ from app.schemas.listing import ListingGenerateRequest
 from app.services.listing import generate_listing
 
 router = APIRouter(prefix='/agent', tags=['agent'])
+
+ACTION_MODULES = {
+    'create_listing_draft': 'listing_draft',
+    'generate_daily_report': 'reports',
+    'summarize_reviews': 'review_demand',
+    'generate_image_prompt': 'visual',
+    'optimize_ads': 'advertising',
+}
+
+
+def ensure_action_access(user: User, action: str) -> None:
+    module_key = ACTION_MODULES.get(action)
+    if module_key and not user_has_module_access(user, module_key):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='当前账号没有此模块的访问权限，请联系管理员',
+        )
 
 
 def execute_whitelist_action(action: str, message: str) -> AgentActionResult:
@@ -79,7 +97,7 @@ def execute_whitelist_action(action: str, message: str) -> AgentActionResult:
 @router.post('/chat', response_model=AgentChatResponse)
 def chat_with_agent(
     body: AgentChatRequest,
-    _: Annotated[User, Depends(get_current_user)],
+    current_user: Annotated[User, Depends(get_current_user)],
 ) -> AgentChatResponse:
     try:
         action_result = None
@@ -87,6 +105,7 @@ def chat_with_agent(
         if action_name:
             if action_name not in {'create_listing_draft', 'generate_daily_report', 'summarize_reviews', 'generate_image_prompt', 'optimize_ads'}:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Unsupported action')
+            ensure_action_access(current_user, action_name)
             action_result = execute_whitelist_action(action_name, body.message)
             reply = call_hermes_agent(
                 f"用户显式选择白名单动作 {action_name}。请结合动作结果生成简洁回复。原始消息：{body.message}"
@@ -95,6 +114,7 @@ def chat_with_agent(
 
         suggestion = suggest_whitelist_action(body.message)
         if suggestion is not None:
+            ensure_action_access(current_user, suggestion['action'])
             action_result = execute_whitelist_action(suggestion['action'], body.message)
             reply = call_hermes_agent(
                 f"用户意图已触发白名单动作 {suggestion['action']}，原因：{suggestion['reason']}。请在回复中说明已完成的动作，并给出简短结果摘要。原始消息：{body.message}"

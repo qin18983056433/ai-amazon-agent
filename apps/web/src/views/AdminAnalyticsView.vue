@@ -14,6 +14,9 @@ const moduleLabels: Record<string, string> = {
   review_insights: '评论分析', text_to_image: '文生图', video_generation: '视频生成',
   ad_optimizer: '广告优化', market_research: '市场调研', financial_analysis: '财务分析',
   agent: '乐萍智能体', admin: '管理后台', other: '其他',
+  market_competitor: '市场调研与竞对分析', review_demand: '评论与需求', offsite_product: '站外与产品改进',
+  listing_draft: 'Listing 粗稿', keyword_promotion: '关键词库与推广计划', visual: '视觉',
+  listing_final: 'Listing 终稿', advertising: '广告', reports: '报告', logistics_automation: '后勤流程自动化',
 }
 const categoryLabels: Record<string, string> = { problem: '问题', suggestion: '建议', complaint: '吐槽', other: '其他' }
 const statusLabels: Record<string, string> = { new: '待处理', reviewing: '处理中', resolved: '已解决', closed: '已关闭' }

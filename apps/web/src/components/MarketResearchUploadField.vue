@@ -84,9 +84,9 @@ function remove(index: number) { emit('update:modelValue', props.modelValue.filt
           <strong>{{ item.original_name }}</strong>
           <span>{{ readableSize(item.size_bytes) }} · 已通过 SHA-256 校验</span>
           <span v-if="item.role === 'reviewed_data_summary' && Number(item.inspection?.pending_review_cells) > 0" class="form-error">
-            数据汇总仍有 {{ item.inspection.pending_review_cells }} 个待复核单元格<span v-if="item.inspection.pending_review_locations?.length">（如 {{ item.inspection.pending_review_locations.slice(0, 6).join('、') }}）</span>，可以上传，但完成修改前不能生成报告。
+            数据汇总仍有 {{ item.inspection.pending_review_cells }} 个待复核单元格<span v-if="item.inspection.pending_review_locations?.length">（如 {{ item.inspection.pending_review_locations.slice(0, 6).join('、') }}）</span>。可以修改待复核内容，或删除确认不相关的商品整行；保留商品全部处理完成后才能生成报告。
           </span>
-          <span v-else-if="item.role === 'reviewed_data_summary'">人工审核校验通过，可以继续生成报告。</span>
+          <span v-else-if="item.role === 'reviewed_data_summary'">人工审核校验通过；系统将以“数据汇总”中保留的 ASIN 作为最终报告范围。</span>
         </div>
         <select v-if="!compact" :value="item.role" @change="onRoleChange(index, $event)">
           <option v-for="role in roles" :key="role.value" :value="role.value">{{ role.label }}</option>

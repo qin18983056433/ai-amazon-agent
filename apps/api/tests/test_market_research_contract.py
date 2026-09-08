@@ -7,6 +7,9 @@ from unittest.mock import patch
 from app.services.market_research_contract import MarketResearchContractError, validate_market_research_result
 from app.services.market_research_artifacts import cos_artifact
 from app.services.market_research_service import (
+    _failure_stage,
+    _job_failure_metadata,
+    _structured_failure_metadata,
     _validate_product_selection_result,
     continue_operations_job,
     continue_product_selection_job,
@@ -30,6 +33,40 @@ def final_result() -> dict:
 
 
 class MarketResearchResultContractTests(unittest.TestCase):
+    def test_structured_hermes_failure_keeps_code_retryability_and_message(self) -> None:
+        failure = _structured_failure_metadata({
+            'status': 'failed',
+            'code': 'TOOL_APPROVAL_REQUIRED',
+            'retryable': True,
+            'errors': ['后台任务触发了需要人工批准的工具操作，已安全停止。'],
+        })
+        self.assertEqual(failure, (
+            'TOOL_APPROVAL_REQUIRED', True,
+            '后台任务触发了需要人工批准的工具操作，已安全停止。',
+        ))
+
+    def test_unknown_hermes_failure_code_is_not_exposed_as_trusted_code(self) -> None:
+        failure = _structured_failure_metadata({
+            'status': 'failed', 'code': 'UNTRUSTED_CODE', 'errors': ['failed'],
+        })
+        self.assertEqual(failure, ('HERMES_TASK_FAILED', False, 'failed'))
+
+    def test_timeout_is_publicly_retryable_and_keeps_action_stage(self) -> None:
+        job = SimpleNamespace(
+            status='failed', research_type='product_selection', result_json={'status': 'awaiting_review'},
+            error_message='Hermes-agent connection failed after 1 attempts: timed out',
+        )
+        self.assertEqual(_job_failure_metadata(job), ('HERMES_TIMEOUT', True))
+        self.assertEqual(_failure_stage('build_data_summary', 'failed'), 'building_data_summary')
+
+    def test_operations_failure_is_not_marked_retryable_without_retry_route(self) -> None:
+        job = SimpleNamespace(
+            status='failed', research_type='operations',
+            result_json={'status': 'failed', 'code': 'MCP_TOOL_UNAVAILABLE', 'retryable': True},
+            error_message='MCP unavailable',
+        )
+        self.assertEqual(_job_failure_metadata(job), ('MCP_TOOL_UNAVAILABLE', False))
+
     def test_product_selection_outlier_review_stops_without_artifacts(self) -> None:
         _validate_product_selection_result('generate_segment_report', {
             'status': 'needs_input', 'stage': 'outlier_review', 'artifacts': [],

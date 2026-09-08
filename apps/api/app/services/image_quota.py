@@ -80,7 +80,8 @@ def get_gpt_image_2_quota(db: Session, user: User) -> dict:
             'unlimited': True,
         }
 
-    monthly_limit = (
+    configured_limit = getattr(user, 'gpt_image_2_monthly_limit', None)
+    monthly_limit = int(configured_limit) if configured_limit is not None else (
         GPT_IMAGE_2_PRIORITY_MONTHLY_LIMIT
         if user.username.strip().lower() in GPT_IMAGE_2_PRIORITY_USERS
         else GPT_IMAGE_2_DEFAULT_MONTHLY_LIMIT

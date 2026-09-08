@@ -36,11 +36,12 @@ class ProductAnalyticsTests(unittest.TestCase):
 
     def test_api_paths_are_mapped_to_business_modules(self):
         cases = {
-            '/api/v1/image-workspace/jobs': 'text_to_image',
-            '/api/v1/image-queue/batches': 'text_to_image',
-            '/api/v1/listing/generate': 'listing',
-            '/api/v1/market-research/jobs': 'market_research',
-            '/api/v1/minimax-h3/tasks': 'video_generation',
+            '/api/v1/image-workspace/jobs': 'visual',
+            '/api/v1/image-queue/batches': 'visual',
+            '/api/v1/listing/generate': 'listing_draft',
+            '/api/v1/market-research/jobs': 'market_competitor',
+            '/api/v1/reports': 'reports',
+            '/api/v1/minimax-h3/tasks': 'visual',
             '/api/v1/agent/actions': 'agent',
             '/api/v1/analytics/feedback': None,
             '/api/v1/health': None,

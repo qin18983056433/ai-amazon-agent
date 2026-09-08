@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import MarketResearchJobPanel from '../components/MarketResearchJobPanel.vue'
 import MarketResearchUploadField from '../components/MarketResearchUploadField.vue'
+import { useResilientPolling } from '../composables/useResilientPolling'
 import {
   createOperationsResearch,
   continueOperationsResearch,
@@ -26,7 +27,6 @@ const history = ref<MarketResearchJob[]>([])
 const sending = ref(false)
 const error = ref('')
 const lastAnnounced = ref('')
-let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const finalStatuses = new Set(['awaiting_review', 'completed', 'partial', 'needs_input', 'failed'])
 const awaitingReview = computed(() => currentJob.value?.status === 'awaiting_review')
@@ -81,23 +81,32 @@ function assistantMessage(job: MarketResearchJob): string {
 function append(role: ChatRole, text: string, files?: string[]) {
   messages.value.push({ id: id(role), role, text, files })
 }
-function stopPolling() { if (pollTimer) clearInterval(pollTimer); pollTimer = null }
 function announce(job: MarketResearchJob, force = false) {
   const marker = `${job.id}:${job.status}:${job.stage}`
   if (!force && marker === lastAnnounced.value) return
   lastAnnounced.value = marker
   append('assistant', assistantMessage(job))
 }
-async function refreshJob() {
-  if (!currentJob.value) return
-  try {
-    const previousStatus = currentJob.value.status
-    currentJob.value = await getMarketResearchJob(currentJob.value.id)
-    if (currentJob.value.status !== previousStatus || finalStatuses.has(currentJob.value.status)) announce(currentJob.value)
-    if (finalStatuses.has(currentJob.value.status)) { stopPolling(); await loadHistory() }
-  } catch (err) { error.value = err instanceof Error ? err.message : '任务状态获取失败' }
+async function refreshJob(): Promise<boolean> {
+  if (!currentJob.value) return false
+  const previousMarker = `${currentJob.value.status}:${currentJob.value.stage}`
+  currentJob.value = await getMarketResearchJob(currentJob.value.id)
+  const nextMarker = `${currentJob.value.status}:${currentJob.value.stage}`
+  if (nextMarker !== previousMarker || finalStatuses.has(currentJob.value.status)) announce(currentJob.value)
+  if (finalStatuses.has(currentJob.value.status)) {
+    await loadHistory()
+    return false
+  }
+  return true
 }
-function startPolling() { stopPolling(); pollTimer = setInterval(() => void refreshJob(), 5000) }
+const {
+  connectionMessage,
+  isReconnecting,
+  lastError: pollingError,
+  retryNow: retryPollingNow,
+  start: startPolling,
+  stop: stopPolling,
+} = useResilientPolling(refreshJob)
 
 async function send() {
   const text = messageInput.value.trim()
@@ -198,7 +207,7 @@ onUnmounted(stopPolling)
           <header class="agent-chat-header">
             <div class="agent-avatar">乐</div>
             <div><h1>乐萍市场分析智能体</h1><p>上传文件或直接描述产品和站点</p></div>
-            <span class="agent-online">● 在线</span>
+            <span class="agent-online" :class="{ disconnected: isReconnecting }">{{ isReconnecting ? '● 连接中断' : '● 在线' }}</span>
           </header>
 
           <div class="agent-message-list">
@@ -213,6 +222,10 @@ onUnmounted(stopPolling)
           </div>
 
           <div class="agent-composer">
+            <div v-if="isReconnecting" class="poll-connection-warning" role="status">
+              <div><strong>服务连接已中断</strong><span>{{ connectionMessage }}</span><small>{{ pollingError }}</small></div>
+              <button type="button" @click="retryPollingNow">立即重连</button>
+            </div>
             <div v-if="!awaitingReview" class="cleaning-keyword-line marketplace-selector">
               <label for="operations-marketplace">目标站点</label>
               <select id="operations-marketplace" v-model="marketplace">
