@@ -13,6 +13,7 @@
 - `market-research/{job_id}/reports/review.xlsx`
 - `market-research/{job_id}/reports/report.xlsx`
 - `market-research/{job_id}/reports/report.md`
+- `market-research/{job_id}/reports/report.zip`
 
 输入文件继续只允许：
 

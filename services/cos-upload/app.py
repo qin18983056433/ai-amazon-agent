@@ -47,7 +47,7 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 logger = logging.getLogger("cos-upload-service")
 
 client = CosS3Client(CosConfig(Region=REGION, SecretId=SECRET_ID, SecretKey=SECRET_KEY, Scheme="https"))
-app = FastAPI(title="COS Upload Service", version="1.3.0")
+app = FastAPI(title="COS Upload Service", version="1.3.1")
 
 
 class ArtifactPresignItem(BaseModel):
@@ -109,7 +109,7 @@ def _validate_market_research_key(object_key: str) -> str:
     pattern = (
         rf"^{prefix}/mr-[0-9a-f]{{32}}/"
         r"(inputs/[A-Za-z0-9._-]+|"
-        r"reports/(raw\.xlsx|cleaned\.xlsx|review\.xlsx|report\.xlsx|report\.md))$"
+        r"reports/(raw\.xlsx|cleaned\.xlsx|review\.xlsx|report\.xlsx|report\.md|report\.zip))$"
     )
     if not re.fullmatch(pattern, key):
         raise HTTPException(status_code=400, detail="invalid market research object key")

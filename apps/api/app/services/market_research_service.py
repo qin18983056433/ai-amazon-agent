@@ -89,6 +89,8 @@ def _job_failure_metadata(job: MarketResearchJob) -> tuple[str | None, bool | No
     if structured:
         return structured[0], structured[1] and supports_retry
     message = str(job.error_message or '').lower()
+    if 'cos artifact service' in message:
+        return 'COS_ARTIFACT_FAILED', supports_retry
     if 'timed out' in message or 'timeout' in message:
         return 'HERMES_TIMEOUT', supports_retry
     if 'connection failed' in message or 'connection refused' in message:

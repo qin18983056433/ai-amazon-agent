@@ -59,6 +59,22 @@ class MarketResearchResultContractTests(unittest.TestCase):
         self.assertEqual(_job_failure_metadata(job), ('HERMES_TIMEOUT', True))
         self.assertEqual(_failure_stage('build_data_summary', 'failed'), 'building_data_summary')
 
+    def test_cos_artifact_failure_is_retryable_only_for_product_selection(self) -> None:
+        error_message = 'COS artifact service HTTP 400: {"detail":"invalid market research object key"}'
+        selection_job = SimpleNamespace(
+            status='failed', research_type='product_selection', result_json={'status': 'completed'},
+            error_message=error_message,
+        )
+        operations_job = SimpleNamespace(
+            status='failed', research_type='operations', result_json={'status': 'completed'},
+            error_message=error_message,
+        )
+        self.assertEqual(_job_failure_metadata(selection_job), ('COS_ARTIFACT_FAILED', True))
+        self.assertEqual(_job_failure_metadata(operations_job), ('COS_ARTIFACT_FAILED', False))
+
+        selection_job.error_message = 'COS artifact service connection failed: connection refused'
+        self.assertEqual(_job_failure_metadata(selection_job), ('COS_ARTIFACT_FAILED', True))
+
     def test_operations_failure_is_not_marked_retryable_without_retry_route(self) -> None:
         job = SimpleNamespace(
             status='failed', research_type='operations',

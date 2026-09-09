@@ -36,6 +36,7 @@ class CosUploadServiceContractTests(unittest.TestCase):
             f"market-research/{self.job_id}/reports/review.xlsx",
             f"market-research/{self.job_id}/reports/report.xlsx",
             f"market-research/{self.job_id}/reports/report.md",
+            f"market-research/{self.job_id}/reports/report.zip",
             f"market-research/{self.job_id}/inputs/mrf-{'b' * 32}.xlsx",
         )
         for key in keys:
@@ -47,6 +48,9 @@ class CosUploadServiceContractTests(unittest.TestCase):
             f"market-research/{self.job_id}/reports/raw.md",
             f"market-research/{self.job_id}/reports/raw.xls",
             f"market-research/{self.job_id}/reports/RAW.xlsx",
+            f"market-research/{self.job_id}/reports/raw.zip",
+            f"market-research/{self.job_id}/reports/other.zip",
+            f"market-research/{self.job_id}/reports/report.ZIP",
             f"market-research/{self.job_id}/reports/../secret.xlsx",
             f"market-research/{self.job_id}/reports/../raw.xlsx",
             f"market-research/{self.job_id}/reports/sub/raw.xlsx",
