@@ -16,6 +16,7 @@ from app.integrations.market_research_cos import prepare_cos_transport, verify_c
 from app.models.market_research import MarketResearchJob
 from app.services.market_research_artifacts import download_urls
 from app.services.market_research_contract import normalize_market_research_status, validate_market_research_result
+from app.services.market_product_selection_quality import REPORT_QUALITY_VERSION, validate_v11_audits
 from app.services.skill_publish import market_task_admission, runtime_identity
 
 
@@ -25,6 +26,7 @@ FINAL_STATUSES = {'completed', 'partial', 'awaiting_review', 'needs_input', 'fai
 RECOVERABLE_STATUSES = {'queued', 'running'}
 HERMES_INTERMEDIATE_STATUSES = {'in_progress', 'processing'}
 MAX_HERMES_CONTINUATIONS = 12
+PRODUCT_SELECTION_REPORT_QUALITY_CONTRACT_VERSION = REPORT_QUALITY_VERSION
 STAGE_BY_ACTION = {
     'clean': 'cleaning',
     'research_after_review': 'hermes_research',
@@ -227,6 +229,23 @@ def build_product_selection_prompt(request_id: str, payload: dict[str, Any]) -> 
             'embed_images_during_raw_collection': False,
             'embed_images_after_cleaning': True,
         },
+        'final_report_quality_contract': {
+            'version': PRODUCT_SELECTION_REPORT_QUALITY_CONTRACT_VERSION,
+            'segment_order': 'strictly_follow_declared_segmentation_rule_order',
+            'include_zero_sample_segments': True,
+            'growth_basis': 'displayed_amounts_and_growth_rate_must_use_the_same_cohort',
+            'quarter_growth_columns': ['full_market', 'comparable_asin'],
+            'low_base_threshold_usd': 5000,
+            'minimum_comparable_asins': 10,
+            'unverified_metric_policy': 'retain_in_audit_but_hide_numeric_value_and_exclude_from_rankings_and_conclusions',
+            'price_outlier_policy': 'flag_and_normalize_per_unit_when_pack_count_is_available; never_delete_automatically',
+            'required_summary_field': 'report_quality_audit',
+            'required_summary_fields': [
+                'report_quality_audit', 'outlier_audit', 'metric_quality_audit',
+                'conclusion_registry_audit', 'price_outlier_audit',
+            ],
+            'conclusion_evidence_contract': 'conclusion_registry_and_actual_artifact_display_v1.1',
+        },
     }
     return (
         '你必须且只能执行 market-product-selection-research skill，禁止改用 market-analysis、'
@@ -236,6 +255,14 @@ def build_product_selection_prompt(request_id: str, payload: dict[str, Any]) -> 
         'collect_raw 必须获取工具报告的全部分页，每页成功后立即缓存；原始表只保留图片URL，不下载图片。'
         '所有后续动作必须严格遵守该 skill 的五阶段状态机和两次人工审核边界。'
         '最终报告前必须完成离群指标复核；无法复核的高影响指标必须停在 outlier_review，禁止用其生成选品结论。'
+        '非阻断的未验证指标可以保留在审计计数中，但具体数值必须从 Markdown/XLSX、排名和结论中隐藏，不得为了通过验收将 unverified_count 伪报为 0。'
+        '最终报告必须执行 final_report_quality_contract，并在 summary.report_quality_audit 返回可机读验收结果；'
+        '细分表严格按规则声明顺序输出并包含零样本行，金额、分母与增长率必须使用同一统计口径。'
+        '按已冻结的 1.1 契约返回 summary.conclusion_registry_audit（十项错误计数必须为 0）；'
+        'report_quality_audit 与 summary 中的 outlier_audit、metric_quality_audit、conclusion_registry_audit 必须逐字段一致。'
+        '低基数来源审计与指标行审计是不同统计域，不得为了数字相同修改真实计数。'
+        '必须在最后一次重建 XLSX/ZIP 后上传该最终文件，再从实际上传的字节生成 artifacts.size_bytes/sha256；'
+        '不得沿用旧产物清单，不得回传签名 URL 或服务器绝对路径。'
         '当 continuation_attempt > 0 时，这是同一 request_id 的后台续执行；必须复用已有分页和 MCP 缓存，'
         '从未完成部分继续，不得重新开始或覆盖已完成的真实数据。'
         '严格返回 skill 规定的结构化 JSON，只输出一个 JSON 对象，不要其他文字。'
@@ -244,6 +271,101 @@ def build_product_selection_prompt(request_id: str, payload: dict[str, Any]) -> 
 
 def _is_hermes_intermediate_result(result: dict[str, Any]) -> bool:
     return str(result.get('status') or '').strip().lower() in HERMES_INTERMEDIATE_STATUSES
+
+
+def _require_non_negative_int(container: dict[str, Any], field: str, label: str) -> int:
+    value = container.get(field)
+    if type(value) is not int or value < 0:
+        raise RuntimeError(f'{label}.{field} 必须是非负整数')
+    return value
+
+
+def _validate_product_selection_report_quality(summary: dict[str, Any]) -> None:
+    outlier_audit = summary.get('outlier_audit')
+    if not isinstance(outlier_audit, dict):
+        raise RuntimeError('Hermes 最终选品报告缺少 summary.outlier_audit')
+
+    required_outlier_counts = (
+        'total_checked_count',
+        'verified_count',
+        'unverified_count',
+        'conflict_count',
+        'low_coverage_count',
+        'low_base_count',
+        'blocking_unverified_count',
+        'displayed_unverified_count',
+        'used_in_conclusions_unverified_count',
+    )
+    outlier_counts = {
+        field: _require_non_negative_int(outlier_audit, field, 'summary.outlier_audit')
+        for field in required_outlier_counts
+    }
+    classified_count = (
+        outlier_counts['verified_count']
+        + outlier_counts['unverified_count']
+        + outlier_counts['conflict_count']
+    )
+    if outlier_counts['total_checked_count'] != classified_count:
+        raise RuntimeError('Hermes 离群指标审计总数与验证/未验证/冲突分类不一致')
+    if outlier_counts['blocking_unverified_count'] != 0 or outlier_counts['conflict_count'] != 0:
+        raise RuntimeError('Hermes 最终选品报告仍包含阻断级未验证或冲突指标')
+    if outlier_counts['displayed_unverified_count'] != 0:
+        raise RuntimeError('Hermes 最终选品报告仍展示未验证指标的具体数值')
+    if outlier_counts['used_in_conclusions_unverified_count'] != 0:
+        raise RuntimeError('Hermes 最终选品报告仍使用未验证指标生成排名或结论')
+
+    quality = summary.get('report_quality_audit')
+    if not isinstance(quality, dict):
+        raise RuntimeError('Hermes 最终选品报告缺少 summary.report_quality_audit')
+    if quality.get('contract_version') != PRODUCT_SELECTION_REPORT_QUALITY_CONTRACT_VERSION:
+        raise RuntimeError('Hermes 最终选品报告质量契约版本不匹配')
+
+    canonical_order = quality.get('canonical_segment_order')
+    rendered_order = quality.get('rendered_segment_order')
+    if (
+        not isinstance(canonical_order, list)
+        or not canonical_order
+        or any(not isinstance(item, str) or not item.strip() for item in canonical_order)
+    ):
+        raise RuntimeError('Hermes 最终选品报告缺少有效的标准细分顺序')
+    if rendered_order != canonical_order:
+        raise RuntimeError('Hermes 最终选品报告未严格按标准细分顺序输出')
+
+    required_true_fields = (
+        'zero_sample_segments_included',
+        'amount_growth_basis_consistent',
+        'quarter_growth_basis_explicit',
+        'workbook_markdown_consistent',
+        'low_base_rules_applied',
+        'price_outlier_rules_applied',
+        'validation_passed',
+    )
+    for field in required_true_fields:
+        if quality.get(field) is not True:
+            raise RuntimeError(f'Hermes 最终选品报告质量检查未通过：{field}')
+
+    if quality.get('low_base_threshold_usd') != 5000:
+        raise RuntimeError('Hermes 最终选品报告低基数阈值必须为 5000 USD')
+    if quality.get('minimum_comparable_asins') != 10:
+        raise RuntimeError('Hermes 最终选品报告可比 ASIN 最小样本数必须为 10')
+
+    required_zero_counts = (
+        'segment_order_mismatch_count',
+        'row_math_mismatch_count',
+        'markdown_invalid_table_count',
+        'xlsx_formula_error_count',
+        'unexplained_reconciliation_count',
+        'unverified_metrics_displayed_count',
+        'unverified_metrics_used_in_conclusions_count',
+        'low_base_metrics_used_in_rankings_count',
+        'low_coverage_metrics_used_in_rankings_count',
+        'price_outliers_unhandled_count',
+    )
+    for field in required_zero_counts:
+        if _require_non_negative_int(quality, field, 'summary.report_quality_audit') != 0:
+            raise RuntimeError(f'Hermes 最终选品报告质量检查存在未解决问题：{field}')
+
+    validate_v11_audits(summary)
 
 
 def _validate_product_selection_result(workflow_action: str, result: dict[str, Any]) -> None:
@@ -307,12 +429,11 @@ def _validate_product_selection_result(workflow_action: str, result: dict[str, A
             if artifact_types or not (audit.get('unverified_count') or audit.get('conflict_count')):
                 raise RuntimeError('Hermes 离群复核未通过时必须返回审计计数且不得返回最终文件')
             return
-        if status != 'completed' or stage != 'completed' or sorted(artifact_types) != ['report_zip', 'xlsx']:
+        if (status != 'completed' or stage != 'completed' or not isinstance(manifest, list)
+                or len(manifest) != 2 or sorted(artifact_types) != ['report_zip', 'xlsx']):
             raise RuntimeError('Hermes 最终选品报告阶段必须恰好返回 xlsx 和 report_zip')
         summary = result.get('summary') if isinstance(result.get('summary'), dict) else {}
-        audit = summary.get('outlier_audit') if isinstance(summary.get('outlier_audit'), dict) else {}
-        if audit.get('unverified_count') != 0 or audit.get('conflict_count') != 0:
-            raise RuntimeError('Hermes 最终选品报告仍包含未验证或冲突的离群指标')
+        _validate_product_selection_report_quality(summary)
 
 
 def _commit_and_submit(db: Session, job: MarketResearchJob) -> MarketResearchJob:

@@ -1,0 +1,258 @@
+{
+  "offline": {
+    "passed": true,
+    "native_linux": true,
+    "network_mode": "none",
+    "hermes_tests": {
+      "upload_binding": {
+        "passed": 52,
+        "skipped": 0
+      },
+      "manifest": {
+        "passed": 13,
+        "skipped": 0
+      }
+    },
+    "backend_tests": 135,
+    "payload_files_matched": 124,
+    "payload_unchanged": true,
+    "cos_used": false
+  },
+  "cos": {
+    "job_id": "mr-8e2082cafbb24b20a30b65848c37afb5",
+    "environment": "staging",
+    "normal_user_task_created": false,
+    "quality_source": "immutable bundled report_quality_audit fixture; no market data recomputed",
+    "fixture_only": true,
+    "paid_mcp_calls": 0,
+    "production_changed": false,
+    "cos_verified": true,
+    "upload_statuses": [
+      {
+        "type": "xlsx",
+        "http_status": 200,
+        "status": 200
+      },
+      {
+        "type": "report_zip",
+        "http_status": 200,
+        "status": 200
+      }
+    ],
+    "passed": true,
+    "artifact_checks": [
+      {
+        "type": "xlsx",
+        "object_key": "market-research/mr-8e2082cafbb24b20a30b65848c37afb5/reports/report.xlsx",
+        "size_bytes": 93262,
+        "sha256": "a3738adbd1b347ca604e1d46e9b9ada90565ef52409b07e38fd91a9ade231cdd",
+        "get_status": 200,
+        "matches_frozen_and_response": true
+      },
+      {
+        "type": "report_zip",
+        "object_key": "market-research/mr-8e2082cafbb24b20a30b65848c37afb5/reports/report.zip",
+        "size_bytes": 40755,
+        "sha256": "258a08f7cc65886a63fc196fac75ba0f1d93c602298ab69352e3f568607daf12",
+        "get_status": 200,
+        "matches_frozen_and_response": true
+      }
+    ],
+    "negative_checks": [
+      {
+        "name": "other",
+        "status": 400,
+        "expected": 400
+      },
+      {
+        "name": "traversal",
+        "status": 400,
+        "expected": 400
+      },
+      {
+        "name": "encoded_traversal",
+        "status": 400,
+        "expected": 400
+      },
+      {
+        "name": "bad_job",
+        "status": 400,
+        "expected": 400
+      },
+      {
+        "name": "missing_token",
+        "status": 401,
+        "expected": 401
+      },
+      {
+        "name": "wrong_token",
+        "status": 401,
+        "expected": 401
+      },
+      {
+        "name": "wrong_size",
+        "status": 409,
+        "expected": 409
+      },
+      {
+        "name": "wrong_sha",
+        "status": 409,
+        "expected": 409
+      },
+      {
+        "name": "unsigned_private_read",
+        "status": 403,
+        "expected": 403
+      },
+      {
+        "name": "invalid_signature_get",
+        "status": 403,
+        "expected": 403
+      }
+    ],
+    "regression_presign": [
+      {
+        "file": "raw.xlsx",
+        "presign_status": 200,
+        "put_attempted": false
+      },
+      {
+        "file": "cleaned.xlsx",
+        "presign_status": 200,
+        "put_attempted": false
+      },
+      {
+        "file": "review.xlsx",
+        "presign_status": 200,
+        "put_attempted": false
+      },
+      {
+        "file": "report.xlsx",
+        "presign_status": 200,
+        "put_attempted": false
+      },
+      {
+        "file": "report.md",
+        "presign_status": 200,
+        "put_attempted": false
+      },
+      {
+        "file": "report.zip",
+        "presign_status": 200,
+        "put_attempted": false
+      }
+    ],
+    "backend_contract_accepted": true,
+    "backend_bad_hash_blocked": true,
+    "fixture_quality_not_recomputed": true,
+    "cos_dns": "172.24.0.2",
+    "payload_files_matched": 124,
+    "objects_retained_for_audit": [
+      "market-research/mr-8e2082cafbb24b20a30b65848c37afb5/reports/report.xlsx",
+      "market-research/mr-8e2082cafbb24b20a30b65848c37afb5/reports/report.zip"
+    ],
+    "production_deployed": false
+  },
+  "negative": {
+    "passed": true,
+    "environment": "staging",
+    "job_id": "mr-d7033a3833ac4c7fb33bf0eb2ae30aae",
+    "real_expiry_wait": true,
+    "first_upload": 200,
+    "second_upload_helper_code": "ARTIFACT_UPLOAD_URL_EXPIRED",
+    "second_object_get": 404,
+    "first_object_sha256_matches": true,
+    "finalizer_exit": 1,
+    "completed_absent": true,
+    "worker_good_status": "completed",
+    "worker_wrong_hash_status": "failed",
+    "worker_missing_zip_status": "failed",
+    "worker_db": "in_memory_mock",
+    "paid_mcp_calls": 0,
+    "objects_retained_for_audit": [
+      "market-research/mr-d7033a3833ac4c7fb33bf0eb2ae30aae/reports/report.xlsx"
+    ],
+    "production_changed": false
+  },
+  "archive": {
+    "archive": "/home/leping/staging-acceptance/mpsr-boundary4-20260917-TcDSHp",
+    "files": 52,
+    "evidence_tar_sha256": "704522a5f88a000d373d1521e80e273ab6505ab328330f8b989aef1b1668bd56",
+    "existing_services_unchanged": 11,
+    "test_containers": [
+      {
+        "name": "mpsr-staging-boundary4-offline-20260917",
+        "id": "c8d0d82cfae2efe26e70d31594d4fe6784c2b236e8eb845dea911a6e57fd40e0",
+        "image_id": "sha256:7688db41f07861d75fd21e3c36300918f8187fbb5b5d614fda1fc5226b176392",
+        "started_at": "2026-09-17T07:04:22.10712475Z",
+        "exit_code": 1,
+        "network_mode": "none",
+        "ports": {}
+      },
+      {
+        "name": "mpsr-staging-boundary4-offline-20260917-v2",
+        "id": "6b7515c9f23fb8d40de9672d63cb5d18ade1c01f2912cdc953caeed24354c9fa",
+        "image_id": "sha256:7688db41f07861d75fd21e3c36300918f8187fbb5b5d614fda1fc5226b176392",
+        "started_at": "2026-09-17T07:09:18.872979319Z",
+        "exit_code": 0,
+        "network_mode": "none",
+        "ports": {}
+      },
+      {
+        "name": "mpsr-staging-boundary4-cos-20260917-v2",
+        "id": "a4ae52f5d061dafc8795711c9bc30fa8d1ac988a2b62d21b8c0ff0bdb33bff6f",
+        "image_id": "sha256:7688db41f07861d75fd21e3c36300918f8187fbb5b5d614fda1fc5226b176392",
+        "started_at": "2026-09-17T07:10:42.798072943Z",
+        "exit_code": 0,
+        "network_mode": "ai-amazon-agent-staging-20260901_edge",
+        "ports": {}
+      },
+      {
+        "name": "mpsr-staging-boundary4-negative-20260917-v2",
+        "id": "94f0829f64595a05ce94f9969073ac1bb34eada294a0144f6ab65a6f4a9cfe0e",
+        "image_id": "sha256:7688db41f07861d75fd21e3c36300918f8187fbb5b5d614fda1fc5226b176392",
+        "started_at": "2026-09-17T07:12:09.797597255Z",
+        "exit_code": 1,
+        "network_mode": "ai-amazon-agent-staging-20260901_edge",
+        "ports": {}
+      },
+      {
+        "name": "mpsr-staging-boundary4-negative-20260917-v3",
+        "id": "98193ebaba22690db8da0992a8d1a6a863cc53a2fe56968ef1bf2c987db1c8bc",
+        "image_id": "sha256:7688db41f07861d75fd21e3c36300918f8187fbb5b5d614fda1fc5226b176392",
+        "started_at": "2026-09-17T07:15:09.411218184Z",
+        "exit_code": 0,
+        "network_mode": "ai-amazon-agent-staging-20260901_edge",
+        "ports": {}
+      },
+      {
+        "name": "mpsr-staging-worker-diagnostic-20260917",
+        "id": "5f4f4718d7fab06de9adf28667396c7617452617d3cfd76120086ac4f3824e23",
+        "image_id": "sha256:7688db41f07861d75fd21e3c36300918f8187fbb5b5d614fda1fc5226b176392",
+        "started_at": "2026-09-17T07:13:55.103122205Z",
+        "exit_code": 0,
+        "network_mode": "ai-amazon-agent-staging-20260901_edge",
+        "ports": {}
+      }
+    ],
+    "candidate_code_sha256": {
+      "market_research_service.py": "49899d04ae82a179cf7b016a93fdb8fd8b995d10fef6d859b1b0af13e7d77060",
+      "market_product_selection_quality.py": "a34ef6c9c6cbf4208cedf2d1abb7b8ef69f1e4722fc7c932d0f324a6588974c9"
+    }
+  },
+  "cleanup": {
+    "removed_only_owned_exited_test_containers": [
+      "mpsr-staging-boundary4-offline-20260917",
+      "mpsr-staging-boundary4-offline-20260917-v2",
+      "mpsr-staging-boundary4-cos-20260917-v2",
+      "mpsr-staging-boundary4-negative-20260917-v2",
+      "mpsr-staging-boundary4-negative-20260917-v3",
+      "mpsr-staging-worker-diagnostic-20260917"
+    ],
+    "existing_services_unchanged": 11,
+    "candidate_image_retained": true,
+    "old_images_retained": true,
+    "archived_evidence_retained": true,
+    "cos_objects_retained": true
+  }
+}

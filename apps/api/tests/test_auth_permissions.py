@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
@@ -20,7 +20,11 @@ from app.services.email_auth import normalize_email, send_verification_code, ver
 
 class AuthAndPermissionTests(unittest.TestCase):
     def test_public_registration_route_is_removed(self):
-        paths = {route.path for route in api_router.routes}
+        # Included routers may be lazy wrappers in newer FastAPI versions.
+        # Verify the published paths without depending on private route objects.
+        app = FastAPI()
+        app.include_router(api_router)
+        paths = set(app.openapi()['paths'])
         self.assertNotIn('/auth/register', paths)
         self.assertIn('/auth/email-login', paths)
 

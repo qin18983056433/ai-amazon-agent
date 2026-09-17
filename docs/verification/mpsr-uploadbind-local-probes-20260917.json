@@ -1,0 +1,92 @@
+{
+  "kind": "isolated_control_flow_probes",
+  "network_used": false,
+  "full_hermes_validator_executed": false,
+  "downloaded_package_modified": false,
+  "results": [
+    {
+      "case": "control_success",
+      "exit": 0,
+      "exception": null,
+      "would_be_put_calls": 2,
+      "record_written": true,
+      "contract_satisfied": true
+    },
+    {
+      "case": "duplicate_target",
+      "exit": 0,
+      "exception": null,
+      "would_be_put_calls": 2,
+      "record_written": true,
+      "contract_satisfied": false
+    },
+    {
+      "case": "extra_target",
+      "exit": 0,
+      "exception": null,
+      "would_be_put_calls": 2,
+      "record_written": true,
+      "contract_satisfied": false
+    },
+    {
+      "case": "foreign_key_both_sources",
+      "exit": 0,
+      "exception": null,
+      "would_be_put_calls": 2,
+      "record_written": true,
+      "contract_satisfied": false
+    },
+    {
+      "case": "wrong_key_suffix_both_sources",
+      "exit": 0,
+      "exception": null,
+      "would_be_put_calls": 2,
+      "record_written": true,
+      "contract_satisfied": false
+    },
+    {
+      "case": "second_file_drift",
+      "exit": 2,
+      "exception": null,
+      "would_be_put_calls": 1,
+      "record_written": false,
+      "contract_satisfied": false
+    },
+    {
+      "case": "second_file_missing",
+      "exit": 2,
+      "exception": null,
+      "would_be_put_calls": 1,
+      "record_written": false,
+      "contract_satisfied": false
+    },
+    {
+      "case": "fresh_scratch_task_without_prior_artifacts",
+      "build_blocked": true,
+      "contract_satisfied": false
+    },
+    {
+      "case": "invalid_audit_keeps_stale_completed",
+      "exit": 1,
+      "exception": null,
+      "stale_completed_remains": true,
+      "contract_satisfied": false
+    },
+    {
+      "case": "null_record_keeps_stale_completed",
+      "exit": null,
+      "exception": "AttributeError",
+      "stale_completed_remains": true,
+      "contract_satisfied": false
+    },
+    {
+      "case": "control_audit_false_clears_stale_completed",
+      "exit": 1,
+      "exception": null,
+      "stale_completed_remains": false,
+      "contract_satisfied": true
+    }
+  ],
+  "passed": 2,
+  "failed": 9
+}

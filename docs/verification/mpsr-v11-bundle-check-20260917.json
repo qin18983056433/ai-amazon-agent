@@ -1,0 +1,103 @@
+{
+  "valid": false,
+  "contract_valid": true,
+  "manifest_checks": [
+    {
+      "file": "rebar stakes_选品市场准入分析.xlsx",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "rebar stakes_选品市场准入分析_Markdown报告.zip",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "response_completed.json",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "conclusion_registry.json",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "conclusion_registry_review.md",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "report_metric_rows.json",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "fact_evidence_index.json",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "conclusion_display_markdown.json",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "conclusion_display_segment_sheets.json",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "pipeline.log",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "report_quality_audit.json",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "validate_final_outputs.log",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "validate_response.log",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "test_conclusion_registry.log",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "test_report_quality.log",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "test_final_outputs.log",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "test_accept_review_check.log",
+      "manifest_hash_matches": true
+    },
+    {
+      "file": "test_offline_fix22.log",
+      "manifest_hash_matches": true
+    }
+  ],
+  "artifacts": [
+    {
+      "type": "xlsx",
+      "actual_size_bytes": 93262,
+      "actual_sha256": "a3738adbd1b347ca604e1d46e9b9ada90565ef52409b07e38fd91a9ade231cdd",
+      "declared_size_bytes": 89948,
+      "declared_sha256": "07426809b20c840523dc7734c0563b94165bebe4a06c2f22dbd1c605a9b92844",
+      "size_matches": false,
+      "sha256_matches": false
+    },
+    {
+      "type": "report_zip",
+      "actual_size_bytes": 40755,
+      "actual_sha256": "258a08f7cc65886a63fc196fac75ba0f1d93c602298ab69352e3f568607daf12",
+      "declared_size_bytes": 36434,
+      "declared_sha256": "de896d690bf496a192692560de0c2c2295da5984ab7e1493def138e5f16872e3",
+      "size_matches": false,
+      "sha256_matches": false
+    }
+  ],
+  "errors": [
+    "response artifact bytes mismatch: xlsx",
+    "response artifact bytes mismatch: report_zip"
+  ],
+  "remote_cos_verified": false
+}

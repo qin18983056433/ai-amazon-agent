@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import unittest
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.services.market_research_contract import MarketResearchContractError, validate_market_research_result
 from app.services.market_research_artifacts import cos_artifact
 from app.services.market_research_service import (
+    build_product_selection_prompt,
     _failure_stage,
     _job_failure_metadata,
     _structured_failure_metadata,
@@ -32,7 +35,56 @@ def final_result() -> dict:
     }
 
 
+def product_selection_quality_summary() -> dict:
+    path = Path(__file__).parent / 'fixtures' / 'mpsr_v11_response.json'
+    return json.loads(path.read_text(encoding='utf-8'))['summary']
+
+
 class MarketResearchResultContractTests(unittest.TestCase):
+    def test_product_selection_final_requires_report_quality_audit(self) -> None:
+        summary = product_selection_quality_summary()
+        del summary['report_quality_audit']
+        with self.assertRaisesRegex(RuntimeError, 'report_quality_audit'):
+            _validate_product_selection_result('generate_segment_report', {
+                'status': 'completed', 'stage': 'completed', 'summary': summary,
+                'artifacts': [{'type': 'xlsx'}, {'type': 'report_zip'}],
+            })
+
+    def test_product_selection_final_rejects_segment_order_mismatch(self) -> None:
+        summary = product_selection_quality_summary()
+        summary['report_quality_audit']['rendered_segment_order'].reverse()
+        with self.assertRaisesRegex(RuntimeError, '标准细分顺序'):
+            _validate_product_selection_result('generate_segment_report', {
+                'status': 'completed', 'stage': 'completed', 'summary': summary,
+                'artifacts': [{'type': 'xlsx'}, {'type': 'report_zip'}],
+            })
+
+    def test_product_selection_final_rejects_growth_basis_mismatch(self) -> None:
+        summary = product_selection_quality_summary()
+        summary['report_quality_audit']['row_math_mismatch_count'] = 1
+        with self.assertRaisesRegex(RuntimeError, 'row_math_mismatch_count'):
+            _validate_product_selection_result('generate_segment_report', {
+                'status': 'completed', 'stage': 'completed', 'summary': summary,
+                'artifacts': [{'type': 'xlsx'}, {'type': 'report_zip'}],
+            })
+
+    def test_product_selection_final_rejects_displayed_unverified_metric(self) -> None:
+        summary = product_selection_quality_summary()
+        summary['outlier_audit']['displayed_unverified_count'] = 1
+        with self.assertRaisesRegex(RuntimeError, '展示未验证指标'):
+            _validate_product_selection_result('generate_segment_report', {
+                'status': 'completed', 'stage': 'completed', 'summary': summary,
+                'artifacts': [{'type': 'xlsx'}, {'type': 'report_zip'}],
+            })
+
+    def test_product_selection_prompt_declares_report_quality_contract(self) -> None:
+        prompt = build_product_selection_prompt('mr-' + ('a' * 32), {
+            'product_name': 'rebar stakes', 'marketplace': 'US',
+        })
+        self.assertIn('final_report_quality_contract', prompt)
+        self.assertIn('low_base_threshold_usd', prompt)
+        self.assertIn('不得为了通过验收将 unverified_count 伪报为 0', prompt)
+
     def test_structured_hermes_failure_keeps_code_retryability_and_message(self) -> None:
         failure = _structured_failure_metadata({
             'status': 'failed',
@@ -93,16 +145,13 @@ class MarketResearchResultContractTests(unittest.TestCase):
     def test_product_selection_final_requires_xlsx_and_report_zip(self) -> None:
         _validate_product_selection_result('generate_segment_report', {
             'status': 'completed', 'stage': 'completed',
-            'summary': {
-                'outlier_audit': {'unverified_count': 0, 'conflict_count': 0},
-                'segment_order': ['J型 12寸以内'],
-            },
+            'summary': product_selection_quality_summary(),
             'artifacts': [{'type': 'xlsx'}, {'type': 'report_zip'}],
         })
         with self.assertRaisesRegex(RuntimeError, 'report_zip'):
             _validate_product_selection_result('generate_segment_report', {
                 'status': 'completed', 'stage': 'completed',
-                'summary': {'outlier_audit': {'unverified_count': 0, 'conflict_count': 0}},
+                'summary': product_selection_quality_summary(),
                 'artifacts': [{'type': 'xlsx'}, {'type': 'md'}],
             })
 
