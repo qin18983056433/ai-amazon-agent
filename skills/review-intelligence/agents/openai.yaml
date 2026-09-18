@@ -1,0 +1,8 @@
+interface:
+  display_name: "Amazon Review Intelligence"
+  short_description: "将多 ASIN 评论转为可追溯洞察数据表"
+  brand_color: "#0F766E"
+  default_prompt: "Use $review-intelligence to prepare these Amazon review files for evidence-linked analysis."
+policy:
+  allow_implicit_invocation: true
+

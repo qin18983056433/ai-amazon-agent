@@ -6,9 +6,8 @@ import ListingHistoryView from '../views/ListingHistoryView.vue'
 import LoginView from '../views/LoginView.vue'
 import WorkspaceView from '../views/WorkspaceView.vue'
 import DailyReportView from '../views/DailyReportView.vue'
+// ReviewInsightsView.vue 是当前 Skill 工作台；旧功能已移至 ReviewInsightsLegacyView.vue 停用。
 import ReviewInsightsView from '../views/ReviewInsightsView.vue'
-import TextToImageView from '../views/TextToImageView.vue'
-import TextToImageGalleryView from '../views/TextToImageGalleryView.vue'
 import AdminHistoryView from '../views/AdminHistoryView.vue'
 import AdminUserHistoryView from '../views/AdminUserHistoryView.vue'
 import AdminUsersView from '../views/AdminUsersView.vue'
@@ -23,8 +22,8 @@ const router = createRouter({
     { path: '/workspace', name: 'workspace', component: WorkspaceView },
     { path: '/workspace/daily-report', name: 'workspace-daily-report', component: DailyReportView },
     { path: '/workspace/review-insights', name: 'workspace-review-insights', component: ReviewInsightsView },
-    { path: '/workspace/text-to-image', name: 'workspace-text-to-image', component: TextToImageView },
-    { path: '/workspace/text-to-image/gallery', name: 'workspace-text-to-image-gallery', component: TextToImageGalleryView },
+    { path: '/workspace/text-to-image', name: 'workspace-text-to-image', component: () => import('../views/TextToImageView.vue') },
+    { path: '/workspace/text-to-image/gallery', name: 'workspace-text-to-image-gallery', component: () => import('../views/TextToImageGalleryView.vue') },
     { path: '/workspace/admin-history', name: 'workspace-admin-history', component: AdminHistoryView },
     { path: '/workspace/admin-history/folder/:folderId', name: 'workspace-admin-history-folder', component: AdminUserHistoryView, props: true },
     { path: '/workspace/admin-history/:username', name: 'workspace-admin-history-user', component: AdminUserHistoryView, props: true },

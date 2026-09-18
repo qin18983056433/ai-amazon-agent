@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "review-intelligence-skill"
+version = "0.1.0"
+description = "Evidence-linked Amazon review intelligence pipeline and Chinese report generators"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

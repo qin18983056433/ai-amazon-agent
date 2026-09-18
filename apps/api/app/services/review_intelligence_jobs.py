@@ -1,0 +1,5817 @@
+from __future__ import annotations
+
+import contextlib
+import difflib
+import html
+import json
+import csv
+import hashlib
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+try:  # Windows: cross-process lock on checkpoint files shared with the skill executor.
+    import msvcrt
+except ImportError:  # pragma: no cover - non-Windows
+    msvcrt = None  # type: ignore[assignment]
+
+from fastapi import UploadFile
+
+from app.core.config import get_settings
+from app.integrations.hermes_agent import get_alex_acquisition_run, parse_alex_acquisition_run, request_alex_question_plan, request_review_rescue, request_review_stage_supervision, start_alex_acquisition_run, stop_alex_acquisition_run
+from app.integrations.sellersprite_mcp import REVIEW_PAGE_SIZE, SellerSpriteMCP, extract_rows, extract_total, normalize_review_date, normalize_variant, normalize_sales_trend
+from app.integrations.xydc_mcp import XydcMCP, extract_category_context, extract_child_asins, extract_keyword_terms, provider_error_message, wrap_keyword_payload, wrap_product_payload
+from app.schemas.review_intelligence import ReviewJobOptions
+from app.services.review_intelligence.alex_auto_state import plan_state as _build_alex_plan_state
+from app.services.review_intelligence.alex_auto_state import prepare_restart as _prepare_alex_restart
+from app.services.review_intelligence.alex_auto_state import prepare_resume as _prepare_alex_resume
+from app.services.review_intelligence.alex_auto_state import public_state as _alex_state_public
+from app.services.review_intelligence.runtime_policy import queue_lane as _queue_lane
+from app.services.review_intelligence.runtime_policy import runtime_scheduling as _runtime_scheduling
+from app.services.review_agent_dispatcher import AgentTaskRequest, DispatchHandle, create_agent_dispatcher
+
+
+_DOWNLOADS = {
+    "report_xlsx": ("评论分析业务报告.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "raw_xlsx": ("评论原始数据.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "markdown": ("评论分析总结.md", "text/markdown; charset=utf-8"),
+    "json": ("评论分析结构化结果.json", "application/json"),
+    "qa_xlsx": ("Rufus与Alex需求洞察.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "hermes_diagnostic": ("Hermes故障诊断.json", "application/json"),
+    "hermes_patch_advice": ("Hermes补丁建议.md", "text/markdown; charset=utf-8"),
+}
+
+_QUEUE_THREAD: threading.Thread | None = None
+_QUEUE_START_LOCK = threading.Lock()
+_FILE_LOCKS: defaultdict[str, threading.RLock] = defaultdict(threading.RLock)
+_ALEX_AUTO_THREADS: dict[str, threading.Thread] = {}
+_ALEX_AUTO_LOCK = threading.Lock()
+_ALEX_AUTO_GATE = threading.Semaphore(1)
+
+
+class JobPausedError(RuntimeError):
+    """Control-flow signal for a user-requested checkpoint-safe pause."""
+
+
+class JobAbandonedError(RuntimeError):
+    """Control-flow signal for a user-requested permanent stop."""
+
+
+_SECRET_QUERY_VALUE = re.compile(
+    r"(?i)([?&](?:secret-key|mcp_token|access_token|api_key|token)=)[^&\s]+"
+)
+
+
+def _safe_error_message(error: object, limit: int = 3000) -> str:
+    """Keep operational errors useful without persisting URL credentials."""
+    text = _SECRET_QUERY_VALUE.sub(r"\1[REDACTED]", str(error))
+    return text[:limit]
+
+
+def _write_hermes_incident(
+    job_id: str,
+    *,
+    status: dict[str, Any],
+    options: ReviewJobOptions,
+    issues: list[str],
+    decision: dict[str, Any] | None,
+    reason: str,
+) -> None:
+    """Persist a redacted, non-executable defect record for developers."""
+    directory = _job_dir(job_id)
+    metrics = dict(status.get("metrics", {}))
+    safe_error = _safe_error_message(status.get("error") or reason, 1200)
+    diagnostic = {
+        "contract": "review-intelligence-hermes-incident-v1",
+        "job_id": job_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "status": str(status.get("status") or "failed"),
+        "failure_stage": str(metrics.get("failure_stage") or status.get("stage") or "unknown"),
+        "failure_class": str((decision or {}).get("failure_class") or "unclassified")[:80],
+        "suspected_component": str((decision or {}).get("suspected_component") or "待开发人员确认")[:160],
+        "error_summary": safe_error,
+        "issues": [_safe_error_message(item, 300) for item in issues[:20]],
+        "model_choice": options.model_choice,
+        "runtime": {
+            "batch_size": options.max_reviews_per_batch,
+            "concurrency": options.concurrency,
+            "rescue_attempts": int(metrics.get("hermes_rescue_attempts") or 0),
+            "safe_mode": bool(metrics.get("consolidation_safe_mode")),
+        },
+        "checkpoint_available": (directory / "skill-workspace" / "runs").is_dir(),
+        "review_cache_available": (directory / "mcp-stream").is_dir() or options.source_mode == "xlsx",
+        "hermes_decision": decision or {"action": "stop", "reason": reason},
+        "source_modified": False,
+    }
+    _write_json(directory / "Hermes故障诊断.json", diagnostic)
+    patch_summary = str((decision or {}).get("patch_summary") or "根据错误摘要检查对应组件的输入输出契约；不得直接在生产任务中热修改源码。")
+    reproduction = str((decision or {}).get("reproduction_hint") or "使用该任务保留的缓存与检查点，在隔离环境复现失败阶段。")
+    verification = str((decision or {}).get("verification_plan") or "增加针对该错误结构的回归测试；运行核心测试；使用缓存从断点验证，不重新调用 MCP。")
+    markdown = "\n".join([
+        "# Hermes 补丁建议（未执行）", "",
+        "> 本文件仅用于开发排查。Hermes 未修改源码、未切换模型、未跳过评论。", "",
+        f"- 任务编号：`{job_id}`",
+        f"- 失败阶段：`{diagnostic['failure_stage']}`",
+        f"- 错误分类：{diagnostic['failure_class']}",
+        f"- 疑似组件：{diagnostic['suspected_component']}",
+        f"- 脱敏错误摘要：{safe_error}", "",
+        "## 建议修改", "", patch_summary, "",
+        "## 复现线索", "", reproduction, "",
+        "## 验证清单", "", verification, "",
+        "## 权限边界", "",
+        "该建议不会自动应用。请由开发人员审查后在隔离分支修改，并在测试通过后人工发布。", "",
+    ])
+    (directory / "Hermes补丁建议.md").write_text(markdown, encoding="utf-8")
+    current = get_job(job_id) or status
+    downloads = dict(current.get("downloads", {}))
+    for kind in ("hermes_diagnostic", "hermes_patch_advice"):
+        downloads[kind] = f"/api/v1/review-intelligence/jobs/{job_id}/downloads/{kind}"
+    updated_metrics = dict(current.get("metrics", {}))
+    updated_metrics.update({
+        "hermes_incident_recorded": True,
+        "hermes_incident_files": ["Hermes故障诊断.json", "Hermes补丁建议.md"],
+    })
+    _update(job_id, downloads=downloads, metrics=updated_metrics)
+
+
+def _root() -> Path:
+    path = Path(get_settings().review_intelligence_workspace).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _job_dir(job_id: str) -> Path:
+    if not job_id or any(char not in "0123456789abcdef-" for char in job_id.lower()):
+        raise ValueError("非法任务编号")
+    return _root() / "jobs" / job_id
+
+
+def _mcp_cache_dir(options: ReviewJobOptions, asin: str) -> Path:
+    identity = {
+        "source": "sellersprite-review-v2",
+        "marketplace": options.marketplace,
+        "asin": asin.upper(),
+        "max_reviews": options.max_reviews_per_asin,
+    }
+    digest = hashlib.sha256(
+        json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return _root() / "mcp-cache" / digest
+
+
+def _reusable_mcp_cache(options: ReviewJobOptions, asin: str) -> Path | None:
+    """Find a complete raw-review cache independent of local time filtering."""
+    canonical = _mcp_cache_dir(options, asin)
+    candidates = [canonical]
+    cache_root = _root() / "mcp-cache"
+    if cache_root.is_dir():
+        candidates.extend(
+            path.parent for path in cache_root.glob("*/metadata.json")
+            if path.parent != canonical
+        )
+    ranked: list[tuple[float, Path]] = []
+    for cache in candidates:
+        metadata_path = cache / "metadata.json"
+        cached_csv = cache / "reviews.csv"
+        if not metadata_path.is_file() or not cached_csv.is_file():
+            continue
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            created_at = datetime.fromisoformat(str(metadata["created_at"]).replace("Z", "+00:00"))
+        except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
+            continue
+        if str(metadata.get("asin", "")).upper() != asin.upper():
+            continue
+        if str(metadata.get("marketplace", "")).upper() != options.marketplace.upper():
+            continue
+        age_hours = (datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)).total_seconds() / 3600
+        if age_hours > options.cache_ttl_hours:
+            continue
+        cached_rows = _csv_data_row_count(cached_csv)
+        if cached_rows == 0:
+            continue
+        checkpoint_path = cache / "stream" / "checkpoint.json"
+        checkpoint: dict[str, Any] = {}
+        if checkpoint_path.is_file():
+            try:
+                checkpoint = _read_json(checkpoint_path)
+            except (OSError, json.JSONDecodeError, TypeError):
+                continue
+            if checkpoint.get("completed") is not True or checkpoint.get("accepted_partial"):
+                continue
+        elif cached_rows < options.max_reviews_per_asin:
+            # A short cache without a completion checkpoint may be a paused crawl.
+            continue
+        total_available = checkpoint.get("total_available")
+        if isinstance(total_available, int) and _review_fetch_incomplete(
+            row_count=cached_rows, total_available=total_available,
+            limit=options.max_reviews_per_asin,
+        ):
+            continue
+        captured_limit = int(metadata.get("max_reviews") or 0)
+        if (
+            cached_rows < options.max_reviews_per_asin
+            and not isinstance(total_available, int)
+            and captured_limit < options.max_reviews_per_asin
+        ):
+            continue
+        ranked.append((created_at.timestamp(), cache))
+    return max(ranked, default=(0.0, None), key=lambda item: item[0])[1]
+
+
+def _sales_cache_dir(options: ReviewJobOptions, asin: str) -> Path:
+    # 缓存键不含 months：缓存原始 payload 全量，取值时再截断，不同月份参数共享同一份缓存
+    identity = {"source": "sales-trend-v1", "marketplace": options.marketplace, "asin": asin.upper()}
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
+    return _root() / "sales-cache" / digest
+
+
+def _xydc_cache_file(options: ReviewJobOptions, tool: str, identity: dict[str, Any]) -> Path:
+    cache_identity = {
+        "source": "xydc-v1", "tool": tool,
+        "marketplace": options.marketplace.upper(), **identity,
+    }
+    digest = hashlib.sha256(
+        json.dumps(cache_identity, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return _root() / "xydc-cache" / tool / f"{digest}.json"
+
+
+def _payload_has_meaningful_data(value: Any) -> bool:
+    if isinstance(value, list):
+        return any(_payload_has_meaningful_data(item) for item in value)
+    if isinstance(value, dict):
+        metadata = {"status", "code", "message", "cost_credits", "success"}
+        return any(
+            key not in metadata and _payload_has_meaningful_data(item)
+            for key, item in value.items()
+        )
+    return value not in (None, "", False)
+
+
+def _xydc_cached_call(
+    options: ReviewJobOptions, tool: str, identity: dict[str, Any], fetch: Any,
+) -> tuple[Any, bool]:
+    cache = _xydc_cache_file(options, tool, identity)
+    # 西柚数据为月度统计，缓存下限 30 天；refresh 模式才强制重调
+    if options.cache_mode == "prefer" and _fresh_cache(cache, max(options.cache_ttl_hours, _SALES_TREND_TTL_HOURS)):
+        stored = json.loads(cache.read_text(encoding="utf-8"))
+        payload = stored.get("payload")
+        if not provider_error_message(payload) and _payload_has_meaningful_data(payload):
+            return payload, True
+    payload = fetch()
+    if not provider_error_message(payload) and _payload_has_meaningful_data(payload):
+        _write_json(cache, {
+            "source": "西柚 MCP", "tool": tool, "identity": identity,
+            "created_at": datetime.now(timezone.utc).isoformat(), "payload": payload,
+        })
+    return payload, False
+
+
+def _fresh_cache(path: Path, ttl_hours: int) -> bool:
+    if not path.is_file():
+        return False
+    age_hours = (time.time() - path.stat().st_mtime) / 3600
+    return age_hours <= ttl_hours
+
+
+def _review_probe_fingerprint(row: dict[str, Any]) -> str:
+    review_id = next((str(row.get(key)).strip() for key in ("reviewId", "review_id", "id") if row.get(key)), "")
+    if review_id:
+        return f"id:{review_id}"
+    parts = [
+        str(next((row.get(key) for key in ("content", "reviewContent", "body") if row.get(key)), "")).strip().lower(),
+        str(next((row.get(key) for key in ("date", "reviewDate", "review_date", "createTime") if row.get(key)), "")).strip(),
+        str(next((row.get(key) for key in ("star", "rating", "score") if row.get(key) not in (None, "")), "")).strip(),
+    ]
+    return "row:" + hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
+
+
+def _classify_variant_review_samples(samples: dict[str, list[dict[str, Any]]]) -> tuple[str, dict[str, Any]]:
+    """Classify child endpoints conservatively as independent or parent-shared."""
+    populated = {asin: {_review_probe_fingerprint(row) for row in rows} for asin, rows in samples.items() if rows}
+    metrics: dict[str, Any] = {
+        "sampled_children": len(samples),
+        "populated_children": len(populated),
+        "sample_rows": sum(len(rows) for rows in samples.values()),
+    }
+    if len(populated) < 2:
+        return "parent_route", {**metrics, "reason": "insufficient_child_samples"}
+    sets = list(populated.values())
+    overlaps: list[float] = []
+    for left_index, left in enumerate(sets):
+        for right in sets[left_index + 1:]:
+            union = left | right
+            overlaps.append(len(left & right) / len(union) if union else 1.0)
+    total_rows = sum(len(values) for values in sets)
+    distinct_ratio = len(set().union(*sets)) / total_rows if total_rows else 0.0
+    max_overlap = max(overlaps, default=0.0)
+    metrics.update({"distinct_ratio": round(distinct_ratio, 4), "max_pair_overlap": round(max_overlap, 4)})
+    if max_overlap >= 0.5 or distinct_ratio <= 0.65:
+        return "parent_route", {**metrics, "reason": "shared_parent_review_pool"}
+    if max_overlap <= 0.05 and distinct_ratio >= 0.9:
+        return "child_direct", {**metrics, "reason": "independent_child_review_pools"}
+    return "parent_route", {**metrics, "reason": "ambiguous_probe_fallback"}
+
+
+def _variant_probe_cache_file(options: ReviewJobOptions, parent: str, children: list[str]) -> Path:
+    identity = {
+        "source": "sellersprite-variant-probe-v1", "marketplace": options.marketplace.upper(),
+        "parent": parent.upper(), "children": sorted(child.upper() for child in children),
+    }
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
+    return _root() / "variant-probe-cache" / f"{digest}.json"
+
+
+def _detect_variant_fetch_strategy(
+    job_id: str, options: ReviewJobOptions, client: SellerSpriteMCP,
+    parent: str, children: list[str],
+) -> tuple[str, dict[str, Any]]:
+    if len(children) <= 1:
+        return "child_direct", {"reason": "single_child", "sampled_children": len(children), "mcp_requests": 0}
+    cache = _variant_probe_cache_file(options, parent, children)
+    if options.cache_mode == "prefer" and _fresh_cache(cache, options.cache_ttl_hours):
+        stored = json.loads(cache.read_text(encoding="utf-8"))
+        return str(stored.get("strategy") or "parent_route"), {**stored.get("metrics", {}), "cache_hit": True, "mcp_requests": 0}
+    sampled_children = children[: min(3, len(children))]
+    samples: dict[str, list[dict[str, Any]]] = {}
+    request_start = client.request_count
+    probe_dir = _job_dir(job_id) / "mcp-probe" / parent.upper()
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    minimum_interval = 60.0 / options.mcp_requests_per_minute
+    last_request_at = 0.0
+    for child in sampled_children:
+        wait_seconds = minimum_interval - (time.monotonic() - last_request_at)
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+        payload = client.call_tool("review", {
+            "asin": child, "marketplace": options.marketplace,
+            "page": 1, "size": REVIEW_PAGE_SIZE,
+        })
+        last_request_at = time.monotonic()
+        samples[child.upper()] = extract_rows(payload)
+        _write_json(probe_dir / f"{child.upper()}.json", {"page": 1, "payload": payload})
+    strategy, metrics = _classify_variant_review_samples(samples)
+    metrics.update({"cache_hit": False, "mcp_requests": client.request_count - request_start})
+    _write_json(cache, {
+        "parent": parent.upper(), "children": children, "strategy": strategy,
+        "metrics": metrics, "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+    if strategy == "child_direct":
+        for child in sampled_children:
+            probe_path = probe_dir / f"{child.upper()}.json"
+            record = json.loads(probe_path.read_text(encoding="utf-8"))
+            payload = record["payload"]
+            rows = extract_rows(payload)
+            stream_dir = _job_dir(job_id) / "mcp-stream" / child.upper()
+            stream_dir.mkdir(parents=True, exist_ok=True)
+            (stream_dir / "reviews.ndjson").write_text(
+                json.dumps({"page": 1, "row_count": len(rows), "payload": payload}, ensure_ascii=False, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            _write_json(stream_dir / "checkpoint.json", {
+                "asin": child.upper(), "last_page": 1, "rows": len(rows),
+                "total_available": extract_total(payload), "completed": False,
+                "probe_seeded": True, "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+    return strategy, metrics
+
+
+def _restore_mcp_cache(job_id: str, options: ReviewJobOptions, asins: list[str] | None = None) -> list[dict[str, Any]]:
+    if options.cache_mode == "refresh":
+        return []
+    directory = _job_dir(job_id)
+    hits: list[dict[str, Any]] = []
+    for asin in asins or [options.product_asin, *options.competitor_asins]:
+        cache = _reusable_mcp_cache(options, asin)
+        if cache is None:
+            continue
+        metadata_path = cache / "metadata.json"
+        cached_csv = cache / "reviews.csv"
+        cached_rows = _csv_data_row_count(cached_csv)
+        cached_stream = cache / "stream"
+        cached_total: int | None = None
+        cached_checkpoint = cached_stream / "checkpoint.json"
+        if cached_checkpoint.is_file():
+            checkpoint = json.loads(cached_checkpoint.read_text(encoding="utf-8"))
+            if checkpoint.get("completed") is False:
+                continue
+            value = checkpoint.get("total_available")
+            if isinstance(value, int):
+                cached_total = value
+        cached_ndjson = cached_stream / "reviews.ndjson"
+        if cached_ndjson.is_file():
+            for line in cached_ndjson.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                payload = record.get("payload", record) if isinstance(record, dict) else record
+                value = extract_total(payload)
+                if value is not None:
+                    cached_total = value
+        if _review_fetch_incomplete(
+            row_count=cached_rows, total_available=cached_total,
+            limit=options.max_reviews_per_asin,
+        ):
+            continue
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        created_at = datetime.fromisoformat(str(metadata["created_at"]).replace("Z", "+00:00"))
+        age_hours = (datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)).total_seconds() / 3600
+        target_csv = directory / "inputs" / f"mcp-{asin.upper()}.csv"
+        if _csv_data_row_count(target_csv) > cached_rows:
+            continue
+        target_csv.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cached_csv, target_csv)
+        raw_target = directory / "mcp-raw"
+        for source in (cache / "raw").glob("*.json") if (cache / "raw").is_dir() else []:
+            raw_target.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, raw_target / source.name)
+        if cached_stream.is_dir():
+            stream_target = directory / "mcp-stream" / asin.upper()
+            stream_target.mkdir(parents=True, exist_ok=True)
+            for source in cached_stream.iterdir():
+                if source.is_file():
+                    shutil.copy2(source, stream_target / source.name)
+        hits.append({"asin": asin.upper(), "source_job_id": metadata.get("source_job_id"), "age_hours": round(age_hours, 2)})
+    if hits:
+        _write_json(directory / "cache-usage.json", {"cache_hits": hits, "new_mcp_requests": 0})
+    return hits
+
+
+def _publish_mcp_cache(job_id: str, options: ReviewJobOptions, asins: list[str] | None = None) -> None:
+    directory = _job_dir(job_id)
+    request_count_path = directory / "mcp-request-count.txt"
+    request_count = int(request_count_path.read_text(encoding="utf-8")) if request_count_path.is_file() else 0
+    for asin in asins or [options.product_asin, *options.competitor_asins]:
+        source_csv = directory / "inputs" / f"mcp-{asin.upper()}.csv"
+        checkpoint_path = directory / "mcp-stream" / asin.upper() / "checkpoint.json"
+        if checkpoint_path.is_file():
+            checkpoint = _read_json(checkpoint_path)
+            if checkpoint.get("accepted_partial"):
+                continue
+        if not source_csv.is_file() or _csv_data_row_count(source_csv) == 0:
+            continue
+        if _mcp_review_crawl_needs_repair(directory, [asin], options.max_reviews_per_asin):
+            continue
+        cache = _mcp_cache_dir(options, asin)
+        cache.mkdir(parents=True, exist_ok=True)
+        _copy_atomic(source_csv, cache / "reviews.csv")
+        raw_cache = cache / "raw"
+        for source in (directory / "mcp-raw").glob(f"{asin.upper()}*.json") if (directory / "mcp-raw").is_dir() else []:
+            raw_cache.mkdir(parents=True, exist_ok=True)
+            _copy_atomic(source, raw_cache / source.name)
+        stream_source = directory / "mcp-stream" / asin.upper()
+        if stream_source.is_dir():
+            stream_cache = cache / "stream"
+            stream_cache.mkdir(parents=True, exist_ok=True)
+            for source in stream_source.iterdir():
+                if source.is_file():
+                    _copy_atomic(source, stream_cache / source.name)
+        _write_json(cache / "metadata.json", {
+            "source": "SellerSprite MCP",
+            "source_job_id": job_id,
+            "asin": asin.upper(),
+            "marketplace": options.marketplace,
+            "time_window": options.time_window,
+            "start_date": options.start_date,
+            "end_date": options.end_date,
+            "max_reviews": options.max_reviews_per_asin,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "request_count_at_capture": request_count,
+            "confidence": "高",
+        })
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path, timeout: float = 5.0) -> Iterator[None]:
+    """Cross-process mutual exclusion, lock-file protocol shared with the
+    skill executor (review-intelligence/src/review_intelligence/files.py).
+    Windows os.replace fails while another process holds a read handle
+    (no FILE_SHARE_DELETE), so readers and writers must take the same lock."""
+    lock_path = path.parent / f".{path.name}.lock"
+    if msvcrt is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as lock:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    """Locked read of a JSON file that may be concurrently replaced by the
+    skill executor (checkpoint.json).  Retries JSONDecodeError/OSError."""
+    last_error: Exception | None = None
+    for attempt in range(6):
+        try:
+            with _file_lock(path):
+                value = json.loads(path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except (json.JSONDecodeError, OSError) as exc:
+            last_error = exc
+            time.sleep(min(0.05 * (2 ** attempt), 0.4))
+    raise last_error  # type: ignore[misc]
+
+
+def _write_json(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _FILE_LOCKS[str(path.resolve())]:
+        with _file_lock(path):
+            temporary = path.parent / f".{uuid.uuid4().hex[:12]}.tmp"
+            try:
+                temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+                _replace_with_retry(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+
+def _append_audit_event(job_id: str, event: str, details: dict[str, Any] | None = None) -> None:
+    """Append redacted scheduler activity without reviews or credentials."""
+    path = _job_dir(job_id) / "audit-events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "actor": "review-intelligence-scheduler",
+        "event": event,
+        "details": details or {},
+    }
+    with _FILE_LOCKS[str(path.resolve())]:
+        with _file_lock(path):
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def _copy_atomic(source: Path, target: Path) -> bool:
+    """Publish a shared-cache file without exposing a half-written target."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with _FILE_LOCKS[str(target.resolve())]:
+        temporary = target.parent / f".{uuid.uuid4().hex[:12]}.tmp"
+        try:
+            shutil.copy2(source, temporary)
+            _replace_with_retry(temporary, target)
+            return True
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _replace_with_retry(source: Path, target: Path, attempts: int = 6) -> None:
+    """Windows: os.replace fails with PermissionError while another process
+    (e.g. the skill executor) momentarily holds the target handle, so retry
+    with backoff instead of surfacing a spurious failure."""
+    last_error: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            source.replace(target)
+            return
+        except OSError as exc:
+            last_error = exc
+            time.sleep(min(0.05 * (2 ** attempt), 0.4))
+    raise last_error  # type: ignore[misc]
+
+
+def _update(job_id: str, **changes: Any) -> dict[str, Any]:
+    path = _job_dir(job_id) / "status.json"
+    with _FILE_LOCKS[str(path.resolve())]:
+        with _file_lock(path):
+            current = json.loads(path.read_text(encoding="utf-8"))
+            current.update(changes)
+            current["updated_at"] = datetime.now(timezone.utc).isoformat()
+            temporary = path.parent / f".{uuid.uuid4().hex[:12]}.tmp"
+            try:
+                temporary.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+                _replace_with_retry(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return current
+
+
+def _seconds_since(value: object) -> float:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - parsed).total_seconds())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _process_is_alive(pid: object) -> bool:
+    try:
+        process_id = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if process_id <= 0:
+        return False
+    if process_id == os.getpid():
+        return True
+    if os.name == "nt":
+        # Windows 上 os.kill(pid, 0) 不是探活：CPython 对任何 sig 都走
+        # TerminateProcess（sig=0 时退出码为 0），会把被探测的进程直接杀掉。
+        # 这曾导致 hermes lane 的 worker 刚登记就被本函数杀死
+        # （stale_failure=worker_process_exited）。改用句柄查询存活。
+        import ctypes
+        from ctypes import wintypes
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(process_query_limited_information, False, process_id)
+        if not handle:
+            # 打不开句柄：没有权限时按“存活”处理，避免误判把正常 worker 挤掉队列
+            return kernel32.GetLastError() == error_access_denied
+        try:
+            exit_code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(process_id, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _reconcile_stale_record(job_dir: Path, status: dict[str, Any], options: ReviewJobOptions) -> bool:
+    """Release a queue slot when the dispatcher or worker has disappeared."""
+    settings = get_settings()
+    state = str(status.get("status") or "")
+    stage = str(status.get("stage") or "")
+    age = _seconds_since(status.get("updated_at") or status.get("created_at"))
+    metrics = dict(status.get("metrics", {}))
+    reason = ""
+    if state == "queued" and stage == "dispatching_agent" and age > max(60, settings.review_intelligence_dispatch_stale_seconds):
+        reason = "agent_claim_timeout"
+    elif state in {"running", "pause_requested"}:
+        pid = metrics.get("worker_execution_pid")
+        if pid and not _process_is_alive(pid):
+            reason = "worker_process_exited"
+        elif age > max(600, settings.review_intelligence_worker_stale_seconds):
+            reason = "worker_heartbeat_timeout"
+    if not reason:
+        return False
+
+    restarts = int(metrics.get("automatic_restarts") or 0)
+    max_restarts = max(0, int(settings.review_intelligence_hermes_rescue_max_attempts))
+    can_requeue = bool(options.hermes_rescue and restarts < max_restarts and state != "pause_requested")
+    metrics.update({
+        "stale_failure": reason,
+        "automatic_restarts": restarts + (1 if can_requeue else 0),
+        "running_batches": 0,
+    })
+    try:
+        (job_dir / "queue-claim.lock").unlink(missing_ok=True)
+    except OSError:
+        pass
+    job_id = str(status["job_id"])
+    if state == "pause_requested":
+        _update(
+            job_id, status="paused", stage="paused", metrics=metrics, error=None,
+            message="任务已暂停，执行进程已停止，缓存与检查点已保留",
+        )
+        _append_audit_event(job_id, "pause_completed_after_worker_exit", {"reason": reason})
+    elif can_requeue:
+        _update(
+            job_id, status="queued", stage="queued", executor=None, execution_id=None,
+            metrics=metrics, error=None,
+            message="检测到执行器失联，已保留缓存与检查点并重新进入队列",
+        )
+        _append_audit_event(job_id, "automatic_requeue", {
+            "reason": reason, "attempt": restarts + 1, "model_choice": options.model_choice,
+        })
+    else:
+        _update(
+            job_id, status="failed", stage=reason, metrics=metrics,
+            message="执行器失联，自动恢复次数已用尽", error=reason,
+        )
+        _append_audit_event(job_id, "automatic_recovery_exhausted", {
+            "reason": reason, "attempts": restarts,
+        })
+    return True
+
+
+def _watch_agent_dispatch(job_id: str, handle: DispatchHandle) -> None:
+    return_code = handle.wait()
+    status = get_job(job_id)
+    if not status or status.get("status") in {"completed", "failed", "paused", "pause_requested", "abandoned"}:
+        return
+    metrics = status.get("metrics", {}) if isinstance(status.get("metrics"), dict) else {}
+    worker_started = bool(metrics.get("worker_execution_pid"))
+    if status.get("status") == "running" and worker_started:
+        return
+    if return_code != 0:
+        _update(job_id, status="failed", stage="agent_dispatch_failed", message=f"{handle.executor} 自动接管失败", error=f"{handle.executor}执行器退出码：{return_code}；详见任务目录 agent-dispatch.log")
+    elif status.get("status") == "running":
+        _update(job_id, status="failed", stage="agent_no_worker", message=f"{handle.executor} 已认领但未启动 Skill", error=f"{handle.executor}未登记工作进程；详见 agent-dispatch.log")
+    else:
+        _update(job_id, status="failed", stage="agent_no_claim", message=f"{handle.executor} 未接管任务", error=f"{handle.executor}执行器已结束，但任务没有进入处理流程；详见 agent-dispatch.log")
+
+
+def _dispatch_to_agent(job_id: str, executor_override: str | None = None) -> None:
+    settings = get_settings()
+    api_root = Path(__file__).resolve().parents[2]
+    job_root = _job_dir(job_id)
+    options = _job_options(job_root)
+    requested_executor = executor_override or (options.execution_owner if options else None) or settings.review_intelligence_executor
+    dispatcher = create_agent_dispatcher(requested_executor, settings)
+    dispatch_generation = str(uuid.uuid4())
+    request = AgentTaskRequest(
+        job_id=job_id,
+        dispatch_generation=dispatch_generation,
+        dispatch_python=Path(sys.executable),
+        worker_script=api_root / "scripts" / "process_review_job.py",
+        api_root=api_root,
+        skill_root=Path(settings.review_intelligence_skill_root).resolve(),
+        workspace_root=Path(settings.review_intelligence_workspace).resolve(),
+        log_path=job_root / "agent-dispatch.log",
+    )
+    current_metrics = (get_job(job_id) or {}).get("metrics", {})
+    _update(job_id, status="queued", stage="dispatching_agent", progress=1, executor=dispatcher.name, execution_id=dispatch_generation, metrics={**current_metrics, "dispatch_generation": dispatch_generation}, message=f"任务已自动投递给 {dispatcher.name}，等待接管", error=None)
+    try:
+        handle = dispatcher.dispatch(request)
+    except Exception as exc:
+        _update(
+            job_id, status="failed", stage="agent_dispatch_failed",
+            message=f"{dispatcher.name} 接管前校验失败", error=_safe_error_message(exc, 500),
+        )
+        raise
+    current_metrics = (get_job(job_id) or {}).get("metrics", {})
+    _update(job_id, metrics={**current_metrics, "agent_executor": handle.executor, "agent_execution_id": handle.execution_id})
+    threading.Thread(target=_watch_agent_dispatch, args=(job_id, handle), daemon=True).start()
+
+
+def _job_options(job_dir: Path) -> ReviewJobOptions | None:
+    try:
+        return ReviewJobOptions.model_validate_json((job_dir / "options.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _next_review_page(*, checkpoint_page: int, last_stream_page: int, row_count: int, total_available: int | None, limit: int) -> int:
+    """Resume an incomplete crawl from the last page that was actually persisted."""
+    if total_available is not None and row_count < min(total_available, limit):
+        return last_stream_page + 1
+    return max(checkpoint_page, last_stream_page) + 1
+
+
+def _review_fetch_incomplete(*, row_count: int, total_available: int | None, limit: int) -> bool:
+    return total_available is not None and row_count < min(total_available, limit)
+
+
+def _csv_data_row_count(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    with path.open("r", newline="", encoding="utf-8-sig") as stream:
+        reader = csv.reader(stream)
+        next(reader, None)
+        return sum(1 for row in reader if any(str(value).strip() for value in row))
+
+
+def _mcp_review_crawl_needs_repair(directory: Path, asins: list[str], limit: int) -> bool:
+    for asin in asins:
+        asin = asin.upper()
+        csv_rows = _csv_data_row_count(directory / "inputs" / f"mcp-{asin}.csv")
+        stream_path = directory / "mcp-stream" / asin / "reviews.ndjson"
+        checkpoint_path = directory / "mcp-stream" / asin / "checkpoint.json"
+        total_available: int | None = None
+        if stream_path.is_file():
+            for line in stream_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                payload = record.get("payload", record) if isinstance(record, dict) else record
+                page_total = extract_total(payload)
+                if page_total is not None:
+                    total_available = page_total
+        checkpoint = _read_json(checkpoint_path) if checkpoint_path.is_file() else {}
+        if checkpoint.get("accepted_partial"):
+            continue
+        if csv_rows == 0 or checkpoint.get("completed") is False:
+            return True
+        # 完整性判定：原始抓取完整（checkpoint.rows 已达平台总数）或落地 inputs 数据足够，二者满足其一即可。
+        # 用 checkpoint.rows 兼容"变体路由去重叠后父体 csv 行数合法少于平台总数"的场景：
+        # 若只用去重叠后的 csv 行数比对，每次断点续跑都会被误判为缓存不完整，
+        # 触发全量补抓与重建输入，导致已分析结果全量作废。
+        checkpoint_rows = checkpoint.get("rows")
+        raw_complete = (
+            checkpoint_rows is not None
+            and total_available is not None
+            and checkpoint_rows >= min(total_available, limit)
+        )
+        if raw_complete or not _review_fetch_incomplete(row_count=csv_rows, total_available=total_available, limit=limit):
+            continue
+        return True
+    return False
+
+
+def _load_persisted_queue_records(jobs_root: Path) -> list[tuple[Path, dict[str, Any], ReviewJobOptions]]:
+    records: list[tuple[Path, dict[str, Any], ReviewJobOptions]] = []
+    for job_dir in jobs_root.iterdir() if jobs_root.is_dir() else []:
+        status_path = job_dir / "status.json"
+        options = _job_options(job_dir)
+        if not status_path.is_file() or options is None:
+            continue
+        try:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        records.append((job_dir, status, options))
+    return records
+
+
+def _claim_persisted_job(job_dir: Path, *, stale_seconds: int = 60) -> bool:
+    claim_path = job_dir / "queue-claim.lock"
+    if claim_path.is_file() and time.time() - claim_path.stat().st_mtime > stale_seconds:
+        try:
+            claim_path.unlink()
+        except OSError:
+            return False
+    try:
+        descriptor = os.open(str(claim_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps({"pid": os.getpid(), "claimed_at": datetime.now(timezone.utc).isoformat()}))
+    return True
+
+
+def _queue_loop() -> None:
+    while True:
+        try:
+            settings = get_settings()
+            jobs_root = _root() / "jobs"
+            records = _load_persisted_queue_records(jobs_root)
+            reconciled = False
+            for record in records:
+                reconciled = _reconcile_stale_record(*record) or reconciled
+            if reconciled:
+                records = _load_persisted_queue_records(jobs_root)
+
+            active = [record for record in records if record[1].get("status") in {"running", "pause_requested"} or (record[1].get("status") == "queued" and record[1].get("stage") == "dispatching_agent")]
+            active_by_lane = {"local": 0, "deepseek": 0, "cloud": 0}
+            for _, _, options in active:
+                active_by_lane[_queue_lane(options)] += 1
+            pending = sorted(
+                (record for record in records if record[1].get("status") == "queued" and record[1].get("stage") == "queued"),
+                key=lambda record: str(record[1].get("created_at") or record[1].get("updated_at") or ""),
+            )
+            lane_positions = {"local": 0, "deepseek": 0, "cloud": 0}
+            for job_dir, status, options in pending:
+                lane = _queue_lane(options)
+                lane_positions[lane] += 1
+                metrics = dict(status.get("metrics", {}))
+                desired = {
+                    **metrics,
+                    "queue_position": lane_positions[lane],
+                    "queue_lane": lane,
+                    "queue_lane_limit": settings.review_intelligence_cloud_job_limit if lane == "cloud" else settings.review_intelligence_deepseek_job_limit if lane == "deepseek" else settings.review_intelligence_local_job_limit,
+                    "estimated_wait_minutes": round(max(0, lane_positions[lane] - 1) * settings.review_intelligence_average_job_minutes / max(1, settings.review_intelligence_cloud_job_limit if lane == "cloud" else settings.review_intelligence_deepseek_job_limit if lane == "deepseek" else settings.review_intelligence_local_job_limit)),
+                }
+                message = f"任务排队中：当前通道前方 {lane_positions[lane] - 1} 个任务"
+                if metrics.get("queue_position") != lane_positions[lane] or status.get("message") != message:
+                    _update(status["job_id"], metrics=desired, message=message)
+
+            total_limit = max(1, settings.review_intelligence_total_job_limit)
+            lane_limits = {
+                "local": max(1, settings.review_intelligence_local_job_limit),
+                "deepseek": max(1, settings.review_intelligence_deepseek_job_limit),
+                "cloud": max(1, settings.review_intelligence_cloud_job_limit),
+            }
+            for job_dir, status, options in pending:
+                lane = _queue_lane(options)
+                if len(active) >= total_limit or active_by_lane[lane] >= lane_limits[lane]:
+                    continue
+                if not _claim_persisted_job(job_dir):
+                    continue
+                job_id = str(status["job_id"])
+                try:
+                    executor = options.execution_owner or settings.review_intelligence_executor
+                    if executor == "direct":
+                        _update(job_id, status="running", stage="queue_started", progress=1, message="已离开队列，正在启动分析")
+                        directory = _job_dir(job_id)
+                        saved = [str(path) for path in sorted((directory / "inputs").glob("*")) if path.suffix.lower() in {".xlsx", ".csv"}]
+                        threading.Thread(target=_run_job, args=(job_id, options, saved), daemon=True).start()
+                    elif executor in {"local_skill_worker", "codex", "codex_cli", "hermes", "hermes_http"}:
+                        _dispatch_to_agent(job_id, executor)
+                    else:
+                        continue
+                    active.append((Path(), {"job_id": job_id}, options))
+                    active_by_lane[lane] += 1
+                    _append_audit_event(job_id, "queue_started", {
+                        "lane": lane, "executor": executor, "model_choice": options.model_choice,
+                    })
+                except Exception as exc:
+                    try:
+                        (job_dir / "queue-claim.lock").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    _update(job_id, status="failed", stage="queue_dispatch_failed", message="任务队列启动失败", error=_safe_error_message(exc, 1000))
+        except Exception:
+            # A queue scan must never terminate the scheduler thread. Per-job
+            # failures are surfaced through status.json by the dispatch branch.
+            pass
+        time.sleep(max(0.2, get_settings().review_intelligence_queue_poll_seconds))
+
+
+def ensure_review_queue() -> None:
+    global _QUEUE_THREAD
+    with _QUEUE_START_LOCK:
+        if _QUEUE_THREAD and _QUEUE_THREAD.is_alive():
+            return
+        _QUEUE_THREAD = threading.Thread(target=_queue_loop, name="review-intelligence-queue", daemon=True)
+        _QUEUE_THREAD.start()
+
+
+def get_job(job_id: str) -> dict[str, Any] | None:
+    ensure_review_queue()
+    try:
+        path = _job_dir(job_id) / "status.json"
+    except ValueError:
+        return None
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def cancel_queued_job(job_id: str) -> dict[str, Any]:
+    status = get_job(job_id)
+    if not status:
+        raise ValueError("任务不存在")
+    if status.get("status") != "queued" or status.get("stage") != "queued":
+        raise ValueError("仅能取消尚未开始执行的排队任务")
+    metrics = dict(status.get("metrics", {}))
+    metrics.pop("queue_position", None)
+    return _update(job_id, status="cancelled", stage="cancelled", progress=0, metrics=metrics, message="任务已取消排队", error=None)
+
+
+def _terminate_worker_process(status: dict[str, Any]) -> bool:
+    """Best-effort stop of the dedicated job worker and its child processes."""
+    try:
+        pid = int(status.get("metrics", {}).get("worker_execution_pid", 0))
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        if os.name == "nt":
+            completed = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=10, check=False,
+            )
+            return completed.returncode == 0
+        os.kill(pid, 15)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def abandon_job(job_id: str) -> dict[str, Any]:
+    """Permanently stop a job while retaining its files for audit/cache reuse."""
+    status = get_job(job_id)
+    if not status:
+        raise ValueError("任务不存在")
+    if status.get("status") in {"completed", "cancelled", "abandoned"}:
+        raise ValueError("当前任务已经结束，无需放弃")
+    metrics = dict(status.get("metrics", {}))
+    metrics.pop("queue_position", None)
+    metrics["abandoned_from_status"] = status.get("status", "")
+    metrics["abandoned_from_stage"] = status.get("stage", "")
+    metrics["running_batches"] = 0
+    active_process = status.get("status") in {"running", "pause_requested"}
+    _update(
+        job_id, status="abandoned", stage="abandoned", metrics=metrics,
+        message="任务已放弃，不再调度或执行；缓存与日志保留，但任务不可续跑", error=None,
+    )
+    process_stopped = _terminate_worker_process(status) if active_process else False
+    _write_json(_job_dir(job_id) / "abandonment.json", {
+        "job_id": job_id,
+        "abandoned_at": datetime.now(timezone.utc).isoformat(),
+        "previous_status": metrics["abandoned_from_status"],
+        "previous_stage": metrics["abandoned_from_stage"],
+        "worker_stop_requested": active_process,
+        "worker_process_stopped": process_stopped,
+    })
+    _stop_alex_auto(job_id, "abandoned", "主任务已放弃，Rufus/Alex自动采集不会继续")
+    return _update(job_id, metrics={**metrics, "worker_process_stopped": process_stopped})
+
+
+def pause_running_job(job_id: str) -> dict[str, Any]:
+    status = get_job(job_id)
+    if not status:
+        raise ValueError("任务不存在")
+    if status.get("status") != "running":
+        raise ValueError("仅能暂停正在执行的任务")
+    _stop_alex_auto(job_id, "paused", "主任务已暂停；Hermes当前问答将停止，断点已保留")
+    return _update(
+        job_id, status="pause_requested", stage="pause_requested",
+        message="正在安全暂停当前批次并保存断点", error=None,
+    )
+
+
+def _raise_if_pause_requested(job_id: str) -> None:
+    control_status = (get_job(job_id) or {}).get("status")
+    if control_status == "abandoned":
+        raise JobAbandonedError("任务已由用户放弃")
+    if control_status == "pause_requested":
+        raise JobPausedError("任务已由用户暂停")
+
+
+async def create_job(options: ReviewJobOptions, files: list[UploadFile], owner_id: int | None = None) -> dict[str, Any]:
+    if options.execution_owner == "hermes" and not options.hermes_rescue:
+        options = options.model_copy(update={"hermes_rescue": True})
+    if options.cache_ttl_hours < 720:
+        options = options.model_copy(update={"cache_ttl_hours": 720})
+    if options.source_mode in {"xlsx", "mixed"} and not files:
+        raise ValueError("XLSX模式至少需要上传一个文件")
+    if options.source_mode in {"mcp", "mixed"} and not get_settings().sellersprite_mcp_url and get_settings().review_intelligence_executor != "manual_codex":
+        raise ValueError("后端尚未配置SELLERSPRITE_MCP_URL")
+    if options.fetch_sales_trend and not get_settings().sellersprite_mcp_url:
+        raise ValueError("已勾选销量趋势，但后端尚未配置SELLERSPRITE_MCP_URL")
+    if options.model_choice.startswith("deepseek_") and not get_settings().deepseek_api_key:
+        raise ValueError("后端尚未配置DEEPSEEK_API_KEY")
+    if options.model_choice == "gpt_5_6_sol" and not get_settings().ephone_api_key:
+        raise ValueError("后端尚未配置EPHONE_API_KEY")
+    needs_xydc = options.fetch_product_detail or options.fetch_keyword_overview or options.fetch_keyword_detail or options.fetch_sales_trend or options.variant_mode == "separate_children"
+    if needs_xydc and not get_settings().xydc_mcp_url:
+        raise ValueError("后端尚未配置XYDC_MCP_URL")
+
+    job_id = str(uuid.uuid4())
+    directory = _job_dir(job_id)
+    inputs = directory / "inputs"
+    inputs.mkdir(parents=True, exist_ok=False)
+    saved: list[str] = []
+    for index, upload in enumerate(files):
+        suffix = Path(upload.filename or "").suffix.lower()
+        if suffix not in {".xlsx", ".csv"}:
+            raise ValueError("仅支持.xlsx或.csv评论文件")
+        target = inputs / f"{index + 1:02d}{suffix}"
+        with target.open("wb") as stream:
+            while chunk := await upload.read(1024 * 1024):
+                stream.write(chunk)
+        saved.append(str(target))
+
+    (directory / "options.json").write_text(options.model_dump_json(indent=2), encoding="utf-8")
+    status = {
+        "job_id": job_id, "status": "queued", "stage": "queued", "progress": 0,
+        "owner_id": owner_id,
+        "processed": 0, "total": 0, "message": "任务已进入文件队列", "error": None,
+        "summary": None, "downloads": {}, "metrics": {}, "executor": None, "execution_id": None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _write_json(directory / "status.json", status)
+    _append_audit_event(job_id, "job_queued", {
+        "model_choice": options.model_choice,
+        "execution_owner": options.execution_owner,
+        "source_mode": options.source_mode,
+    })
+    executor = options.execution_owner or get_settings().review_intelligence_executor
+    if executor not in {"direct", "local_skill_worker", "codex", "codex_cli", "hermes", "hermes_http"}:
+        status.update(stage="waiting_codex", message="数据已入箱，等待 Codex 接管并调用 Skill")
+        _write_json(directory / "status.json", status)
+    else:
+        ensure_review_queue()
+    return status
+
+
+def process_queued_job(job_id: str) -> None:
+    """Run one claimed job through the local Skill; the claim records its executor."""
+    directory = _job_dir(job_id)
+    status = get_job(job_id)
+    if not status:
+        raise ValueError("任务不存在")
+    if status["status"] not in {"queued", "failed"}:
+        raise ValueError(f"任务状态不可接管: {status['status']}")
+    options = ReviewJobOptions.model_validate_json((directory / "options.json").read_text(encoding="utf-8"))
+    if options.source_mode in {"mcp", "mixed"}:
+        requested = [options.product_asin, *options.competitor_asins]
+        missing = [asin for asin in requested if not (directory / "inputs" / f"mcp-{asin.upper()}.csv").is_file()]
+        cache_hits = _restore_mcp_cache(job_id, options) if missing else []
+        if cache_hits:
+            _update(job_id, metrics={"cache_hit": True, "cache_asins": len(cache_hits), "new_mcp_requests": 0})
+    saved = [str(path) for path in sorted((directory / "inputs").glob("*")) if path.suffix.lower() in {".xlsx", ".csv"}]
+    executor = str(status.get("executor") or "agent")
+    _update(job_id, status="running", stage="agent_claimed", progress=3, message=f"{executor} 已接管任务，正在调用 Review Intelligence Skill", error=None)
+    _run_job(job_id, options, saved)
+    _attempt_hermes_rescue(job_id, options, saved)
+    final_status = get_job(job_id)
+    if final_status and final_status.get("status") == "failed":
+        raise RuntimeError(final_status.get("error") or "评论分析任务失败")
+
+
+def claim_agent_job(
+    job_id: str, executor: str, dispatch_generation: str | None = None,
+    *, launch_worker: bool = True,
+) -> dict[str, Any]:
+    directory = _job_dir(job_id)
+    status = get_job(job_id)
+    if not status:
+        raise ValueError("任务不存在")
+    expected_generation = status.get("metrics", {}).get("dispatch_generation")
+    if expected_generation and dispatch_generation != expected_generation:
+        raise ValueError("该接管请求属于旧分发代次，已拒绝")
+    if status.get("status") not in {"queued", "failed"}:
+        raise ValueError(f"任务状态不可接管：{status.get('status')}")
+    claimed = _update(job_id, status="running", stage="agent_claimed", progress=max(3, int(status.get("progress", 0))), executor=executor, message=f"{executor} 已接管任务，正在调用 Review Intelligence Skill", error=None)
+    api_root = Path(__file__).resolve().parents[2]
+    if not launch_worker:
+        metrics = {**claimed.get("metrics", {}), "hermes_claimed": True, "worker_execution_pid": None}
+        _append_audit_event(job_id, "hermes_skill_claimed", {
+            "dispatch_generation": dispatch_generation,
+        })
+        return _update(
+            job_id, metrics=metrics,
+            message="Hermes 已认领任务，正在通过 Review Intelligence Skill 启动执行进程",
+        )
+    command = [sys.executable, str(api_root / "scripts" / "run_review_job_worker.py"), job_id]
+    creation_flags = 0
+    if os.name == "nt":
+        creation_flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    process = subprocess.Popen(
+        command,
+        cwd=api_root,
+        stdin=subprocess.DEVNULL,
+        stdout=(directory / "job-worker.log").open("a", encoding="utf-8"),
+        stderr=subprocess.STDOUT,
+        creationflags=creation_flags,
+        close_fds=True,
+    )
+    metrics = {**claimed.get("metrics", {}), "worker_execution_pid": process.pid}
+    return _update(job_id, metrics=metrics, message=f"{executor} 已接管任务，独立工作进程 {process.pid} 正在运行")
+
+
+def register_agent_execution(
+    job_id: str, *, executor: str, execution_id: str, worker_pid: int,
+    dispatch_generation: str,
+) -> dict[str, Any]:
+    status = get_job(job_id)
+    if not status:
+        raise ValueError("任务不存在")
+    expected_generation = status.get("metrics", {}).get("dispatch_generation")
+    if not expected_generation or dispatch_generation != expected_generation:
+        raise ValueError("该执行登记属于旧分发代次，已拒绝")
+    if status.get("status") != "running":
+        raise ValueError(f"任务状态不可登记执行器：{status.get('status')}/{status.get('stage')}")
+    if status.get("executor") != executor:
+        raise ValueError("执行器与任务认领记录不一致")
+    existing_pid = status.get("metrics", {}).get("worker_execution_pid")
+    if existing_pid not in {None, worker_pid}:
+        raise ValueError("任务已登记其他工作进程，拒绝重复执行")
+    metrics = {
+        **status.get("metrics", {}),
+        "worker_execution_pid": worker_pid,
+        "hermes_execution_id": execution_id,
+        "hermes_skill_started": True,
+    }
+    _append_audit_event(job_id, "hermes_skill_started", {
+        "execution_id": execution_id, "worker_pid": worker_pid,
+        "dispatch_generation": dispatch_generation,
+    })
+    return _update(
+        job_id, execution_id=execution_id, metrics=metrics,
+        message=f"Hermes 已启动 Review Intelligence Skill，独立工作进程 {worker_pid} 正在运行",
+    )
+
+
+def register_worker_runtime_pid(
+    job_id: str, *, executor: str, worker_pid: int, dispatch_generation: str,
+) -> dict[str, Any]:
+    """Replace the launcher PID with the interpreter PID reported by the worker itself."""
+    status = get_job(job_id)
+    if not status:
+        raise ValueError("任务不存在")
+    expected_generation = status.get("metrics", {}).get("dispatch_generation")
+    if not expected_generation or dispatch_generation != expected_generation:
+        raise ValueError("Worker运行登记属于旧分发代次，已拒绝")
+    if status.get("status") != "running" or status.get("executor") != executor:
+        raise ValueError("Worker运行登记与当前任务状态不一致")
+    metrics = dict(status.get("metrics", {}))
+    launcher_pid = metrics.get("worker_execution_pid")
+    metrics.update({
+        "worker_launcher_pid": launcher_pid,
+        "worker_execution_pid": worker_pid,
+        "worker_runtime_pid": worker_pid,
+    })
+    _append_audit_event(job_id, "worker_runtime_started", {
+        "executor": executor,
+        "launcher_pid": launcher_pid,
+        "worker_pid": worker_pid,
+        "dispatch_generation": dispatch_generation,
+    })
+    return _update(
+        job_id, execution_id=str(worker_pid), metrics=metrics,
+        message=f"{executor} 已接管任务，Skill 工作进程 {worker_pid} 正在运行",
+    )
+
+
+def run_claimed_job(job_id: str) -> None:
+    """Run an already claimed job in a process independent of API hot reload."""
+    directory = _job_dir(job_id)
+    status = get_job(job_id)
+    if not status or status.get("status") != "running":
+        raise ValueError("任务尚未被智能体认领")
+    options = ReviewJobOptions.model_validate_json((directory / "options.json").read_text(encoding="utf-8"))
+    saved = [str(path) for path in sorted((directory / "inputs").glob("*")) if path.suffix.lower() in {".xlsx", ".csv"}]
+    _run_job(job_id, options, saved)
+    _attempt_hermes_rescue(job_id, options, saved)
+    final_status = get_job(job_id)
+    if final_status and final_status.get("status") == "failed":
+        raise RuntimeError(final_status.get("error") or "评论分析任务失败")
+
+
+def _hermes_quality_issues(status: dict[str, Any], options: ReviewJobOptions, directory: Path) -> list[str]:
+    issues: list[str] = []
+    if status.get("status") == "failed":
+        issues.append(f"task_failed:{status.get('stage') or 'unknown'}")
+    metrics = status.get("metrics", {}) if isinstance(status.get("metrics"), dict) else {}
+    total_batches = int(metrics.get("total_batches") or 0)
+    incomplete_batches = int(metrics.get("failed_batches") or 0) + int(metrics.get("skipped_batches") or 0)
+    threshold = float(getattr(get_settings(), "review_intelligence_hermes_partial_threshold", 0.3))
+    if total_batches and incomplete_batches / total_batches > threshold:
+        issues.append(f"batch_incomplete_ratio:{incomplete_batches / total_batches:.3f}")
+    effective = int((status.get("summary") or {}).get("kpis", {}).get("effective_reviews") or 0)
+    if effective >= 20:
+        summary = status.get("summary") or {}
+        if not summary.get("top_pains"):
+            issues.append("empty_top_pains")
+        if not summary.get("top_scenes"):
+            issues.append("empty_top_scenes")
+    enrichment = directory / "enrichment"
+    if options.fetch_product_detail and not (enrichment / "商品数据.json").is_file():
+        issues.append("missing_product_enrichment")
+    if (options.fetch_keyword_overview or options.fetch_keyword_detail) and not (enrichment / "关键词数据.json").is_file():
+        issues.append("missing_keyword_enrichment")
+    if options.fetch_sales_trend and not (enrichment / "销量数据.json").is_file():
+        issues.append("missing_sales_enrichment")
+    return issues
+
+
+def _supervise_hermes_stage(
+    job_id: str, options: ReviewJobOptions, stage: str, facts: dict[str, Any],
+) -> dict[str, Any]:
+    """Run deterministic gates; optionally ask Hermes to review healthy stages."""
+    if options.execution_owner != "hermes":
+        return {"action": "continue", "reason": "local worker", "batch_size": None, "concurrency": None}
+    status = get_job(job_id) or {}
+    metrics = dict(status.get("metrics", {}))
+    history = list(metrics.get("hermes_stage_reviews") or [])
+    blockers: list[str] = []
+    if stage == "data_acquisition":
+        if int(facts.get("input_files") or 0) <= 0:
+            blockers.append("no_input_files")
+        if int(facts.get("degraded_asins") or 0) > 0:
+            blockers.append("degraded_asins")
+    elif stage == "cleaning_and_planning" and int(facts.get("selected_reviews") or 0) <= 0:
+        blockers.append("no_selected_reviews")
+    elif stage == "model_analysis":
+        if float(facts.get("coverage") or 0) < 1:
+            blockers.append("incomplete_coverage")
+        if int(facts.get("failed_batches") or 0) or int(facts.get("skipped_batches") or 0):
+            blockers.append("incomplete_batches")
+    elif stage == "aggregation" and not facts.get("label_mapping_present"):
+        blockers.append("missing_label_mapping")
+    elif stage == "report_generation":
+        for artifact in ("report_xlsx", "raw_xlsx", "markdown", "structured_json"):
+            if not facts.get(artifact):
+                blockers.append(f"missing_{artifact}")
+    elif stage == "final_quality_gate":
+        if float(facts.get("coverage") or 0) < 1:
+            blockers.append("incomplete_coverage")
+        if int(facts.get("incomplete_batches") or 0):
+            blockers.append("incomplete_batches")
+        if int(facts.get("download_count") or 0) < 3:
+            blockers.append("missing_downloads")
+        if not facts.get("has_summary"):
+            blockers.append("missing_summary")
+
+    supervision_enabled = bool(getattr(
+        get_settings(), "review_intelligence_hermes_stage_supervision_enabled", False,
+    ))
+    if not supervision_enabled:
+        decision = {
+            "action": "pause" if blockers else "continue",
+            "reason": "; ".join(blockers) if blockers else "deterministic quality gate passed",
+            "batch_size": None, "concurrency": None,
+        }
+        if blockers:
+            _update(
+                job_id, metrics={**metrics, "deterministic_stage_blockers": blockers},
+                message=f"{stage} 阶段确定性质量门禁未通过，任务已保留断点并暂停",
+            )
+            raise JobPausedError(f"确定性质量门禁暂停任务：{decision['reason']}")
+        return decision
+    try:
+        decision = request_review_stage_supervision({
+            "contract": "review-intelligence-hermes-stage-v1",
+            "job_id": job_id,
+            "stage": stage,
+            "model_choice": options.model_choice,
+            "runtime_limits": {
+                "batch_size": options.max_reviews_per_batch,
+                "concurrency": options.concurrency,
+            },
+            "technical_facts": facts,
+            "constraints": {
+                "no_review_text": True,
+                "no_credentials": True,
+                "no_source_changes": True,
+                "no_model_switch": True,
+                "no_skipping_reviews": True,
+            },
+        })
+    except Exception as exc:
+        history.append({"stage": stage, "action": "pause", "reason": _safe_error_message(exc, 300)})
+        _update(
+            job_id, metrics={**metrics, "hermes_stage_reviews": history[-30:]},
+            message=f"Hermes 在 {stage} 阶段不可用，任务已保留断点并暂停",
+        )
+        raise JobPausedError(f"Hermes 阶段监督失败：{_safe_error_message(exc, 300)}") from exc
+    requested_action = decision["action"]
+    if blockers:
+        decision["action"] = "pause"
+        decision["reason"] = "; ".join(blockers)
+    elif decision["action"] == "pause":
+        decision["action"] = "continue"
+        decision["reason"] = "确定性质量门禁确认阶段完整；忽略无指标依据的暂停建议"
+    entry = {
+        "stage": stage, "action": decision["action"], "reason": decision["reason"],
+        "requested_action": requested_action, "deterministic_blockers": blockers,
+        "batch_size": decision.get("batch_size"), "concurrency": decision.get("concurrency"),
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    history.append(entry)
+    _write_json(_job_dir(job_id) / "hermes-supervision" / f"{len(history):02d}-{stage}.json", entry)
+    _update(
+        job_id, metrics={**metrics, "hermes_stage_reviews": history[-30:], "hermes_last_stage": stage,
+                         "hermes_last_action": decision["action"]},
+        message=f"Hermes 已完成 {stage} 阶段检查：{decision['action']}",
+    )
+    if decision["action"] == "pause":
+        raise JobPausedError(f"Hermes 暂停任务：{decision['reason']}")
+    return decision
+
+
+def _attempt_hermes_rescue(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> bool:
+    settings = get_settings()
+    if not options.hermes_rescue or not getattr(settings, "review_intelligence_hermes_rescue_enabled", False):
+        return False
+    status = get_job(job_id)
+    if not status:
+        return False
+    directory = _job_dir(job_id)
+    issues = _hermes_quality_issues(status, options, directory)
+    if not issues:
+        return False
+    metrics = dict(status.get("metrics", {}))
+    attempts = int(metrics.get("hermes_rescue_attempts") or 0)
+    max_attempts = max(0, int(getattr(settings, "review_intelligence_hermes_rescue_max_attempts", 1)))
+    if attempts >= max_attempts:
+        _write_hermes_incident(
+            job_id, status=status, options=options, issues=issues, decision=None,
+            reason="Hermes 自动恢复次数已用尽，需要开发人员检查程序缺陷",
+        )
+        return False
+
+    previous_status = str(status.get("status") or "failed")
+    previous_stage = str(status.get("stage") or "failed")
+    _update(
+        job_id, status="running", stage="hermes_diagnosing", executor="hermes_supervisor",
+        metrics={**metrics, "hermes_rescue_attempts": attempts + 1, "hermes_quality_issues": issues},
+        message="质量门禁未通过，Hermes 正在诊断可恢复的运行问题", error=None,
+    )
+    try:
+        decision = request_review_rescue({
+            "contract": "review-intelligence-hermes-rescue-v1",
+            "task_status": previous_status,
+            "stage": previous_stage,
+            "issues": issues,
+            "error": str(status.get("error") or "")[:800],
+            "model_choice": options.model_choice,
+            "source_mode": options.source_mode,
+            "batch_size": options.max_reviews_per_batch,
+            "concurrency": options.concurrency,
+            "metrics": {
+                key: metrics.get(key) for key in (
+                    "total_batches", "completed_batches", "failed_batches", "skipped_batches",
+                    "completed_reviews", "failed_reviews", "skipped_reviews", "xydc_requests", "mcp_requests",
+                ) if key in metrics
+            },
+            "available_artifacts": {
+                "review_cache": (directory / "mcp-stream").is_dir() or options.source_mode == "xlsx",
+                "skill_checkpoint": (directory / "skill-workspace" / "runs").is_dir(),
+                "product_enrichment": (directory / "enrichment" / "商品数据.json").is_file(),
+                "keyword_enrichment": (directory / "enrichment" / "关键词数据.json").is_file(),
+                "sales_enrichment": (directory / "enrichment" / "销量数据.json").is_file(),
+            },
+        })
+    except Exception as exc:
+        rescue_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+        _update(
+            job_id, status=previous_status, stage=previous_stage,
+            metrics={**rescue_metrics, "hermes_rescue_error": _safe_error_message(exc, 500)},
+            message="Hermes 诊断失败，已保留原任务状态和缓存",
+            error=status.get("error"),
+        )
+        _write_hermes_incident(
+            job_id, status=get_job(job_id) or status, options=options, issues=issues,
+            decision=None, reason=f"Hermes 诊断调用失败：{_safe_error_message(exc, 500)}",
+        )
+        return False
+
+    _write_json(directory / "hermes-rescue.json", {
+        "contract": "review-intelligence-hermes-rescue-v1",
+        "issues": issues, "decision": decision,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+    rescue_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+    rescue_metrics.update({"hermes_action": decision["action"], "hermes_reason": decision["reason"]})
+    if decision["action"] == "stop":
+        _update(
+            job_id, status=previous_status, stage=previous_stage, metrics=rescue_metrics,
+            message="Hermes 判定需要人工处理，未自动重跑",
+            error=status.get("error"),
+        )
+        _write_hermes_incident(
+            job_id, status=get_job(job_id) or status, options=options,
+            issues=issues, decision=decision, reason=decision["reason"],
+        )
+        return False
+    aggregation_error = str(status.get("error") or "").lower()
+    aggregation_format_failure = (
+        str(metrics.get("failure_stage") or previous_stage) == "aggregation"
+        and any(token in aggregation_error for token in (
+            "invalid json", "parents must", "parent labels cannot", "mappings must",
+            "taxonomy contains generic", "mapping must", "non-empty array",
+        ))
+    )
+    if aggregation_format_failure:
+        rescue_metrics.update({
+            "consolidation_safe_mode": True,
+            "consolidation_concurrency": 1,
+            "consolidation_taxonomy_chunk": 30,
+            "consolidation_assignment_chunk": 10,
+        })
+    updated = options.model_copy(update={
+        "max_reviews_per_batch": max(1, min(options.max_reviews_per_batch, decision.get("batch_size") or options.max_reviews_per_batch)),
+        "concurrency": max(1, min(options.concurrency, decision.get("concurrency") or options.concurrency)),
+        "hermes_rescue": False,
+    })
+    (directory / "options.json").write_text(updated.model_dump_json(indent=2), encoding="utf-8")
+    try:
+        run_dir = _find_run_dir(directory / "skill-workspace")
+        rescue_metrics["resume_run_dir"] = str(run_dir)
+    except RuntimeError:
+        pass
+    _update(
+        job_id, status="running", stage="hermes_resuming", executor="hermes_supervisor",
+        metrics=rescue_metrics,
+        message=(
+            "Hermes 已启用归并安全模式（单并发、小分块），正在从分类断点继续"
+            if aggregation_format_failure else
+            f"Hermes 已选择 {decision['action']}，正在复用缓存与断点重新执行"
+        ),
+        error=None,
+    )
+    _append_audit_event(job_id, "hermes_recovery_started", {
+        "attempt": attempts + 1,
+        "action": decision["action"],
+        "model_choice": options.model_choice,
+        "batch_size": updated.max_reviews_per_batch,
+        "concurrency": updated.concurrency,
+        "aggregation_safe_mode": aggregation_format_failure,
+    })
+    _run_job(job_id, updated, saved_files)
+    final = get_job(job_id) or {}
+    final_metrics = dict(final.get("metrics", {}))
+    _update(job_id, metrics={**final_metrics, "hermes_rescue_completed": final.get("status") == "completed"})
+    if final.get("status") != "completed" and attempts + 1 < max_attempts:
+        retry_options = updated.model_copy(update={"hermes_rescue": True})
+        (directory / "options.json").write_text(retry_options.model_dump_json(indent=2), encoding="utf-8")
+        _append_audit_event(job_id, "hermes_recovery_retry", {
+            "next_attempt": attempts + 2, "model_choice": retry_options.model_choice,
+        })
+        return _attempt_hermes_rescue(job_id, retry_options, saved_files)
+    if final.get("status") != "completed":
+        _write_hermes_incident(
+            job_id, status=get_job(job_id) or final, options=updated,
+            issues=_hermes_quality_issues(final, updated, directory) or issues,
+            decision=decision, reason="Hermes 运行时恢复后任务仍未完成",
+        )
+    else:
+        _append_audit_event(job_id, "hermes_recovery_completed", {
+            "attempt": attempts + 1, "model_choice": updated.model_choice,
+        })
+    return final.get("status") == "completed"
+
+
+def retry_codex_dispatch(
+    job_id: str, model_choice: str | None = None,
+    execution_owner: str | None = None, hermes_rescue: bool | None = None,
+) -> dict[str, Any]:
+    status = get_job(job_id)
+    if not status:
+        raise ValueError("任务不存在")
+    if status.get("status") == "abandoned":
+        raise ValueError("任务已放弃，不可断点续跑")
+    failure_artifact = _job_dir(job_id) / "enrichment" / "标签归一映射.json.failure.json"
+    if (
+        str(status.get("metrics", {}).get("failure_stage") or status.get("stage") or "") == "aggregation"
+        and ("invalid JSON" in str(status.get("error") or "") or failure_artifact.is_file())
+    ):
+        metrics = dict(status.get("metrics", {}))
+        metrics.update({
+            "consolidation_safe_mode": True,
+            "consolidation_concurrency": 1,
+            "consolidation_taxonomy_chunk": 30,
+            "consolidation_assignment_chunk": 10,
+        })
+        status = _update(
+            job_id, metrics=metrics,
+            message="已为归并结构错误启用安全模式，准备从分类断点继续",
+        )
+    original_stage = str(status.get("stage", ""))
+    resume_stage = str(status.get("metrics", {}).get("failure_stage") or status.get("metrics", {}).get("pause_from_stage") or original_stage)
+    stage = str(status.get("stage", ""))
+    stale_dispatch = False
+    if stage in {"dispatching_codex", "dispatching_agent", "agent_claimed", "planning", "model", "aggregation", "reporting"}:
+        metrics = status.get("metrics", {}) or {}
+        worker_pid = metrics.get("worker_execution_pid")
+        if worker_pid:
+            stale_dispatch = not _process_is_alive(worker_pid)
+        elif status.get("status") == "queued" and stage in {"dispatching_codex", "dispatching_agent"}:
+            stale_dispatch = _seconds_since(status.get("updated_at")) > max(60, get_settings().review_intelligence_dispatch_stale_seconds)
+        elif status.get("status") == "running":
+            stale_dispatch = _seconds_since(status.get("updated_at")) > max(600, get_settings().review_intelligence_worker_stale_seconds)
+    failed_dispatch = status.get("status") == "failed" and (stage.startswith("codex_") or stage.startswith("agent_"))
+    resume_value = status.get("metrics", {}).get("resume_run_dir")
+    if status.get("status") in {"failed", "paused"} and not resume_value:
+        workspace = _job_dir(job_id) / "skill-workspace"
+        candidates = sorted((workspace / "runs").glob("*/checkpoint.json"), key=lambda item: item.stat().st_mtime, reverse=True)
+        if candidates:
+            candidate = candidates[0].parent
+            required = (candidate / "manifest.json", candidate / "batch-plan.jsonl", candidate / "raw-reviews.jsonl", candidate / "checkpoint.json")
+            if all(path.is_file() for path in required):
+                resume_value = str(candidate)
+                metrics = dict(status.get("metrics", {}))
+                metrics["resume_run_dir"] = resume_value
+                status = _update(job_id, metrics=metrics, message="已自动发现有效断点，可继续未完成阶段")
+    paused_analysis = status.get("status") == "paused" and isinstance(resume_value, str) and Path(resume_value).is_dir()
+    failed_analysis = status.get("status") == "failed" and isinstance(resume_value, str) and Path(resume_value).is_dir()
+    source_checkpoint = any((_job_dir(job_id) / "mcp-stream").glob("*/reviews.ndjson"))
+    resumable_source = status.get("status") in {"failed", "paused"} and source_checkpoint
+    enrichment_error = str(status.get("error") or "")
+    resumable_xydc = (
+        status.get("status") in {"failed", "paused"}
+        and resume_stage == "fetching_xydc"
+        and any(marker in enrichment_error for marker in (
+            "MCP返回空响应", "MCP返回的响应不是有效JSON", "MCP服务暂时不可用",
+            "MCP网络请求失败", "HTTP 429", "Expecting value",
+        ))
+    )
+    stalled_running = status.get("status") == "running" and stale_dispatch
+    if not failed_dispatch and not failed_analysis and not paused_analysis and not resumable_source and not resumable_xydc and not stale_dispatch and not stalled_running:
+        raise ValueError("当前任务没有可恢复的MCP或模型断点")
+    if status.get("status") == "paused" and _process_is_alive(status.get("metrics", {}).get("worker_execution_pid")):
+        raise ValueError("旧工作进程仍在运行，暂停完成前不可重复接管")
+    if model_choice is not None or execution_owner is not None or hermes_rescue is not None:
+        options_path = _job_dir(job_id) / "options.json"
+        options = ReviewJobOptions.model_validate_json(options_path.read_text(encoding="utf-8"))
+        changes: dict[str, Any] = {}
+        if model_choice is not None:
+            changes["model_choice"] = model_choice
+        if execution_owner is not None:
+            changes["execution_owner"] = execution_owner
+            changes["hermes_rescue"] = execution_owner == "hermes"
+        if hermes_rescue is not None:
+            changes["hermes_rescue"] = hermes_rescue
+        updated = options.model_copy(update=changes)
+        _write_json(options_path, updated.model_dump(mode="json"))
+        metrics = dict(status.get("metrics", {}))
+        if model_choice is not None:
+            metrics["resume_model_choice"] = model_choice
+            metrics["resume_model_changed"] = model_choice != options.model_choice
+        if execution_owner is not None:
+            metrics["resume_execution_owner"] = execution_owner
+        if hermes_rescue is not None:
+            metrics["resume_recovery_owner"] = "hermes" if hermes_rescue else "local_skill_worker"
+        owner = "Hermes" if updated.execution_owner == "hermes" else "本地 Skill Worker"
+        status = _update(job_id, metrics=metrics, message=f"断点续跑已选择 {owner} 接管")
+    if stalled_running:
+        metrics = dict(status.get("metrics", {}))
+        workspace = _job_dir(job_id) / "skill-workspace"
+        candidates = sorted((workspace / "runs").glob("*/checkpoint.json"), key=lambda item: item.stat().st_mtime, reverse=True)
+        if candidates:
+            run_dir = candidates[0].parent
+            required = (run_dir / "manifest.json", run_dir / "batch-plan.jsonl", run_dir / "raw-reviews.jsonl")
+            if all(path.is_file() for path in required):
+                metrics["resume_run_dir"] = str(run_dir)
+        _update(job_id, status="failed", stage="agent_stalled", metrics=metrics, message="检测到旧执行进程已退出，正在从断点安全恢复任务", error=None)
+    if failed_analysis and resume_stage == "model":
+        options = ReviewJobOptions.model_validate_json((_job_dir(job_id) / "options.json").read_text(encoding="utf-8"))
+        split_count = _split_failed_batches(Path(resume_value), options.max_reviews_per_batch)
+        if split_count:
+            metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+            metrics["split_failed_batches"] = split_count
+            _update(job_id, metrics=metrics, message=f"已将 {split_count} 个失败批次按每批 {options.max_reviews_per_batch} 条拆分，准备断点续跑", error=None)
+    options = ReviewJobOptions.model_validate_json((_job_dir(job_id) / "options.json").read_text(encoding="utf-8"))
+    # The selected owner is persisted above; let dispatch read the durable job
+    # configuration so restarts and tests follow the same source of truth.
+    _dispatch_to_agent(job_id)
+    return get_job(job_id) or status
+
+
+def _run(command: list[str], *, cwd: Path | None = None, env_overrides: dict[str, str] | None = None) -> str:
+    environment = {**os.environ, **(env_overrides or {})}
+    completed = subprocess.run(command, cwd=cwd, env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "命令执行失败").strip()
+        raise RuntimeError(detail[-3000:])
+    return completed.stdout
+
+
+def _run_label_consolidation_with_progress(
+    command: list[str], job_id: str, partial_path: Path, *, env_overrides: dict[str, str] | None = None,
+) -> None:
+    environment = {**os.environ, **(env_overrides or {})}
+    process = subprocess.Popen(
+        command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
+    )
+    last_completed = -1
+    while process.poll() is None:
+        control_status = (get_job(job_id) or {}).get("status")
+        if control_status in {"pause_requested", "abandoned"}:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            if control_status == "abandoned":
+                raise JobAbandonedError("任务已由用户放弃")
+            raise JobPausedError("任务已由用户暂停")
+        completed = 0
+        if partial_path.is_file():
+            try:
+                partial = json.loads(partial_path.read_text(encoding="utf-8"))
+                completed = len(partial.get("completed_types", []))
+            except (OSError, json.JSONDecodeError, TypeError):
+                completed = 0
+        if completed != last_completed:
+            _update(
+                job_id, stage="aggregation", progress=min(87, 82 + completed),
+                message=f"模型正在全局归并细标签并校验完整性：已完成 {completed} / 5 类",
+            )
+            last_completed = completed
+        time.sleep(1)
+    stdout, stderr = process.communicate()
+    if process.returncode != 0:
+        raise RuntimeError((stderr or stdout or "标签归并执行失败").strip()[-3000:])
+
+
+def _run_model_with_progress(command: list[str], job_id: str, run_dir: Path, total_reviews: int, *, env_overrides: dict[str, str] | None = None) -> None:
+    batch_sizes = {
+        row["batch_id"]: int(row.get("review_count", 0))
+        for row in (
+            json.loads(line) for line in (run_dir / "batch-plan.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()
+        )
+    }
+    environment = {**os.environ, **(env_overrides or {})}
+    log_dir = run_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stdout_log = log_dir / "execute-local.stdout.log"
+    stderr_log = log_dir / "execute-local.stderr.log"
+    # Redirect child stdout/stderr to files instead of PIPE. Reading a PIPE only
+    # after the child exits deadlocks once the OS pipe buffer fills (e.g. a long
+    # traceback from a failed batch), which froze workers indefinitely.
+    with open(stdout_log, "w", encoding="utf-8", errors="replace") as stdout_file, \
+         open(stderr_log, "w", encoding="utf-8", errors="replace") as stderr_file:
+        process = subprocess.Popen(command, env=environment, stdout=stdout_file, stderr=stderr_file)
+        last_state: tuple[int, int, int] | None = None
+        while process.poll() is None:
+            current_status = get_job(job_id) or {}
+            if current_status.get("status") in {"pause_requested", "abandoned"}:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                checkpoint_path = run_dir / "checkpoint.json"
+                if checkpoint_path.is_file():
+                    checkpoint = _read_json(checkpoint_path)
+                    for state in checkpoint.get("batches", {}).values():
+                        if isinstance(state, dict) and state.get("status") == "running":
+                            state.update({"status": "pending", "attempts": 0, "error": None})
+                    checkpoint["status"] = "abandoned" if current_status.get("status") == "abandoned" else "paused"
+                    _write_json(checkpoint_path, checkpoint)
+                if current_status.get("status") == "abandoned":
+                    raise JobAbandonedError("任务已由用户放弃")
+                raise JobPausedError("任务已由用户暂停")
+            checkpoint_path = run_dir / "checkpoint.json"
+            if checkpoint_path.is_file():
+                checkpoint = _read_json(checkpoint_path)
+                completed_ids = [
+                    batch_id for batch_id, state in checkpoint.get("batches", {}).items()
+                    if isinstance(state, dict) and state.get("status") == "completed"
+                ]
+                failed_ids = [batch_id for batch_id, state in checkpoint.get("batches", {}).items() if isinstance(state, dict) and state.get("status") == "failed"]
+                running_ids = [batch_id for batch_id, state in checkpoint.get("batches", {}).items() if isinstance(state, dict) and state.get("status") == "running"]
+                processed = sum(batch_sizes.get(batch_id, 0) for batch_id in completed_ids)
+                state_signature = (processed, len(running_ids), len(failed_ids))
+                if state_signature != last_state:
+                    progress = 38 + round(40 * processed / total_reviews) if total_reviews else 38
+                    current_metrics = (get_job(job_id) or {}).get("metrics", {})
+                    _update(job_id, processed=processed, total=total_reviews, progress=min(77, progress), metrics={**current_metrics, "completed_batches": len(completed_ids), "running_batches": len(running_ids), "failed_batches": len(failed_ids), "total_batches": len(batch_sizes)}, message=f"模型已完成 {processed} / {total_reviews} 条评论（成功 {len(completed_ids)}，运行 {len(running_ids)}，待重试/失败 {len(failed_ids)}，共 {len(batch_sizes)} 批）")
+                    last_state = state_signature
+            time.sleep(1)
+        process.wait()
+    if process.returncode != 0:
+        stderr_text = stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.is_file() else ""
+        stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.is_file() else ""
+        raise RuntimeError((stderr_text or stdout_text or "本地模型执行失败").strip()[-3000:])
+
+
+def _is_model_circuit_breaker_error(error: Exception | str) -> bool:
+    text = str(error).lower().replace(" ", "")
+    return '"circuit_breaker_triggered":true' in text or "consecutive_batch_failures" in text
+
+
+def _has_model_protocol_failure(run_dir: Path) -> bool:
+    """Return true when shrinking a batch cannot fix the recorded failure."""
+    checkpoint_path = run_dir / "checkpoint.json"
+    if not checkpoint_path.is_file():
+        return False
+    try:
+        checkpoint = _read_json(checkpoint_path)
+    except (OSError, json.JSONDecodeError):
+        return False
+    return any(
+        isinstance(state, dict)
+        and state.get("status") == "failed"
+        and "ProviderProtocolError" in str(state.get("error") or "")
+        for state in checkpoint.get("batches", {}).values()
+    )
+
+
+def _find_run_dir(workspace: Path) -> Path:
+    candidates = sorted((workspace / "runs").glob("*/manifest.json"), key=lambda item: item.stat().st_mtime, reverse=True)
+    if not candidates:
+        raise RuntimeError("Skill未生成运行清单")
+    return candidates[0].parent
+
+
+def _completed_reviews(run_dir: Path) -> int:
+    checkpoint_path = run_dir / "checkpoint.json"
+    plan_path = run_dir / "batch-plan.jsonl"
+    if not checkpoint_path.is_file() or not plan_path.is_file():
+        return 0
+    checkpoint = _read_json(checkpoint_path)
+    sizes = {row["batch_id"]: int(row.get("review_count", 0)) for row in (json.loads(line) for line in plan_path.read_text(encoding="utf-8").splitlines() if line.strip())}
+    return sum(sizes.get(batch_id, 0) for batch_id, state in checkpoint.get("batches", {}).items() if isinstance(state, dict) and state.get("status") == "completed")
+
+
+def _completed_batch_model_counts(run_dir: Path) -> dict[str, int]:
+    """Count reviews by the model that actually produced each accepted batch."""
+    checkpoint_path = run_dir / "checkpoint.json"
+    plan_path = run_dir / "batch-plan.jsonl"
+    if not checkpoint_path.is_file() or not plan_path.is_file():
+        return {}
+    checkpoint = _read_json(checkpoint_path)
+    sizes = {
+        row["batch_id"]: int(row.get("review_count", 0))
+        for row in (
+            json.loads(line) for line in plan_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+    }
+    counts: dict[str, int] = defaultdict(int)
+    for batch_id, state in checkpoint.get("batches", {}).items():
+        if not isinstance(state, dict) or state.get("status") != "completed":
+            continue
+        output_path = Path(str(state.get("output_file") or run_dir / "batches" / f"{batch_id}.json"))
+        if not output_path.is_file():
+            continue
+        try:
+            output = json.loads(output_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        provider = str(output.get("provider") or "未记录")
+        counts[provider] += sizes.get(batch_id, len(output.get("reviews", [])))
+    return dict(sorted(counts.items()))
+
+
+def _batch_execution_summary(run_dir: Path) -> dict[str, int]:
+    checkpoint_path = run_dir / "checkpoint.json"
+    plan_path = run_dir / "batch-plan.jsonl"
+    if not checkpoint_path.is_file() or not plan_path.is_file():
+        return {"total_batches": 0, "completed_batches": 0, "failed_batches": 0, "pending_batches": 0, "skipped_batches": 0, "completed_reviews": 0, "failed_reviews": 0, "pending_reviews": 0, "skipped_reviews": 0}
+    checkpoint = _read_json(checkpoint_path)
+    sizes = {row["batch_id"]: int(row.get("review_count", 0)) for row in (json.loads(line) for line in plan_path.read_text(encoding="utf-8").splitlines() if line.strip())}
+    states = checkpoint.get("batches", {})
+    counts = {"completed": 0, "failed": 0, "pending": 0, "skipped": 0}
+    reviews = {"completed": 0, "failed": 0, "pending": 0, "skipped": 0}
+    for batch_id, size in sizes.items():
+        state = states.get(batch_id, {}) if isinstance(states, dict) else {}
+        status = str(state.get("status") or "pending") if isinstance(state, dict) else "pending"
+        bucket = status if status in counts else "pending"
+        counts[bucket] += 1
+        reviews[bucket] += size
+    return {
+        "total_batches": len(sizes), "completed_batches": counts["completed"],
+        "failed_batches": counts["failed"], "pending_batches": counts["pending"],
+        "skipped_batches": counts["skipped"], "completed_reviews": reviews["completed"],
+        "failed_reviews": reviews["failed"], "pending_reviews": reviews["pending"],
+        "skipped_reviews": reviews["skipped"],
+    }
+
+
+def _model_output_token_limits(run_dir: Path, model_choice: str) -> tuple[int, int]:
+    plan_path = run_dir / "batch-plan.jsonl"
+    if not plan_path.is_file():
+        if model_choice.startswith("deepseek_"):
+            return 32000, 64000
+        if model_choice == "local_qwen":
+            return 32000, 48000
+        return 20000, 32000
+    largest = max((int(json.loads(line).get("review_count", 0)) for line in plan_path.read_text(encoding="utf-8").splitlines() if line.strip()), default=25)
+    # Extraction uses non-thinking mode. Start with a bounded budget and only
+    # increase it after a genuine truncation; never expose this tuning to users.
+    if model_choice.startswith("deepseek_"):
+        return max(32000, min(48000, 8000 + largest * 600)), 64000
+    if model_choice == "local_qwen":
+        return max(32000, min(40000, 12000 + largest * 800)), 48000
+    return max(20000, min(24000, 8000 + largest * 800)), 32000
+
+
+def _reset_run_for_model_switch(run_dir: Path, model_id: str, model_version: str, prompt_version: str) -> bool:
+    manifest_path = run_dir / "manifest.json"
+    checkpoint_path = run_dir / "checkpoint.json"
+    if not manifest_path.is_file() or not checkpoint_path.is_file():
+        return False
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    identity = manifest.get("analysis_identity", {})
+    if (
+        identity.get("model_id") == model_id
+        and identity.get("model_version") == model_version
+        and identity.get("prompt_version") == prompt_version
+    ):
+        return False
+    checkpoint = _read_json(checkpoint_path)
+    if (
+        identity.get("model_id") == model_id
+        and identity.get("model_version") == model_version
+        and identity.get("prompt_version") == "extract-v4"
+        and prompt_version == "extract-v5"
+    ):
+        # extract-v5 changes only the model-facing review identifier. Accepted
+        # v4 outputs already contain the same internal semantic contract, so
+        # preserve them and use short refs for any remaining batches.
+        identity["prompt_version"] = prompt_version
+        manifest["analysis_identity"] = identity
+        checkpoint["execution_version_key"] = ":".join([
+            str(manifest.get("schema_version") or "unconfigured"),
+            str(manifest.get("planner_version") or "unconfigured"),
+            model_id, model_version, prompt_version,
+        ])
+        checkpoint["provider"] = {"model_id": model_id, "model_version": model_version}
+        _write_json(checkpoint_path, checkpoint)
+        _write_json(manifest_path, manifest)
+        return False
+    batches_root = (run_dir / "batches").resolve()
+    for state in checkpoint.get("batches", {}).values():
+        if not isinstance(state, dict):
+            continue
+        output_value = state.get("output_file")
+        if output_value:
+            output = Path(str(output_value)).resolve()
+            if output.is_file() and batches_root in output.parents:
+                output.unlink()
+        state.clear()
+        state.update({"status": "planned", "attempts": 0})
+    checkpoint.pop("execution_version_key", None)
+    checkpoint.pop("provider", None)
+    checkpoint.pop("finished_at", None)
+    checkpoint["status"] = "planned"
+    identity.update({"model_id": model_id, "model_version": model_version, "prompt_version": prompt_version})
+    manifest["analysis_identity"] = identity
+    manifest["status"] = "planned"
+    _write_json(checkpoint_path, checkpoint)
+    _write_json(manifest_path, manifest)
+    return True
+
+
+def _split_failed_batches(run_dir: Path, target_size: int) -> int:
+    """Split only failed batches while preserving completed batch outputs."""
+    plan_path = run_dir / "batch-plan.jsonl"
+    checkpoint_path = run_dir / "checkpoint.json"
+    if target_size < 1 or not plan_path.is_file() or not checkpoint_path.is_file():
+        return 0
+    rows = [json.loads(line) for line in plan_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    checkpoint = _read_json(checkpoint_path)
+    states = checkpoint.setdefault("batches", {})
+    changed = 0
+    replacement: list[dict[str, Any]] = []
+    for row in rows:
+        batch_id = str(row.get("batch_id", ""))
+        state = states.get(batch_id, {})
+        hashes = list(row.get("review_hashes", []))
+        if (
+            not isinstance(state, dict)
+            or state.get("status") != "failed"
+            or len(hashes) <= 1
+            or len(batch_id) > 100
+        ):
+            # Deeply nested part-NN splits produce batch ids that exceed the
+            # Windows path limit when written to batches/ or model-errors/.
+            # Keep such batches unsplit: protocol violations are handled by the
+            # provider repair retry instead of endless bisection.
+            replacement.append(row)
+            continue
+        chunk_size = target_size if len(hashes) > target_size else max(5, (len(hashes) + 1) // 2)
+        states.pop(batch_id, None)
+        estimated = int(row.get("estimated_input_tokens", 0))
+        for index, offset in enumerate(range(0, len(hashes), chunk_size), start=1):
+            chunk = hashes[offset:offset + chunk_size]
+            child = dict(row)
+            child["batch_id"] = f"{batch_id}-part-{index:02d}"
+            child["review_hashes"] = chunk
+            child["review_count"] = len(chunk)
+            child["estimated_input_tokens"] = round(estimated * len(chunk) / len(hashes)) if hashes else 0
+            child["status"] = "planned"
+            replacement.append(child)
+        changed += 1
+    if not changed:
+        return 0
+    temporary = plan_path.with_suffix(".jsonl.tmp")
+    temporary.write_text("".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in replacement), encoding="utf-8")
+    temporary.replace(plan_path)
+    checkpoint["status"] = "running"
+    _write_json(checkpoint_path, checkpoint)
+    manifest_path = run_dir / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["batch_count"] = len(replacement)
+        manifest["max_reviews_per_batch"] = target_size
+        _write_json(manifest_path, manifest)
+    return changed
+
+
+def _rechunk_unfinished_batches(run_dir: Path, target_size: int) -> int:
+    """Rechunk pending/failed batches while preserving every completed output."""
+    plan_path = run_dir / "batch-plan.jsonl"
+    checkpoint_path = run_dir / "checkpoint.json"
+    if target_size < 1 or not plan_path.is_file() or not checkpoint_path.is_file():
+        return 0
+    rows = [json.loads(line) for line in plan_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    checkpoint = _read_json(checkpoint_path)
+    states = checkpoint.setdefault("batches", {})
+    replacement: list[dict[str, Any]] = []
+    changed = 0
+    for row in rows:
+        batch_id = str(row.get("batch_id", ""))
+        state = states.get(batch_id, {}) if isinstance(states, dict) else {}
+        hashes = list(row.get("review_hashes", []))
+        if isinstance(state, dict) and state.get("status") == "completed":
+            replacement.append(row)
+            continue
+        if len(hashes) <= target_size:
+            replacement.append(row)
+            if isinstance(state, dict):
+                state.update({"status": "pending", "attempts": 0, "error": None})
+            continue
+        states.pop(batch_id, None)
+        estimated = int(row.get("estimated_input_tokens", 0) or 0)
+        for index, offset in enumerate(range(0, len(hashes), target_size), start=1):
+            chunk = hashes[offset:offset + target_size]
+            child_id = f"{batch_id}-resume-{index:02d}"
+            replacement.append({
+                **row,
+                "batch_id": child_id,
+                "review_hashes": chunk,
+                "review_count": len(chunk),
+                "estimated_input_tokens": max(1, round(estimated * len(chunk) / len(hashes))),
+            })
+            states[child_id] = {"status": "planned", "attempts": 0}
+        changed += 1
+    if not changed:
+        return 0
+    temporary = plan_path.with_suffix(".jsonl.tmp")
+    temporary.write_text("".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in replacement), encoding="utf-8")
+    temporary.replace(plan_path)
+    checkpoint["status"] = "planned"
+    checkpoint.pop("finished_at", None)
+    _write_json(checkpoint_path, checkpoint)
+    manifest_path = run_dir / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["batch_count"] = len(replacement)
+        manifest["max_reviews_per_batch"] = target_size
+        manifest["status"] = "planned"
+        _write_json(manifest_path, manifest)
+    return changed
+
+
+def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
+    aggregates = payload.get("aggregates", [])
+    raw = payload.get("原始评论", [])
+    model_state = payload.get("模型执行状态") or {}
+    effective = int(model_state.get("completed_reviews") or sum(1 for row in raw if row.get("selected_for_analysis")))
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in aggregates:
+        item_type = str(row.get("type") or "")
+        canonical_en = str(row.get("canonical_en") or "").strip()
+        canonical_zh = str(row.get("canonical_zh") or "").strip()
+        # The English parent label is the stable identity; translations may vary
+        # between ASINs without creating a second overall Top entry.
+        key = (item_type, canonical_en.casefold() if canonical_en else f"zh:{canonical_zh.casefold()}")
+        current = grouped.setdefault(key, {
+            "type": item_type, "canonical_en": canonical_en,
+            "canonical_zh": canonical_zh, "mention_count": 0, "zh_votes": {},
+        })
+        mentions = int(row.get("mention_count") or 0)
+        current["mention_count"] += mentions
+        if canonical_zh:
+            current["zh_votes"][canonical_zh] = current["zh_votes"].get(canonical_zh, 0) + mentions
+    for row in grouped.values():
+        if row["zh_votes"]:
+            row["canonical_zh"] = sorted(row["zh_votes"], key=lambda name: (-row["zh_votes"][name], name))[0]
+        del row["zh_votes"]
+        row["mention_rate"] = row["mention_count"] / effective if effective else 0
+    pains = sorted((x for x in grouped.values() if x.get("type") == "pain_point"), key=lambda x: x.get("mention_count", 0), reverse=True)
+    scenes = sorted((x for x in grouped.values() if x.get("type") == "scenario"), key=lambda x: x.get("mention_count", 0), reverse=True)
+    comparisons = sorted(
+        (x for x in payload.get("comparison", []) if x.get("comparison_eligible") is True),
+        key=lambda x: (float(x.get("comparison_score") or 0), abs(float(x.get("difference") or 0))),
+        reverse=True,
+    )
+    item = lambda x: {"name": x.get("canonical_zh") or x.get("canonical_en") or "未命名", "count": x.get("mention_count", 0), "rate": x.get("mention_rate", 0)}
+    return {
+        "kpis": {"raw_reviews": len(raw), "effective_reviews": effective, "core_scenes": len(scenes), "priority_pains": len([x for x in pains if (x.get("mention_rate") or 0) >= 0.05])},
+        "top_pains": [item(x) for x in pains[:5]],
+        "top_scenes": [item(x) for x in scenes[:5]],
+        "core_differences": [{
+            "name": x.get("canonical_zh") or x.get("canonical_en") or "未命名",
+            "type_zh": x.get("type_zh") or "",
+            "difference": x.get("difference", 0), "direction": x.get("direction", ""),
+            "product_rate": x.get("product_rate", 0), "competitor_rate": x.get("competitor_average_rate", 0),
+            "product_mentions": x.get("product_mentions", 0), "product_review_total": x.get("product_review_total", 0),
+            "competitor_mentions": x.get("competitor_mentions", 0), "competitor_review_total": x.get("competitor_review_total", 0),
+        } for x in comparisons[:5]],
+        "conclusions": [f"高频痛点：{x.get('canonical_zh') or x.get('canonical_en')}（{x.get('mention_count', 0)}次）" for x in pains[:3]],
+    }
+
+
+def _write_markdown(path: Path, summary: dict[str, Any], options: ReviewJobOptions, payload: dict[str, Any]) -> None:
+    kpis = summary["kpis"]
+    funnel = payload.get("评论漏斗", {})
+    aggregates = payload.get("aggregates", [])
+    by_type = lambda kind: sorted((x for x in aggregates if x.get("type") == kind), key=lambda x: x.get("mention_count", 0), reverse=True)
+    type_names = {"pain_point": "核心痛点", "selling_point": "核心卖点", "unmet_need": "未满足需求", "scenario": "使用场景", "persona": "人群线索"}
+    lines = [
+        "# 亚马逊评论分析经营汇报", "",
+        "## 一、执行摘要", "",
+        f"- 产品 ASIN：{options.product_asin}",
+        f"- 竞品 ASIN：{'、'.join(options.competitor_asins) or '无'}",
+        f"- 原始评论：{kpis['raw_reviews']} 条；去重后：{funnel.get('deduplicated_reviews', kpis['effective_reviews'])} 条；实际分析：{funnel.get('analyzed_reviews', kpis['effective_reviews'])} 条。",
+        f"- 标签方法：评论级本地模型提取细标签，再由本地模型进行全局母标签归并；全部结论保留原评论证据索引。",
+        f"- 外部数据：西柚关键词 {len(payload.get('关键词', []))} 条，商品详情 {len(payload.get('商品', []))} 个。", "",
+        "## 二、评论处理漏斗", "",
+        "| 阶段 | 数量 |", "|---|---:|",
+        f"| 原始输入 | {funnel.get('source_rows', kpis['raw_reviews'])} |",
+        f"| 有效评论 | {funnel.get('valid_reviews', 0)} |",
+        f"| 时间范围内 | {funnel.get('in_time_window', 0)} |",
+        f"| 去重后 | {funnel.get('deduplicated_reviews', 0)} |",
+        f"| 实际分析 | {funnel.get('analyzed_reviews', kpis['effective_reviews'])} |", "",
+    ]
+    for kind, title in type_names.items():
+        rows = by_type(kind)[:10]
+        lines += [f"## 三、{title}" if kind == "pain_point" else f"## {title}", ""]
+        if not rows:
+            lines += ["本次评论中没有形成可靠结论。", ""]
+            continue
+        lines += ["| 母标签 | 唯一提及数 | 提及率 | 置信度 | 主要细标签表达 |", "|---|---:|---:|---|---|"]
+        for row in rows:
+            fine = "、".join(x.get("fine_label_zh", "") for x in row.get("fine_labels", [])[:6] if x.get("fine_label_zh"))
+            lines.append(f"| {row.get('canonical_zh') or row.get('canonical_en')} | {row.get('mention_count', 0)} | {float(row.get('mention_rate', 0)):.1%} | {row.get('confidence', '')} | {fine} |")
+        lines.append("")
+    lines += ["## 四、产品与竞品关键差异", "", "| 标签 | 产品提及率 | 竞品提及率 | 差异 | 方向 |", "|---|---:|---:|---:|---|"]
+    for row in sorted(payload.get("comparison", []), key=lambda x: abs(x.get("difference", 0) or 0), reverse=True)[:12]:
+        lines.append(f"| {row.get('canonical_zh') or row.get('canonical_en')} | {float(row.get('product_rate', 0)):.1%} | {float(row.get('competitor_average_rate', 0)):.1%} | {float(row.get('difference', 0)):+.1%} | {row.get('direction', '')} |")
+    lines += ["", "## 五、搜索与商品数据", ""]
+    for product in payload.get("商品", []):
+        lines.append(f"- {product.get('ASIN')}：{product.get('标题', '')}；价格 {product.get('价格', '')} {product.get('货币', '')}；评分 {product.get('评分', '')}；评论数 {product.get('评论数', '')}。")
+    top_keywords = sorted(payload.get("关键词", []), key=lambda x: x.get("周搜索量") or 0, reverse=True)[:15]
+    if top_keywords:
+        lines += ["", "高流量关键词：" + "、".join(f"{x.get('核心搜索词')}（{x.get('周搜索量') or 0}）" for x in top_keywords) + "。"]
+    lines += [
+        "", "## 六、运营建议", "",
+        "- 优先处理高频痛点母标签，并回到工作簿的“证据索引”核对原文，再决定产品或页面修改。",
+        "- 将高频卖点与真实商品参数交叉验证后，用于主图、五点描述和 A+ 内容；评论证据不能替代产品参数证明。",
+        "- 场景与人群只使用评论明确表达；空白表示评论没有证据，不进行常识推断。",
+        "- 关键词数据用于搜索机会判断，评论数据用于用户需求判断，两类数据不互相替代。", "",
+        "## 七、置信度与文件说明", "",
+        "- 高：至少 3 条不同评论支持；中（待确认）：2 条；低（风险提示）：1 条，禁止直接作为自动决策依据。",
+        "- 《评论分析业务报告.xlsx》：完整统计、图表、产品/竞品对比、单 ASIN 分析和证据索引。",
+        "- 《评论原始数据.xlsx》：全部原始评论、去重及是否进入分析的状态。",
+        "- 《评论分析结构化结果.json》：机器可读的完整分析结果。", "",
+    ]
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _write_raw_review_payload(path: Path, result_payload: dict[str, Any], saved_files: list[str]) -> None:
+    selected_rows = result_payload.get("原始评论", [])
+    selected_by_source = {
+        (str(row.get("source_file") or ""), int(row.get("source_row") or 0)): row
+        for row in selected_rows
+    }
+    all_rows: list[dict[str, Any]] = []
+    status_index = result_payload.get("处理状态索引", {})
+    csv_files = [Path(filename) for filename in saved_files if Path(filename).suffix.lower() == ".csv"]
+    for filename in csv_files:
+        with filename.open("r", newline="", encoding="utf-8-sig") as stream:
+            for source_row, row in enumerate(csv.DictReader(stream), start=2):
+                selected = selected_by_source.get((filename.name, source_row))
+                if selected:
+                    selected["processing_status"] = "已进入语义分析"
+                    selected["stable_evidence_id"] = selected.get("source_review_id") or f"{selected.get('asin')}:{selected.get('content_hash')}"
+                    all_rows.append(selected)
+                    continue
+                pick = lambda *keys: next((row.get(key) for key in keys if row.get(key) not in (None, "")), "")
+                content = str(pick("内容", "评论内容", "content"))
+                content_digest = hashlib.sha256(content.strip().encode("utf-8")).hexdigest() if content.strip() else ""
+                status = status_index.get(f"{filename.name}:{source_row}", {})
+                asin = pick("ASIN", "asin")
+                all_rows.append({
+                    "asin": asin,
+                    "source": pick("来源", "source") or "file",
+                    "source_review_id": pick("评论ID", "review_id", "id"),
+                    "variant_label": pick("型号", "变体", "variant"),
+                    "rating": pick("星级", "rating", "star"),
+                    "review_title": pick("标题", "title"),
+                    "review_content": content,
+                    "review_date": pick("评论时间", "评论日期", "date"),
+                    "content_hash": status.get("content_hash") or content_digest,
+                    "stable_evidence_id": status.get("stable_evidence_id") or (f"{asin}:{content_digest}" if content_digest else ""),
+                    "source_file": filename.name,
+                    "source_row": source_row,
+                    "selected_for_analysis": False,
+                    "selection_reason": status.get("status_code") or "not_selected",
+                    "processing_status": status.get("status_zh") or "未进入语义分析：原因待核验",
+                    "original_occurrence_count": 1,
+                })
+    if not csv_files:
+        all_rows = selected_rows
+    _write_json(path, {
+        "原始评论": all_rows,
+        "评论子体归属": result_payload.get("评论子体归属", []),
+    })
+
+
+def _route_variant_review_inputs(
+    job_id: str,
+    skill: Path,
+    python: str,
+    parent_asins: list[str],
+    saved_files: list[str],
+) -> list[str]:
+    """Turn parent review files into mutually exclusive child-ASIN inputs."""
+    directory = _job_dir(job_id)
+    relation_path = directory / "enrichment" / "ASIN关系.json"
+    product_path = directory / "enrichment" / "商品数据.json"
+    if not relation_path.is_file() or not product_path.is_file():
+        raise RuntimeError("子体分别分析缺少ASIN关系或商品详情，无法可靠分配评论")
+    parent_inputs = {
+        asin.upper(): directory / "inputs" / f"mcp-{asin.upper()}.csv"
+        for asin in parent_asins
+    }
+    missing = [asin for asin, filename in parent_inputs.items() if not filename.is_file()]
+    if missing:
+        raise RuntimeError("子体分别分析缺少父体评论缓存：" + "、".join(missing))
+    output = directory / "enrichment" / "子体归属数据.json"
+    command = [
+        python, str(skill / "scripts" / "route_variant_reviews.py"),
+        "--relations", str(relation_path), "--products", str(product_path),
+        "--output-dir", str(directory / "inputs"), "--output", str(output),
+    ]
+    for asin, filename in parent_inputs.items():
+        command += ["--parent-input", f"{asin}={filename}"]
+    _run(command)
+    routed = json.loads(output.read_text(encoding="utf-8"))
+    output_files = [str(Path(value)) for value in routed.get("输出文件", []) if Path(value).is_file()]
+    if not output_files:
+        raise RuntimeError("父体评论中没有可唯一归属到子ASIN的评论；已保存归属审计数据")
+    parent_names = {filename.name.lower() for filename in parent_inputs.values()}
+    preserved = [value for value in saved_files if Path(value).name.lower() not in parent_names]
+    counts = {
+        str(row.get("归属状态") or "unknown"): 0
+        for row in routed.get("评论子体归属", [])
+    }
+    for row in routed.get("评论子体归属", []):
+        status = str(row.get("归属状态") or "unknown")
+        counts[status] = counts.get(status, 0) + 1
+    metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+    _update(
+        job_id,
+        metrics={**metrics, "variant_routing": counts, "variant_child_inputs": len(output_files)},
+        message=f"子体评论归属完成：生成 {len(output_files)} 个独立子ASIN评论集",
+    )
+    return list(dict.fromkeys([*preserved, *output_files]))
+
+
+def _append_direct_variant_audit(job_id: str, direct_groups: dict[str, list[str]]) -> None:
+    """Record directly fetched child reviews in the same auditable routing artifact."""
+    if not direct_groups:
+        return
+    directory = _job_dir(job_id)
+    output = directory / "enrichment" / "子体归属数据.json"
+    payload = json.loads(output.read_text(encoding="utf-8")) if output.is_file() else {
+        "子体分类概览": [], "评论子体归属": [], "输出文件": [],
+    }
+    overview = payload.setdefault("子体分类概览", [])
+    assignments = payload.setdefault("评论子体归属", [])
+    output_files = payload.setdefault("输出文件", [])
+    for parent, children in direct_groups.items():
+        for child in children:
+            filename = directory / "inputs" / f"mcp-{child.upper()}.csv"
+            if not filename.is_file():
+                continue
+            rows: list[dict[str, Any]] = []
+            with filename.open("r", newline="", encoding="utf-8-sig") as stream:
+                rows = list(csv.DictReader(stream))
+            overview.append({
+                "父体ASIN": parent.upper(), "子ASIN": child.upper(),
+                "商品标题": "", "识别规格": {}, "归属评论数": len(rows),
+                "获取策略": "子ASIN接口独立评论池",
+            })
+            for source_row, row in enumerate(rows, start=2):
+                assignments.append({
+                    "父体ASIN": parent.upper(), "原始行号": source_row,
+                    "评论ID": row.get("评论ID", ""), "原始型号": row.get("型号", ""),
+                    "归属子ASIN": child.upper(), "归属状态": "direct",
+                    "归属原因": "探测确认该子ASIN接口返回独立评论池",
+                })
+            output_files.append(str(filename))
+    payload["输出文件"] = list(dict.fromkeys(output_files))
+    _write_json(output, payload)
+
+
+def _normalize_variant_catalog_artifact(
+    job_id: str, skill: Path, python: str, *, endpoint: str = "", model_id: str = "",
+    transport: str = "ollama", api_key_env: str = "", env_overrides: dict[str, str] | None = None,
+    timeout_seconds: float = 90,
+) -> None:
+    directory = _job_dir(job_id)
+    routing = directory / "enrichment" / "子体归属数据.json"
+    products = directory / "enrichment" / "商品数据.json"
+    if not routing.is_file() or not products.is_file():
+        return
+    command = [
+        python, str(skill / "scripts" / "normalize_variant_catalog.py"),
+        "--routing", str(routing), "--products", str(products),
+    ]
+    if endpoint and model_id:
+        command += [
+            "--endpoint", endpoint, "--model", model_id, "--transport", transport,
+            "--timeout-seconds", str(min(120, max(30, timeout_seconds))),
+        ]
+        if api_key_env:
+            command += ["--api-key-env", api_key_env]
+    _run(command, env_overrides=env_overrides)
+
+
+def _fetch_xydc(job_id: str, options: ReviewJobOptions) -> dict[str, list[str]]:
+    settings = get_settings()
+    parents = [options.product_asin, *options.competitor_asins]
+    members = {asin: [asin] for asin in parents}
+    if not (options.fetch_product_detail or options.fetch_keyword_overview or options.fetch_keyword_detail or options.fetch_sales_trend or options.variant_mode == "separate_children"):
+        return members
+    _update(job_id, status="running", stage="fetching_xydc", progress=5, message="正在从西柚 MCP 获取商品、关键词和变体数据")
+    client = XydcMCP(
+        settings.xydc_mcp_url, options.timeout_seconds, options.max_attempts,
+        options.mcp_requests_per_minute,
+    )
+    tools = client.list_tools()
+    directory = _job_dir(job_id)
+    raw_dir = directory / "xydc-raw"
+    enrichment_dir = directory / "enrichment"
+    product_rows: dict[str, Any] = {}
+    keyword_rows: dict[str, Any] = {}
+    keyword_details: dict[tuple[str, str], Any] = {}
+    keyword_aba_trends: dict[tuple[str, str], Any] = {}
+    enrichment_errors: list[dict[str, str]] = []
+    cache_hits = 0
+    for asin in parents:
+        _raise_if_pause_requested(job_id)
+        if options.variant_mode == "separate_children" and (options.competitor_children or asin.upper() == options.product_asin.upper()):
+            payload, hit = _xydc_cached_call(
+                options, "get_asin_variations", {"asin": asin.upper()},
+                lambda asin=asin: client.call_asin_tool(tools, "get_asin_variations", asin, options.marketplace),
+            )
+            cache_hits += int(hit)
+            children = extract_child_asins(payload, asin)
+            if not children:
+                members[asin] = [asin]
+                enrichment_errors.append({
+                    "工具": "get_asin_variations", "ASIN": asin, "关键词": "",
+                    "原因": "未返回可识别子体关系，已按输入ASIN作为独立产品继续",
+                })
+            else:
+                members[asin] = children
+            _write_json(raw_dir / f"{asin}-变体关系.json", {"tool": "get_asin_variations", "asin": asin, "children": children, "payload": payload})
+    data_asins = list(dict.fromkeys(member for parent in parents for member in members[parent]))
+    # 关键词详情预算：产品父体拿一半，剩余按成员静态分配各补 1 个（并发安全，不依赖执行顺序）；
+    # overview（get_asin_keywords）对所有成员独立抓取，子体关键词是独立数据不能合并
+    keyword_budget = options.keyword_enrichment_limit
+    product_upper = options.product_asin.upper()
+    member_budget_map: dict[str, int] = {}
+    product_budget = max(1, keyword_budget // 2)
+    remaining_member_budget = keyword_budget - product_budget
+    for member in data_asins:
+        if member.upper() == product_upper:
+            member_budget_map[member.upper()] = product_budget
+        elif remaining_member_budget > 0:
+            member_budget_map[member.upper()] = 1
+            remaining_member_budget -= 1
+        else:
+            member_budget_map[member.upper()] = 0
+
+    def _fetch_one_xydc(asin: str) -> dict[str, Any]:
+        _raise_if_pause_requested(job_id)
+        result: dict[str, Any] = {"asin": asin, "product": None, "keywords": None, "details": [], "errors": [], "hit": 0}
+        if options.fetch_product_detail or options.variant_mode == "separate_children" or (options.fetch_sales_trend and asin == options.product_asin):
+            payload, hit = _xydc_cached_call(
+                options, "get_asin_info", {"asin": asin.upper()},
+                lambda asin=asin: client.call_asin_tool(tools, "get_asin_info", asin, options.marketplace),
+            )
+            result["hit"] += int(hit)
+            result["product"] = payload
+        if options.fetch_keyword_overview or options.fetch_keyword_detail:
+            payload, hit = _xydc_cached_call(
+                options, "get_asin_keywords", {"asin": asin.upper()},
+                lambda asin=asin: client.call_asin_tool(tools, "get_asin_keywords", asin, options.marketplace),
+            )
+            result["hit"] += int(hit)
+            result["keywords"] = payload
+            asin_budget = member_budget_map.get(asin.upper(), 0)
+            if options.fetch_keyword_detail and asin_budget > 0 and payload:
+                selected_terms = extract_keyword_terms(payload, asin_budget)
+                for keyword in selected_terms:
+                    detail, detail_hit = _xydc_cached_call(
+                        options, "get_keyword_info",
+                        {"keyword": keyword, "period_end": datetime.now(timezone.utc).strftime("%Y-%m")},
+                        lambda keyword=keyword: client.call_keyword_tool(tools, "get_keyword_info", keyword, options.marketplace),
+                    )
+                    trend, trend_hit = _xydc_cached_call(
+                        options, "get_keyword_aba_trends",
+                        {"keyword": keyword, "period_week": datetime.now(timezone.utc).date().isocalendar()[:2]},
+                        lambda keyword=keyword: client.call_keyword_tool(tools, "get_keyword_aba_trends", keyword, options.marketplace),
+                    )
+                    result["hit"] += int(detail_hit) + int(trend_hit)
+                    detail_error = provider_error_message(detail)
+                    trend_error = provider_error_message(trend)
+                    if detail_error:
+                        result["errors"].append({"工具": "get_keyword_info", "ASIN": asin, "关键词": keyword, "原因": detail_error})
+                    if trend_error:
+                        result["errors"].append({"工具": "get_keyword_aba_trends", "ASIN": asin, "关键词": keyword, "原因": trend_error})
+                    result["details"].append({
+                        "asin": asin, "keyword": keyword, "detail": detail, "trend": trend,
+                        "digest": hashlib.sha256(keyword.encode("utf-8")).hexdigest()[:12],
+                        "detail_error": detail_error, "trend_error": trend_error,
+                    })
+        return result
+
+    # 并发抓取：西柚同样受客户端全局限速约束；map 保序
+    with ThreadPoolExecutor(max_workers=max(1, min(options.concurrency, 4))) as executor:
+        for result in executor.map(_fetch_one_xydc, data_asins):
+            asin = result["asin"]
+            if result["product"] is not None:
+                product_rows[asin] = result["product"]
+                _write_json(raw_dir / f"{asin}-商品详情.json", {"tool": "get_asin_info", "asin": asin, "payload": result["product"]})
+            if result["keywords"] is not None:
+                keyword_rows[asin] = result["keywords"]
+                _write_json(raw_dir / f"{asin}-关键词.json", {"tool": "get_asin_keywords", "asin": asin, "payload": result["keywords"]})
+            for item in result["details"]:
+                if not item["detail_error"]:
+                    keyword_details[(item["asin"], item["keyword"])] = item["detail"]
+                if not item["trend_error"]:
+                    keyword_aba_trends[(item["asin"], item["keyword"])] = item["trend"]
+                _write_json(raw_dir / f"{item['asin']}-关键词详情-{item['digest']}.json", {"tool": "get_keyword_info", "asin": item["asin"], "keyword": item["keyword"], "payload": item["detail"]})
+                _write_json(raw_dir / f"{item['asin']}-ABA趋势-{item['digest']}.json", {"tool": "get_keyword_aba_trends", "asin": item["asin"], "keyword": item["keyword"], "payload": item["trend"]})
+            enrichment_errors.extend(result["errors"])
+            cache_hits += result["hit"]
+    if product_rows:
+        _write_json(enrichment_dir / "商品数据.json", wrap_product_payload(product_rows))
+    if keyword_rows:
+        keyword_payload = wrap_keyword_payload(keyword_rows, keyword_details, keyword_aba_trends)
+        keyword_payload["缺失说明"] = enrichment_errors
+        _write_json(enrichment_dir / "关键词数据.json", keyword_payload)
+    _write_json(enrichment_dir / "ASIN关系.json", {"mode": options.variant_mode, "groups": members, "source": "西柚 MCP"})
+    current_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+    _update(job_id, metrics={
+        **current_metrics, "xydc_requests": client.request_count,
+        "xydc_cache_hits": cache_hits,
+        "resolved_asins": sum(len(value) for value in members.values()),
+    })
+    return members
+
+
+_SALES_TREND_TTL_HOURS = 30 * 24  # 月度销量数据 30 天不变，缓存 30 天；refresh 模式才强制重调
+
+
+def _fetch_sales_trends(job_id: str, options: ReviewJobOptions, asins: list[str], children_map: dict[str, list[str]] | None = None) -> None:
+    if not options.fetch_sales_trend:
+        return
+    settings = get_settings()
+    directory = _job_dir(job_id)
+    raw_dir = directory / "sales-raw"
+    enrichment_dir = directory / "enrichment"
+    rows: list[dict[str, Any]] = []
+    missing: list[dict[str, str]] = []
+    seller_requests = 0
+    cache_hits = 0
+    _update(job_id, stage="fetching_sales", progress=7, message="正在获取 ASIN 销量与市场趋势")
+    if not settings.sellersprite_mcp_url:
+        raise RuntimeError("已勾选销量趋势，但后端尚未配置SELLERSPRITE_MCP_URL")
+    seller: SellerSpriteMCP | None = None
+    seller_lock = threading.Lock()
+
+    def _ensure_seller() -> SellerSpriteMCP:
+        nonlocal seller
+        if seller is None:
+            with seller_lock:
+                if seller is None:
+                    seller = SellerSpriteMCP(
+                        settings.sellersprite_mcp_url,
+                        min(options.timeout_seconds, 60),  # 趋势接口通常秒级返回，超时收紧避免长时间卡死
+                        options.max_attempts,
+                    )
+        return seller
+
+    def _fetch_one_sales(asin: str) -> tuple[str, Any, bool]:
+        _raise_if_pause_requested(job_id)
+        cache = _sales_cache_dir(options, asin) / "asin-sales-trend.json"
+        if options.cache_mode == "prefer" and _fresh_cache(cache, _SALES_TREND_TTL_HOURS):
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            return asin.upper(), cached.get("payload", cached), True
+        payload = _ensure_seller().call_tool("asin_sales_trend", {"asin": asin.upper(), "marketplace": options.marketplace})
+        _raise_if_pause_requested(job_id)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(cache, {"tool": "asin_sales_trend", "asin": asin.upper(), "payload": payload})
+        return asin.upper(), payload, False
+
+    # 并发抓取：请求频率仍受 minimum_interval 全局限速约束（不会被限/封），
+    # 只是慢响应不再阻塞其他 ASIN；map 保序，行顺序与串行一致
+    fetched: list[tuple[str, Any, bool]] = []
+    with ThreadPoolExecutor(max_workers=max(1, min(options.concurrency, 4))) as executor:
+        for asin_upper, payload, hit in executor.map(_fetch_one_sales, asins):
+            fetched.append((asin_upper, payload, hit))
+    cache_hits = sum(1 for _, _, hit in fetched if hit)
+    if seller is not None:
+        seller_requests = seller.request_count
+    for asin_upper, payload, _hit in fetched:
+        _write_json(raw_dir / f"{asin_upper}-ASIN销量趋势.json", {"tool": "asin_sales_trend", "asin": asin_upper, "payload": payload})
+        normalized = normalize_sales_trend(payload, asin_upper, "卖家精灵 MCP")[-options.sales_trend_months:]
+        rows.extend(normalized)
+        if not normalized:
+            missing.append({"范围": asin_upper, "原因": "MCP未返回可识别的带月份销量字段"})
+
+    category_rows: list[dict[str, Any]] = []
+    xydc_cache_hits = 0
+    product_raw = raw_dir.parent / "xydc-raw" / f"{options.product_asin.upper()}-商品详情.json"
+    category_context: dict[str, Any] = {}
+    if product_raw.is_file():
+        stored = json.loads(product_raw.read_text(encoding="utf-8"))
+        category_context = extract_category_context(stored.get("payload", stored))
+    if settings.xydc_mcp_url and {"resource_id", "category_id"}.issubset(category_context):
+        category_context["months"] = options.sales_trend_months
+        xydc = XydcMCP(
+            settings.xydc_mcp_url, options.timeout_seconds, options.max_attempts,
+            options.mcp_requests_per_minute,
+        )
+        _raise_if_pause_requested(job_id)
+        tools = xydc.list_tools()
+        payload, category_hit = _xydc_cached_call(
+            options, "get_category_market_size_trends",
+            {
+                "resource_id": category_context["resource_id"],
+                "category_id": category_context["category_id"],
+                "months": options.sales_trend_months,
+                "end_month": datetime.now(timezone.utc).strftime("%Y-%m"),
+            },
+            lambda: xydc.call_category_tool(tools, "get_category_market_size_trends", options.marketplace, category_context),
+        )
+        xydc_cache_hits += int(category_hit)
+        _raise_if_pause_requested(job_id)
+        _write_json(raw_dir / "类目市场趋势.json", {"tool": "get_category_market_size_trends", "payload": payload})
+        category_rows = normalize_sales_trend(payload, "类目整体", "西柚 MCP")[-options.sales_trend_months:]
+        if not category_rows:
+            missing.append({"范围": "类目整体", "原因": "西柚未返回可识别的月度销量字段"})
+    else:
+        missing.append({"范围": "类目整体", "原因": "商品详情未提供resourceId/categoryId，未调用类目趋势接口"})
+
+    _write_json(enrichment_dir / "销量数据.json", {
+        "ASIN销量趋势": rows,
+        "类目市场趋势": category_rows,
+        "缺失说明": missing,
+        "数据来源": ["卖家精灵 MCP", "西柚 MCP"],
+    })
+    metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+    _update(job_id, metrics={
+        **metrics, "sales_rows": len(rows), "category_sales_rows": len(category_rows),
+        "sales_mcp_requests": seller_requests, "sales_cache_hits": cache_hits,
+        "xydc_cache_hits": int(metrics.get("xydc_cache_hits") or 0) + xydc_cache_hits,
+    })
+
+
+def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> None:
+    directory = _job_dir(job_id)
+    try:
+        settings = get_settings()
+        skill = Path(settings.review_intelligence_skill_root).resolve() if settings.review_intelligence_skill_root else None
+        if not skill or not (skill / "scripts" / "run_review_intelligence.py").is_file():
+            raise RuntimeError("后端尚未配置有效的REVIEW_INTELLIGENCE_SKILL_ROOT")
+        python = settings.review_intelligence_python or sys.executable
+        model_api_key_env = ""
+        model_reasoning_effort = ""
+        extraction_reasoning_effort = ""
+        if options.model_choice in {"deepseek_v4_1_flash", "deepseek_v4_flash", "deepseek_v4_pro"}:
+            model_endpoint = settings.deepseek_base_url
+            model_id = settings.deepseek_flash_model_id if options.model_choice in {"deepseek_v4_1_flash", "deepseek_v4_flash"} else settings.deepseek_model_id
+            model_version = "deepseek-api"
+            model_transport = "openai-compatible"
+            model_env = {"DEEPSEEK_API_KEY": settings.deepseek_api_key}
+            model_api_key_env = "DEEPSEEK_API_KEY"
+            if options.model_choice == "deepseek_v4_pro":
+                model_reasoning_effort = settings.deepseek_pro_reasoning_effort
+        elif options.model_choice == "gpt_5_6_sol":
+            model_endpoint = settings.ephone_base_url
+            model_id = settings.ephone_model_id
+            model_version = "ephone-api"
+            model_transport = "openai-compatible"
+            model_env = {"EPHONE_API_KEY": settings.ephone_api_key}
+            model_api_key_env = "EPHONE_API_KEY"
+            model_reasoning_effort = settings.ephone_reasoning_effort
+            extraction_reasoning_effort = settings.ephone_extraction_reasoning_effort
+        else:
+            model_endpoint = settings.review_intelligence_model_endpoint
+            model_id = settings.review_intelligence_model_id
+            model_version = settings.review_intelligence_model_version
+            model_transport = "ollama"
+            model_env = {}
+        effective_batch_size, effective_concurrency = _runtime_scheduling(options)
+        scheduling_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+        _update(job_id, metrics={
+            **scheduling_metrics, "model_choice": options.model_choice, "model_id": model_id,
+            "dynamic_scheduling": options.dynamic_scheduling,
+            "requested_batch_size": options.max_reviews_per_batch, "effective_batch_size": effective_batch_size,
+            "requested_concurrency": options.concurrency, "effective_concurrency": effective_concurrency,
+        })
+        workspace = directory / "skill-workspace"
+        status_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+        resume_value = status_metrics.get("resume_run_dir")
+        resume_run = Path(resume_value) if isinstance(resume_value, str) and resume_value else None
+        can_resume = bool(resume_run and resume_run.is_dir() and all((resume_run / name).is_file() for name in ("manifest.json", "batch-plan.jsonl", "raw-reviews.jsonl", "checkpoint.json")))
+        parent_asins = [options.product_asin, *options.competitor_asins]
+        asin_groups = {asin: [asin] for asin in parent_asins}
+        relation_path = directory / "enrichment" / "ASIN关系.json"
+        if can_resume and relation_path.is_file():
+            relation_payload = json.loads(relation_path.read_text(encoding="utf-8"))
+            cached_groups = relation_payload.get("groups", {}) if isinstance(relation_payload, dict) else {}
+            if isinstance(cached_groups, dict):
+                for asin in parent_asins:
+                    members = cached_groups.get(asin)
+                    if isinstance(members, list) and members:
+                        asin_groups[asin] = [str(member).upper() for member in members if member]
+        elif not can_resume:
+            asin_groups = _fetch_xydc(job_id, options)
+        if not options.competitor_children:
+            competitor_keys = {p.upper() for p in options.competitor_asins}
+            for key in list(asin_groups.keys()):
+                if key.upper() in competitor_keys:
+                    asin_groups[key] = [key]
+        requested_asins = list(dict.fromkeys(member for parent in parent_asins for member in asin_groups[parent]))
+        client = None
+        variant_fetch_strategies = {parent: "input_asin" for parent in parent_asins}
+        variant_probe_metrics: dict[str, Any] = {}
+        if (
+            options.variant_mode == "separate_children"
+            and options.source_mode in {"mcp", "mixed"}
+            and settings.sellersprite_mcp_url
+            and not can_resume
+        ):
+            client = SellerSpriteMCP(settings.sellersprite_mcp_url, options.timeout_seconds, options.max_attempts)
+            for parent in parent_asins:
+                strategy, probe_metrics = _detect_variant_fetch_strategy(
+                    job_id, options, client, parent, asin_groups[parent],
+                )
+                variant_fetch_strategies[parent] = strategy
+                variant_probe_metrics[parent] = probe_metrics
+            metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+            _update(
+                job_id, metrics={**metrics, "variant_fetch_strategies": variant_fetch_strategies, "variant_probe": variant_probe_metrics},
+                message="已完成子体评论池探测，正在按独立子体或父体共享策略获取评论",
+            )
+        review_fetch_asins = list(dict.fromkeys(
+            member
+            for parent in parent_asins
+            for member in (
+                asin_groups[parent]
+                if variant_fetch_strategies.get(parent) == "child_direct"
+                else [parent]
+            )
+        )) if options.variant_mode == "separate_children" else requested_asins
+        product_members = asin_groups[options.product_asin]
+        competitor_members = list(dict.fromkeys(member for parent in options.competitor_asins for member in asin_groups[parent]))
+        # 仅当失败发生在 MCP 抓取相关阶段时才允许"补抓重建输入"；
+        # 模型分析阶段失败属于模型侧问题，数据缓存本身完整，应直接断点续跑复用已成功批次，
+        # 否则输入文件被重建（去重叠重写）后旧分析结果全量作废、从 0 重跑。
+        mcp_stage_failed = str(status_metrics.get("failure_stage") or "") in {
+            "fetching_mcp", "fetching_xydc", "data_acquisition",
+        }
+        if (
+            can_resume
+            and options.source_mode in {"mcp", "mixed"}
+            and mcp_stage_failed
+            and _mcp_review_crawl_needs_repair(
+                directory, review_fetch_asins, options.max_reviews_per_asin,
+            )
+        ):
+            can_resume = False
+            repair_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+            _update(
+                job_id, metrics={**repair_metrics, "mcp_resume_repair": True},
+                message="检测到MCP评论缓存不完整，正在从最后成功页面补抓并重新规划批次",
+            )
+        sales_data_path = directory / "enrichment" / "销量数据.json"
+        if options.fetch_sales_trend and (not can_resume or not sales_data_path.is_file()):
+            _fetch_sales_trends(job_id, options, parent_asins, asin_groups)
+        if options.source_mode in {"mcp", "mixed"} and not can_resume:
+            _restore_mcp_cache(job_id, options, review_fetch_asins)
+            for asin in review_fetch_asins:
+                cached_input = directory / "inputs" / f"mcp-{asin.upper()}.csv"
+                if cached_input.is_file() and str(cached_input) not in saved_files:
+                    saved_files.append(str(cached_input))
+        if options.source_mode in {"mcp", "mixed"} and settings.sellersprite_mcp_url and not can_resume:
+            _update(job_id, status="running", stage="fetching_mcp", progress=8, message="正在从卖家精灵 MCP 获取评论")
+            client = client or SellerSpriteMCP(settings.sellersprite_mcp_url, options.timeout_seconds, options.max_attempts)
+            minimum_interval = 60.0 / options.mcp_requests_per_minute
+            last_request_at = 0.0
+            mcp_degraded_asins: list[dict[str, Any]] = []
+            deferred_attempts: dict[str, int] = defaultdict(int)
+            pending_asins = list(review_fetch_asins)
+            while pending_asins:
+                asin = pending_asins.pop(0)
+                _raise_if_pause_requested(job_id)
+                csv_path = directory / "inputs" / f"mcp-{asin.upper()}.csv"
+                if csv_path.is_file() and not _mcp_review_crawl_needs_repair(
+                    directory, [asin], options.max_reviews_per_asin,
+                ):
+                    continue
+                stream_dir = directory / "mcp-stream" / asin.upper()
+                stream_dir.mkdir(parents=True, exist_ok=True)
+                ndjson_path = stream_dir / "reviews.ndjson"
+                checkpoint_path = stream_dir / "checkpoint.json"
+                rows: list[dict[str, Any]] = []
+                page = 1
+                total_available: int | None = None
+                asin_incomplete = False
+                defer_retry = False
+                if checkpoint_path.is_file() and ndjson_path.is_file():
+                    checkpoint = _read_json(checkpoint_path)
+                    last_stream_page = 0
+                    for line in ndjson_path.read_text(encoding="utf-8").splitlines():
+                        if line.strip():
+                            cached_record = json.loads(line)
+                            cached_payload = cached_record.get("payload", cached_record) if isinstance(cached_record, dict) else cached_record
+                            rows.extend(extract_rows(cached_payload))
+                            last_stream_page = max(last_stream_page, int(cached_record.get("page") or 0)) if isinstance(cached_record, dict) else last_stream_page
+                            data = cached_payload.get("data", cached_payload) if isinstance(cached_payload, dict) else {}
+                            if isinstance(data, dict):
+                                last_stream_page = max(last_stream_page, int(data.get("page") or 0))
+                            cached_total = extract_total(cached_payload)
+                            if cached_total is not None:
+                                total_available = cached_total
+                    page = _next_review_page(
+                        checkpoint_page=int(checkpoint.get("last_page", 0)),
+                        last_stream_page=last_stream_page,
+                        row_count=len(rows), total_available=total_available,
+                        limit=options.max_reviews_per_asin,
+                    )
+                while len(rows) < options.max_reviews_per_asin:
+                    page_size = min(REVIEW_PAGE_SIZE, options.max_reviews_per_asin - len(rows))
+                    payload: Any = {}
+                    batch: list[dict[str, Any]] = []
+                    empty_page_attempts = max(options.max_attempts, 6)
+                    for empty_attempt in range(1, empty_page_attempts + 1):
+                        _raise_if_pause_requested(job_id)
+                        wait_seconds = minimum_interval - (time.monotonic() - last_request_at)
+                        if wait_seconds > 0:
+                            time.sleep(wait_seconds)
+                        _raise_if_pause_requested(job_id)
+                        payload = client.call_tool("review", {"asin": asin, "marketplace": options.marketplace, "page": page, "size": page_size})
+                        last_request_at = time.monotonic()
+                        _raise_if_pause_requested(job_id)
+                        batch = extract_rows(payload)
+                        page_total = extract_total(payload)
+                        if page_total is not None:
+                            total_available = page_total
+                        if batch:
+                            break
+                        if empty_attempt < empty_page_attempts:
+                            _update(
+                                job_id, status="running", stage="fetching_mcp",
+                                message=(
+                                    f"{asin.upper()} 第 {page} 页暂时返回空数据，"
+                                    f"正在重试 {empty_attempt + 1} / {empty_page_attempts}；"
+                                    f"已缓存 {len(rows)} 条"
+                                ),
+                            )
+                            time.sleep(min(2 ** (empty_attempt - 1), 15))
+                    if not batch:
+                        asin_incomplete = _review_fetch_incomplete(
+                            row_count=len(rows), total_available=total_available,
+                            limit=options.max_reviews_per_asin,
+                        ) or len(rows) == 0
+                        if asin_incomplete:
+                            expected = min(total_available, options.max_reviews_per_asin) if total_available is not None else None
+                            if deferred_attempts[asin.upper()] < 2:
+                                deferred_attempts[asin.upper()] += 1
+                                defer_retry = True
+                                _update(
+                                    job_id, status="running", stage="fetching_mcp",
+                                    message=(
+                                        f"{asin.upper()} 第 {page} 页连续返回空数据，已保存 {len(rows)} 条；"
+                                        f"先处理其他ASIN，稍后自动回到该页重试（延迟轮次 "
+                                        f"{deferred_attempts[asin.upper()]} / 2）"
+                                    ),
+                                )
+                            else:
+                                mcp_degraded_asins.append({
+                                    "asin": asin.upper(), "fetched": len(rows),
+                                    "expected": expected, "empty_page": page,
+                                    "reason": "三轮连续空页",
+                                })
+                                _update(
+                                    job_id, status="running", stage="fetching_mcp",
+                                    message=(
+                                        f"{asin.upper()} 三轮重试仍为空，保留实际取得的 {len(rows)} 条；"
+                                        "继续后续流程并在报告中标注数据不完整"
+                                    ),
+                                )
+                        break
+                    with ndjson_path.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps({"page": page, "row_count": len(batch), "payload": payload}, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    rows.extend(batch)
+                    if page % options.checkpoint_pages == 0:
+                        _write_json(checkpoint_path, {
+                            "asin": asin.upper(), "last_page": page, "rows": len(rows),
+                            "total_available": total_available, "updated_at": datetime.now(timezone.utc).isoformat(),
+                        })
+                    _update(job_id, processed=len(rows), total=min(total_available or options.max_reviews_per_asin, options.max_reviews_per_asin), metrics={"fetch_asin": asin.upper(), "fetched_reviews": len(rows), "mcp_requests": client.request_count, "cache_hit": False, "new_mcp_requests": client.request_count}, message=f"正在抓取 {asin}：已获取 {len(rows)} 条，MCP请求 {client.request_count} 次")
+                    if total_available is not None and len(rows) >= min(total_available, options.max_reviews_per_asin):
+                        break
+                    if len(batch) < page_size:
+                        break
+                    page += 1
+                _write_json(checkpoint_path, {
+                    "asin": asin.upper(), "last_page": max(0, page), "rows": len(rows),
+                    "total_available": total_available, "completed": not asin_incomplete,
+                    "accepted_partial": asin_incomplete and not defer_retry,
+                    "deferred_retry": defer_retry,
+                    "deferred_round": deferred_attempts.get(asin.upper(), 0),
+                    "empty_page": page if asin_incomplete else None,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                })
+                raw_path = directory / "mcp-raw" / f"{asin}.json"
+                _write_json(raw_path, {"asin": asin, "source": "SellerSprite MCP", "rows": rows})
+                csv_path.parent.mkdir(parents=True, exist_ok=True)
+                with csv_path.open("w", newline="", encoding="utf-8-sig") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=["ASIN", "评论ID", "评论时间", "星级", "标题", "内容", "型号", "图片链接", "视频链接", "图片数量", "视频数量", "来源"])
+                    writer.writeheader()
+                    for row in rows[:options.max_reviews_per_asin]:
+                        pick = lambda *keys: next((row.get(key) for key in keys if row.get(key) not in (None, "")), "")
+                        images = pick("images", "imageUrls", "reviewImages")
+                        videos = pick("videos", "videoUrls", "reviewVideos")
+                        media_text = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":")) if isinstance(value, (list, dict)) else str(value or "")
+                        media_count = lambda value: len(value) if isinstance(value, list) else (1 if value else 0)
+                        writer.writerow({"ASIN": asin, "评论ID": pick("reviewId", "review_id", "id"), "评论时间": normalize_review_date(pick("date", "reviewDate", "review_date", "createTime")), "星级": pick("star", "rating", "score"), "标题": pick("title", "reviewTitle"), "内容": pick("content", "reviewContent", "body"), "型号": normalize_variant(pick("variation", "variant", "style", "skus")), "图片链接": media_text(images), "视频链接": media_text(videos), "图片数量": media_count(images), "视频数量": media_count(videos), "来源": "sellersprite-mcp"})
+                if str(csv_path) not in saved_files:
+                    saved_files.append(str(csv_path))
+                if defer_retry:
+                    pending_asins.append(asin)
+            if mcp_degraded_asins:
+                metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+                _update(
+                    job_id, metrics={**metrics, "mcp_degraded_asins": mcp_degraded_asins},
+                    message=f"评论抓取已完成；{len(mcp_degraded_asins)} 个ASIN因连续空页按实际缓存数据降级处理",
+                )
+        elif options.source_mode in {"mcp", "mixed"} and not can_resume:
+            staged_asins = {Path(path).stem.removeprefix("mcp-").upper() for path in saved_files if Path(path).name.startswith("mcp-")}
+            missing_asins = [asin.upper() for asin in review_fetch_asins if asin.upper() not in staged_asins]
+            if missing_asins:
+                raise RuntimeError(f"以下ASIN尚无卖家精灵评论缓存：{', '.join(missing_asins)}")
+        if (
+            options.source_mode in {"mcp", "mixed"}
+            and options.variant_mode == "separate_children"
+            and not can_resume
+        ):
+            shared_parents = [
+                parent for parent in parent_asins
+                if variant_fetch_strategies.get(parent) != "child_direct"
+            ]
+            if shared_parents:
+                saved_files = _route_variant_review_inputs(
+                    job_id, skill, python, shared_parents, saved_files,
+                )
+            direct_groups = {
+                parent: asin_groups[parent] for parent in parent_asins
+                if variant_fetch_strategies.get(parent) == "child_direct"
+            }
+            _append_direct_variant_audit(job_id, direct_groups)
+            _normalize_variant_catalog_artifact(
+                job_id, skill, python, endpoint=model_endpoint, model_id=model_id,
+                transport=model_transport, api_key_env=model_api_key_env,
+                env_overrides=model_env, timeout_seconds=options.timeout_seconds,
+            )
+            product_with_reviews = [
+                asin.upper() for asin in product_members
+                if _csv_data_row_count(directory / "inputs" / f"mcp-{asin.upper()}.csv") > 0
+            ]
+            if not product_with_reviews:
+                raise RuntimeError("产品父体评论中没有可唯一归属到任何子ASIN的评论")
+        if options.source_mode in {"mcp", "mixed"}:
+            _publish_mcp_cache(job_id, options, review_fetch_asins)
+        if options.source_mode == "mcp":
+            product_members = [
+                asin for asin in product_members
+                if _csv_data_row_count(directory / "inputs" / f"mcp-{asin.upper()}.csv") > 0
+            ]
+            competitor_members = [
+                asin for asin in competitor_members
+                if _csv_data_row_count(directory / "inputs" / f"mcp-{asin.upper()}.csv") > 0
+            ]
+        data_decision = _supervise_hermes_stage(job_id, options, "data_acquisition", {
+            "source_mode": options.source_mode,
+            "input_files": len(saved_files),
+            "requested_asins": len(requested_asins),
+            "review_fetch_asins": len(review_fetch_asins),
+            "degraded_asins": len((get_job(job_id) or {}).get("metrics", {}).get("mcp_degraded_asins") or []),
+            "cache_resume": can_resume,
+        })
+        if data_decision["action"] == "adjust_runtime":
+            effective_batch_size = min(effective_batch_size, data_decision.get("batch_size") or effective_batch_size)
+            effective_concurrency = min(effective_concurrency, data_decision.get("concurrency") or effective_concurrency)
+        if can_resume:
+            run_dir = resume_run
+            _update(job_id, status="running", stage="planning", progress=12, message="已读取断点，正在复用已成功批次")
+        else:
+            _update(job_id, status="running", stage="planning", progress=12, message="正在解析文件并规划批次")
+            command = [python, str(skill / "scripts" / "run_review_intelligence.py"), "plan"]
+        file_asins = list(options.file_asins)
+        if options.source_mode in {"mcp", "mixed"} and not can_resume:
+            file_asins.extend(requested_asins)
+        if not can_resume:
+            for index, filename in enumerate(saved_files):
+                command += ["--input", filename]
+                input_name = Path(filename).name
+                if input_name.startswith("mcp-"):
+                    asin = Path(input_name.removeprefix("mcp-")).stem.upper()
+                else:
+                    asin = file_asins[index] if index < len(file_asins) else options.product_asin
+                command += ["--asin", asin]
+            command += ["--workspace", str(workspace), "--max-batch-tokens", str(options.max_batch_tokens), "--max-reviews-per-batch", str(effective_batch_size), "--max-reviews-per-asin", str(options.max_reviews_per_asin), "--mode", options.analysis_mode, "--time-window", options.time_window, "--model-id", model_id, "--model-version", model_version, "--prompt-version", settings.review_intelligence_prompt_version, "--node", settings.review_intelligence_node]
+            if settings.review_intelligence_node_modules:
+                command += ["--node-modules", settings.review_intelligence_node_modules]
+            if options.start_date: command += ["--start-date", options.start_date]
+            if options.end_date: command += ["--end-date", options.end_date]
+            if not options.include_missing_dates: command += ["--exclude-missing-dates"]
+            _run(command)
+            run_dir = _find_run_dir(workspace)
+        # Model changes on an existing task are stage-aware continuations. Keep
+        # every completed batch and let the selected model process only pending
+        # work; aggregation-only retries therefore make no review-model calls.
+        explicit_model_switch = bool(status_metrics.get("resume_model_changed"))
+        if can_resume and explicit_model_switch:
+            switch_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+            _update(
+                job_id,
+                metrics={
+                    **switch_metrics,
+                    "model_switched_on_resume": True,
+                    "continuation_model": model_id,
+                },
+                message=f"已切换至 {model_id}，保留成功缓存并继续未完成阶段",
+            )
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        total_reviews = int(manifest.get("selected_reviews", 0))
+        existing_metrics = (get_job(job_id) or {}).get("metrics", {})
+        funnel = manifest.get("review_funnel", {})
+        time_filter = manifest.get("time_filter", {})
+        completed_reviews = _completed_reviews(run_dir)
+        cleaning_decision = _supervise_hermes_stage(job_id, options, "cleaning_and_planning", {
+            "selected_reviews": total_reviews,
+            "completed_checkpoint_reviews": completed_reviews,
+            "raw_reviews": int(funnel.get("raw_reviews", 0) or 0),
+            "valid_reviews": int(funnel.get("valid_reviews", 0) or 0),
+            "deduplicated_reviews": int(funnel.get("deduplicated_reviews", 0) or 0),
+            "out_of_range_reviews": int(time_filter.get("out_of_range_reviews", 0) or 0),
+        })
+        if cleaning_decision["action"] == "adjust_runtime":
+            effective_batch_size = min(effective_batch_size, cleaning_decision.get("batch_size") or effective_batch_size)
+            effective_concurrency = min(effective_concurrency, cleaning_decision.get("concurrency") or effective_concurrency)
+        initial_progress = 38 + round(40 * completed_reviews / total_reviews) if total_reviews else 38
+        _update(job_id, stage="model", progress=min(77, initial_progress), processed=completed_reviews, total=total_reviews, metrics={
+            **existing_metrics,
+            **funnel,
+            "time_window": time_filter.get("window", options.time_window),
+            "time_start": time_filter.get("start_date"),
+            "time_end": time_filter.get("end_date"),
+            "missing_date_reviews": int(time_filter.get("missing_date_reviews", 0) or 0),
+            "out_of_range_reviews": int(time_filter.get("out_of_range_reviews", 0) or 0),
+            "resumed_reviews": completed_reviews,
+        }, message=f"已复用 {completed_reviews} 条断点结果；{model_id} 正在分析剩余评论")
+        if not settings.review_intelligence_enable_model:
+            raise RuntimeError("本地模型执行已被后端配置关闭")
+        output_tokens, output_tokens_cap = _model_output_token_limits(run_dir, options.model_choice)
+        model_command = [python, str(skill / "scripts" / "run_review_intelligence.py"), "execute-local", "--run-dir", str(run_dir), "--endpoint", model_endpoint, "--model-id", model_id, "--model-version", model_version, "--prompt-version", settings.review_intelligence_prompt_version, "--concurrency", str(effective_concurrency), "--timeout-seconds", str(options.timeout_seconds), "--max-attempts", str(options.max_attempts), "--max-output-tokens", str(output_tokens), "--max-output-tokens-cap", str(output_tokens_cap), "--transport", model_transport]
+        if can_resume and explicit_model_switch:
+            model_command += ["--allow-mixed-model-resume"]
+        if model_transport == "openai-compatible":
+            model_command += ["--api-key-env", model_api_key_env]
+        # The Skill CLI represents disabled reasoning by omitting the option.
+        # Provider configs commonly spell that state as "none"/"off"; do not
+        # forward those tokens because argparse intentionally accepts only
+        # actual reasoning levels.
+        if extraction_reasoning_effort.strip().lower() not in {"", "none", "off", "disabled"}:
+            model_command += ["--reasoning-effort", extraction_reasoning_effort]
+        model_error = ""
+        circuit_breaker_triggered = False
+        try:
+            _run_model_with_progress(model_command, job_id, run_dir, total_reviews, env_overrides=model_env)
+        except JobPausedError:
+            raise
+        except RuntimeError as first_error:
+            model_error = str(first_error)
+            circuit_breaker_triggered = _is_model_circuit_breaker_error(first_error)
+            protocol_failure = _has_model_protocol_failure(run_dir)
+            # Protocol failures such as an unknown/duplicate review are often
+            # caused by a small local model losing alignment inside a batch.
+            # Preserve the raw failed response for audit, split only that failed
+            # batch, and retry it; never relax evidence coverage validation.
+            if not circuit_breaker_triggered and options.dynamic_scheduling and _split_failed_batches(run_dir, max(1, effective_batch_size // 2)):
+                retry_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+                _update(job_id, metrics={
+                    **retry_metrics,
+                    "adaptive_retry": True,
+                    "protocol_recovery": protocol_failure,
+                    "effective_concurrency": 1,
+                }, message=(
+                    "模型输出出现未知或重复评论，已保留错误响应并拆分失败批次继续验证"
+                    if protocol_failure else
+                    "检测到失败批次，已自动缩小批次并降低并发后续跑"
+                ))
+                retry_command = list(model_command)
+                retry_command[retry_command.index("--concurrency") + 1] = "1"
+                try:
+                    _run_model_with_progress(retry_command, job_id, run_dir, total_reviews, env_overrides=model_env)
+                    model_error = ""
+                except JobPausedError:
+                    raise
+                except RuntimeError as retry_error:
+                    model_error = str(retry_error)
+                    circuit_breaker_triggered = _is_model_circuit_breaker_error(retry_error)
+        if circuit_breaker_triggered and not options.hermes_rescue:
+            protocol_failure = _has_model_protocol_failure(run_dir)
+            split_count = _split_failed_batches(run_dir, max(1, effective_batch_size // 2)) if options.dynamic_scheduling else 0
+            local_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+            _update(
+                job_id,
+                metrics={
+                    **local_metrics, "model_circuit_breaker": True,
+                    "local_checkpoint_recovery": True, "split_failed_batches": split_count,
+                    "effective_concurrency": 1,
+                },
+                message=(
+                    "模型输出结构不符合协议，已保存响应与断点并拆分失败批次继续验证"
+                    if protocol_failure else
+                    "模型连续两批失败，本地 Skill Worker 已保存断点并降为单并发续跑"
+                ),
+            )
+            if split_count:
+                retry_command = list(model_command)
+                retry_command[retry_command.index("--concurrency") + 1] = "1"
+                try:
+                    _run_model_with_progress(retry_command, job_id, run_dir, total_reviews, env_overrides=model_env)
+                    model_error = ""
+                    circuit_breaker_triggered = False
+                except JobPausedError:
+                    raise
+                except RuntimeError as local_retry_error:
+                    model_error = str(local_retry_error)
+                    circuit_breaker_triggered = _is_model_circuit_breaker_error(local_retry_error)
+            if circuit_breaker_triggered:
+                raise RuntimeError(
+                    "模型连续失败，已熔断并保存断点；剩余评论保持待执行，请调整模型或批次后从断点续跑"
+                )
+        if circuit_breaker_triggered and options.hermes_rescue:
+            breaker_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+            _update(
+                job_id, metrics={**breaker_metrics, "model_circuit_breaker": True},
+                message="模型连续两批失败，已暂停剩余批次并保存断点，准备交由 Hermes 诊断",
+            )
+            raise RuntimeError("模型连续两批失败，已触发熔断并保存断点")
+        execution_summary = _batch_execution_summary(run_dir)
+        if execution_summary["completed_batches"] == 0:
+            raise RuntimeError(model_error or "模型没有成功完成任何批次，无法生成可靠分析")
+        coverage = execution_summary["completed_reviews"] / total_reviews if total_reviews else 0.0
+        if execution_summary["pending_batches"]:
+            raise RuntimeError(
+                f"仍有 {execution_summary['pending_reviews']} 条评论等待处理，已保存断点；请从断点续跑"
+            )
+        if coverage < 0.8:
+            raise RuntimeError(
+                f"评论分析覆盖率仅 {coverage:.1%}，低于正式报告最低要求 80%；已保存断点，请续跑失败批次"
+            )
+        incomplete_batches = execution_summary["failed_batches"] + execution_summary["skipped_batches"]
+        if incomplete_batches:
+            raise RuntimeError(
+                f"仍有 {execution_summary['failed_reviews'] + execution_summary['skipped_reviews']} 条评论未成功分析；"
+                "断点已保留，不会用部分结果冒充完整报告，请调整模型后续跑"
+            )
+        model_decision = _supervise_hermes_stage(job_id, options, "model_analysis", {
+            "total_reviews": total_reviews,
+            "completed_reviews": execution_summary["completed_reviews"],
+            "total_batches": execution_summary["total_batches"],
+            "completed_batches": execution_summary["completed_batches"],
+            "failed_batches": execution_summary["failed_batches"],
+            "skipped_batches": execution_summary["skipped_batches"],
+            "coverage": round(coverage, 4),
+        })
+        if model_decision["action"] == "adjust_runtime":
+            effective_concurrency = min(effective_concurrency, model_decision.get("concurrency") or effective_concurrency)
+        partial_success = False
+        current_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+        _update(
+            job_id, stage="aggregation", progress=78, processed=execution_summary["completed_reviews"], total=total_reviews,
+            metrics={**current_metrics, **execution_summary, "partial_success": partial_success},
+            message=(f"部分批次失败，已跳过 {execution_summary['failed_reviews'] + execution_summary['skipped_reviews']} 条评论并继续汇总" if partial_success else "正在归一化标签并汇总产品与竞品"),
+        )
+        result_json = directory / _DOWNLOADS["json"][0]
+        summarize = [python, str(skill / "scripts" / "run_review_intelligence.py"), "summarize", "--run-dir", str(run_dir), "--product-asin", options.product_asin, "--output", str(result_json)]
+        for asin in product_members: summarize += ["--product-member-asin", asin]
+        for asin in competitor_members: summarize += ["--competitor-asin", asin]
+        enrichment_dir = directory / "enrichment"
+        keyword_data = enrichment_dir / "关键词数据.json"
+        product_data = enrichment_dir / "商品数据.json"
+        sales_data = enrichment_dir / "销量数据.json"
+        if keyword_data.is_file():
+            summarize += ["--keyword-data", str(keyword_data)]
+        if product_data.is_file():
+            summarize += ["--product-data", str(product_data)]
+        if sales_data.is_file():
+            summarize += ["--sales-data", str(sales_data)]
+        _run(summarize)
+        _update(job_id, stage="aggregation", progress=82, message="正在由模型全局归并细标签并校验完整性")
+        label_map = enrichment_dir / "标签归一映射.json"
+        consolidation_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+        safe_consolidation = bool(consolidation_metrics.get("consolidation_safe_mode"))
+        consolidation_concurrency = 1 if safe_consolidation else min(4, effective_concurrency)
+        consolidate = [python, str(skill / "scripts" / "consolidate_labels.py"), "--input", str(result_json), "--output", str(label_map), "--endpoint", model_endpoint, "--model", model_id, "--model-version", model_version, "--concurrency", str(consolidation_concurrency), "--timeout-seconds", str(options.timeout_seconds), "--transport", model_transport]
+        if safe_consolidation:
+            consolidate += [
+                "--taxonomy-chunk-size", str(int(consolidation_metrics.get("consolidation_taxonomy_chunk") or 30)),
+                "--assignment-chunk-size", str(int(consolidation_metrics.get("consolidation_assignment_chunk") or 10)),
+            ]
+        if model_transport == "openai-compatible":
+            consolidate += ["--api-key-env", model_api_key_env]
+        if model_reasoning_effort:
+            consolidate += ["--reasoning-effort", model_reasoning_effort]
+        _raise_if_pause_requested(job_id)
+        _run_label_consolidation_with_progress(
+            consolidate, job_id, label_map.with_name(label_map.name + ".partial.json"), env_overrides=model_env,
+        )
+        _raise_if_pause_requested(job_id)
+        _run([*summarize, "--label-map", str(label_map)])
+        payload = json.loads(result_json.read_text(encoding="utf-8"))
+        degraded_asins = list(((get_job(job_id) or {}).get("metrics", {}).get("mcp_degraded_asins") or []))
+        if degraded_asins:
+            payload["MCP抓取降级"] = degraded_asins
+            payload.setdefault("来源", []).extend([
+                [
+                    "卖家精灵 MCP", "review", "",
+                    f"{item.get('asin')}：{item.get('fetched', 0)} / {item.get('expected') or '未知'}条",
+                    "部分数据" if item.get("fetched", 0) else "无数据",
+                    f"第{item.get('empty_page')}页连续返回空数据；报表仅使用实际取得评论",
+                ]
+                for item in degraded_asins
+            ])
+        variant_data_path = directory / "enrichment" / "子体归属数据.json"
+        if options.variant_mode == "separate_children" and variant_data_path.is_file():
+            variant_data = json.loads(variant_data_path.read_text(encoding="utf-8"))
+            payload["子体分类概览"] = variant_data.get("子体分类概览", [])
+            payload["评论子体归属"] = variant_data.get("评论子体归属", [])
+            payload["共同型号覆盖"] = variant_data.get("共同型号覆盖", [])
+        analysis_model_counts = _completed_batch_model_counts(run_dir)
+        label_map_payload = json.loads(label_map.read_text(encoding="utf-8"))
+        consolidation_models = label_map_payload.get("model_by_type")
+        if not isinstance(consolidation_models, dict):
+            consolidation_models = {
+                item_type: str(label_map_payload.get("model") or model_id)
+                for item_type in ("pain_point", "persona", "scenario", "unmet_need", "selling_point")
+            }
+        payload["模型执行状态"] = {
+            **execution_summary,
+            "partial_success": partial_success,
+            "error_summary": model_error[-500:] if partial_success else "",
+            "评论分析模型": analysis_model_counts,
+            "母标签归并模型": consolidation_models,
+            "续跑是否切换模型": bool((get_job(job_id) or {}).get("metrics", {}).get("resume_model_changed")),
+        }
+        summary = _build_summary(payload)
+        _supervise_hermes_stage(job_id, options, "aggregation", {
+            "scenario_count": len(payload.get("场景与人群") or []),
+            "label_mapping_present": label_map.is_file(),
+            "product_count": 1,
+            "competitor_count": len(options.competitor_asins),
+            "completed_reviews": execution_summary["completed_reviews"],
+        })
+        if options.source_mode in {"mcp", "mixed"}:
+            if client is not None:
+                request_count = client.request_count
+            elif settings.sellersprite_mcp_url:
+                request_count = int((directory / "mcp-request-count.txt").read_text(encoding="utf-8")) if (directory / "mcp-request-count.txt").is_file() else 0
+            else:
+                request_count = 0
+            summary["mcp_usage"] = {"requests": request_count, "requests_per_minute": options.mcp_requests_per_minute, "page_size": REVIEW_PAGE_SIZE}
+        raw_payload = directory / "评论原始数据源.json"
+        _write_raw_review_payload(raw_payload, payload, saved_files)
+        raw_review_count = len(json.loads(raw_payload.read_text(encoding="utf-8")).get("原始评论", []))
+        payload["原始评论总数"] = raw_review_count
+        _write_json(result_json, payload)
+        summary["kpis"]["raw_reviews"] = raw_review_count
+        _update(job_id, stage="reporting", progress=88, message="正在生成中文工作簿和总结文档")
+        _raise_if_pause_requested(job_id)
+        report = directory / _DOWNLOADS["report_xlsx"][0]
+        if settings.review_intelligence_node_modules:
+            _run([settings.review_intelligence_node, str(skill / "scripts" / "build_chinese_report.mjs"), "--input", str(result_json), "--output", str(report), "--render-dir", str(directory / "previews"), "--node-modules", settings.review_intelligence_node_modules])
+            raw_report = directory / _DOWNLOADS["raw_xlsx"][0]
+            _run([settings.review_intelligence_node, str(skill / "scripts" / "build_raw_reviews.mjs"), "--input", str(raw_payload), "--output", str(raw_report), "--preview", str(directory / "previews" / "评论原始数据.png"), "--node-modules", settings.review_intelligence_node_modules])
+        markdown = directory / _DOWNLOADS["markdown"][0]
+        _run([python, str(skill / "scripts" / "build_markdown.py"), "--input", str(result_json), "--output", str(markdown)])
+        downloads = {kind: f"/api/v1/review-intelligence/jobs/{job_id}/downloads/{kind}" for kind, (name, _) in _DOWNLOADS.items() if (directory / name).is_file()}
+        _supervise_hermes_stage(job_id, options, "report_generation", {
+            "report_xlsx": (directory / _DOWNLOADS["report_xlsx"][0]).is_file(),
+            "raw_xlsx": (directory / _DOWNLOADS["raw_xlsx"][0]).is_file(),
+            "markdown": markdown.is_file(),
+            "structured_json": result_json.is_file(),
+            "download_count": len(downloads),
+        })
+        _supervise_hermes_stage(job_id, options, "final_quality_gate", {
+            "coverage": round(coverage, 4),
+            "incomplete_batches": incomplete_batches,
+            "completed_reviews": execution_summary["completed_reviews"],
+            "expected_reviews": total_reviews,
+            "download_count": len(downloads),
+            "has_summary": bool(summary),
+        })
+        final_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+        final_metrics.update({**execution_summary, "running_batches": 0, "analyzed_reviews": execution_summary["completed_reviews"], "partial_success": partial_success})
+        final_message = f"部分成功：已分析 {execution_summary['completed_reviews']} / {total_reviews} 条，失败评论已跳过，可下载结果" if partial_success else "分析完成，可查看摘要并下载结果"
+        _update(job_id, status="completed", stage="completed_partial" if partial_success else "completed", progress=100, processed=execution_summary["completed_reviews"], total=total_reviews, metrics=final_metrics, message=final_message, summary=summary, downloads=downloads)
+    except JobPausedError:
+        current = get_job(job_id) or {}
+        metrics = dict(current.get("metrics", {}))
+        metrics["running_batches"] = 0
+        metrics["pause_from_stage"] = current.get("stage", "")
+        _update(
+            job_id, status="paused", stage="paused", metrics=metrics,
+            message="任务已暂停，缓存与断点已保留，可选择模型后继续", error=None,
+        )
+    except JobAbandonedError:
+        current = get_job(job_id) or {}
+        if current.get("status") != "abandoned":
+            metrics = dict(current.get("metrics", {}))
+            metrics["running_batches"] = 0
+            _update(
+                job_id, status="abandoned", stage="abandoned", metrics=metrics,
+                message="任务已放弃，缓存与日志保留，但任务不可续跑", error=None,
+            )
+    except Exception as exc:
+        current = get_job(job_id) or {}
+        if current.get("status") == "abandoned":
+            return
+        metrics = dict(current.get("metrics", {}))
+        metrics["failure_stage"] = current.get("stage", "")
+        metrics["running_batches"] = 0
+        _update(job_id, status="failed", stage="failed", metrics=metrics, message="分析失败", error=_safe_error_message(exc))
+
+
+def resolve_download(job_id: str, kind: str) -> tuple[Path | None, str, str]:
+    if kind not in _DOWNLOADS:
+        return None, "", ""
+    filename, media_type = _DOWNLOADS[kind]
+    path = _job_dir(job_id) / filename
+    return (path if path.is_file() else None), filename, media_type
+
+
+def _question_requests_variant_context(question: str, catalog: list[dict[str, Any]]) -> bool:
+    """依据问题和任务自身的属性名/属性值判断是否需要检索变体目录。"""
+    normalized = str(question or "").strip().lower()
+    if any(term in normalized for term in ("子体", "父体", "子asin", "父asin", "asin", "变体", "型号", "款式", "规格", "属性", "选项", "有哪些")):
+        return True
+    task_terms: set[str] = set()
+    for row in catalog:
+        for attr in row.get("动态筛选属性") or []:
+            if not isinstance(attr, dict):
+                continue
+            for value in (attr.get("字段"), attr.get("值")):
+                term = str(value or "").strip().lower()
+                if len(term) >= 2:
+                    task_terms.add(term)
+    return any(term in normalized for term in task_terms)
+
+
+def _normalize_variant_search_text(value: str) -> str:
+    text = str(value or "").lower()
+    generic_aliases = {
+        "黑色": " black ", "白色": " white ", "红色": " red ", "蓝色": " blue ",
+        "绿色": " green ", "黄色": " yellow ", "银色": " silver ", "金色": " gold ",
+        "灰色": " gray ", "粉色": " pink ", "紫色": " purple ", "棕色": " brown ",
+        "橙色": " orange ", "透明": " clear ",
+    }
+    for source, canonical in generic_aliases.items():
+        text = text.replace(source, canonical)
+    text = re.sub(r"([a-z0-9]+)型", r" \1 ", text)
+    return re.sub(r"[^a-z0-9./\u4e00-\u9fff]+", " ", text).strip()
+
+
+def _select_variant_rows(catalog: list[dict[str, Any]], question: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """用任务目录中真实出现的值确定性筛选变体，模型只解释筛选结果。"""
+    searchable_rows: list[tuple[dict[str, Any], str]] = []
+    for row in catalog:
+        searchable = " ".join([
+            str(row.get("型号显示名") or ""), str(row.get("标准型号键") or ""),
+            " ".join(f"{value.get('字段', '')} {value.get('值', '')}" for value in (row.get("动态筛选属性") or []) if isinstance(value, dict)),
+        ])
+        searchable_rows.append((row, _normalize_variant_search_text(searchable)))
+    normalized_question = _normalize_variant_search_text(question)
+    raw_question = str(question).lower()
+    dimension_ranges = [
+        (float(left), float(right))
+        for left, right in re.findall(r"(\d+(?:\.\d+)?)\s*(?:到|至|[-~～])\s*(\d+(?:\.\d+)?)\s*(?:寸|英寸|in\b|inch)", raw_question)
+    ]
+    range_numbers = {f"{number:g}" for pair in dimension_ranges for number in pair}
+    dimension_numbers = set() if dimension_ranges else set(re.findall(r"(\d+(?:\.\d+)?)\s*(?:寸|英寸|in\b|inch)", raw_question))
+    query_tokens = list(_chat_search_terms(normalized_question))
+    query_tokens.extend(re.findall(r"(?<![a-z0-9])[a-z0-9]+(?:[./-][a-z0-9]+)*(?![a-z0-9])", normalized_question))
+    query_tokens = [token for token in query_tokens if token not in {"asin", "vs"}]
+    ordinary_criteria = list(dict.fromkeys(
+        token for token in query_tokens
+        if token not in dimension_numbers and token not in range_numbers
+        and any(token in searchable.split() or token in searchable.replace(" ", "") for _, searchable in searchable_rows)
+    ))
+    excluded: set[str] = set()
+    for marker in re.finditer(r"(?:排除|去掉|不要|不含)", normalized_question):
+        tail = normalized_question[marker.end():marker.end() + 32]
+        candidates = [(tail.find(token), token) for token in ordinary_criteria if tail.find(token) >= 0]
+        if candidates:
+            excluded.add(min(candidates)[1])
+    alternatives: list[set[str]] = []
+    for marker in re.finditer(r"(?:或者|或)", normalized_question):
+        before, after = normalized_question[:marker.start()], normalized_question[marker.end():]
+        left = [(before.rfind(token), token) for token in ordinary_criteria if before.rfind(token) >= 0]
+        right = [(after.find(token), token) for token in ordinary_criteria if after.find(token) >= 0]
+        if left and right:
+            pair = {max(left)[1], min(right)[1]}
+            if not pair & excluded:
+                alternatives.append(pair)
+    alternative_tokens = set().union(*alternatives) if alternatives else set()
+    required = [token for token in ordinary_criteria if token not in excluded and token not in alternative_tokens]
+    criteria = required + [f"({'|'.join(sorted(group))})" for group in alternatives]
+    criteria.extend(f"排除={token}" for token in sorted(excluded))
+    criteria.extend(f"尺寸={number}" for number in sorted(dimension_numbers))
+    criteria.extend(f"尺寸={min(left, right):g}-{max(left, right):g}" for left, right in dimension_ranges)
+    if not criteria:
+        return catalog, []
+    matched: list[dict[str, Any]] = []
+    for row, searchable in searchable_rows:
+        contains = lambda token: token in searchable.split() or token in searchable.replace(" ", "")
+        ordinary_match = all(contains(token) for token in required) and all(any(contains(token) for token in group) for group in alternatives) and not any(contains(token) for token in excluded)
+        attrs = [value for value in (row.get("动态筛选属性") or []) if isinstance(value, dict)]
+        dimension_match = all(
+            any(
+                re.search(rf"(?<![0-9./]){re.escape(number)}(?![0-9.])", _normalize_variant_search_text(str(attr.get("值") or "")))
+                and (
+                    "尺寸" in str(attr.get("字段") or "")
+                    or re.search(r"(?:寸|英寸|\bin\b|inch)", _normalize_variant_search_text(str(attr.get("值") or "")))
+                )
+                for attr in attrs
+            )
+            for number in dimension_numbers
+        )
+        range_match = all(
+            any(
+                min(left, right) <= number <= max(left, right)
+                for attr in attrs
+                if (
+                    "尺寸" in str(attr.get("字段") or "")
+                    or re.search(r"(?:寸|英寸|\bin\b|inch)", _normalize_variant_search_text(str(attr.get("值") or "")))
+                )
+                for number in [
+                    float(match.group(1))
+                    for match in [re.search(r"(?<![0-9./])(\d+(?:\.\d+)?)(?![0-9.])", _normalize_variant_search_text(str(attr.get("值") or "")))]
+                    if match
+                ]
+            )
+            for left, right in dimension_ranges
+        )
+        if ordinary_match and dimension_match and range_match:
+            matched.append(row)
+    return matched, criteria
+
+
+def _variant_context_lines(catalog: list[dict[str, Any]], *, total_catalog: int | None = None, criteria: list[str] | None = None) -> list[str]:
+    """把数据源返回的动态属性整理成紧凑目录，不预设具体品类字段。"""
+    if not catalog:
+        return []
+    total = total_catalog if total_catalog is not None else len(catalog)
+    if criteria:
+        lines = [f"动态属性确定性筛选：已检查 {total}/{total} 个子体；条件={' + '.join(criteria)}；匹配 {len(catalog)} 个。以下为全部匹配结果："]
+    else:
+        lines = [f"父/子体与动态属性完整目录：已提供 {len(catalog)}/{total} 个子体；属性来自当前任务数据："]
+    for row in catalog[:80]:
+        parent = str(row.get("父体ASIN") or row.get("parent_asin") or "").strip()
+        child = str(row.get("子ASIN") or row.get("asin") or "").strip()
+        display = str(row.get("型号显示名") or row.get("标准型号键") or "").strip()
+        attrs = []
+        for attr in row.get("动态筛选属性") or []:
+            if not isinstance(attr, dict):
+                continue
+            name = str(attr.get("字段") or "").strip()
+            value = str(attr.get("值") or "").strip()
+            if name and value:
+                attrs.append(f"{name}={value}")
+        identity = f"父体 {parent or '未提供'}；子体 {child or '未提供'}"
+        details = "、".join(attrs) or display[:240]
+        lines.append(f"  - {identity}" + (f"；{details}" if details else "；动态属性未提供"))
+    if len(catalog) > 80:
+        lines.append(f"  - 其余 {len(catalog) - 80} 个子体未注入；回答时须说明目录已截取，不得猜测。")
+    return lines
+
+
+def _chat_search_terms(question: str) -> set[str]:
+    """生成适合中文细问检索的短语，避免把整句中文当成一个无法命中的词。"""
+    text = str(question or "").lower()
+    terms = {word for word in re.findall(r"[a-z0-9][a-z0-9./\-]{1,}", text)}
+    stop = {"什么", "哪些", "怎么", "是否", "这个", "那个", "产品", "评论", "问题", "用户", "可以", "容易", "有没有", "怎么样"}
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        if run not in stop and len(run) <= 8:
+            terms.add(run)
+        for size in (2, 3, 4):
+            for index in range(max(0, len(run) - size + 1)):
+                token = run[index:index + size]
+                if token not in stop:
+                    terms.add(token)
+    return terms
+
+
+def _aggregate_search_score(item: dict[str, Any], terms: set[str]) -> int:
+    fine = " ".join(
+        str(row.get("fine_label_zh") or row.get("fine_label_en") or "")
+        for row in (item.get("fine_labels") or []) if isinstance(row, dict)
+    )
+    corpus = " ".join([
+        str(item.get("canonical_zh") or ""), str(item.get("canonical_en") or ""), fine,
+        " ".join(str(value) for value in (item.get("evidence_samples") or [])),
+    ]).lower()
+    return sum(min(4, len(term)) for term in terms if term and term in corpus)
+
+
+def _chat_retrieval_limits(question: str, *, has_specific_matches: bool = False) -> tuple[int, int]:
+    """根据问题粒度动态控制候选数量和上下文长度，不按产品品类写死。"""
+    text = str(question or "")
+    exhaustive = any(term in text for term in ("全部", "所有", "完整", "逐个", "分别", "清单", "列表"))
+    comparative = any(term in text for term in ("对比", "比较", "差异", "竞品", "分别"))
+    if exhaustive:
+        return 20, 28000
+    if comparative:
+        return 10, 22000
+    if has_specific_matches:
+        return 6, 16000
+    return 5, 14000
+
+
+def _chat_context(job_dir: Path, question: str = "") -> str:
+    """按用户问题检索结构化统计和证据；Markdown 仅在 JSON 缺失时降级使用。"""
+    parts: list[str] = []
+    result_path = job_dir / "评论分析结构化结果.json"
+    structured_loaded = False
+    if result_path.is_file():
+        try:
+            data = json.loads(result_path.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            structured_loaded = True
+            lines: list[str] = []
+            lines.append(f"产品ASIN：{data.get('产品ASIN', '')}")
+            members = data.get("产品成员ASIN") or []
+            competitors = data.get("竞品ASIN") or []
+            if members:
+                lines.append(f"产品成员子体 {len(members)} 个：{', '.join(str(x) for x in members[:14])}")
+            if competitors:
+                lines.append(f"竞品 {len(competitors)} 个：{', '.join(str(x) for x in competitors[:16])}")
+            if data.get("评论总数") is not None:
+                lines.append(f"评论总数：{data['评论总数']}")
+            funnel = data.get("评论漏斗") or {}
+            if isinstance(funnel, dict) and funnel:
+                lines.append("评论漏斗：" + " → ".join(f"{k}={v}" for k, v in funnel.items()))
+            catalog = [row for row in (data.get("子体分类概览") or []) if isinstance(row, dict) and str(row.get("子ASIN") or "") not in {"", "未归属"}]
+            variant_scope: dict[str, tuple[str, str]] = {}
+            for row in catalog:
+                child = str(row.get("子ASIN") or row.get("asin") or "").strip().upper()
+                if child:
+                    variant_scope[child] = (
+                        str(row.get("父体ASIN") or row.get("parent_asin") or "").strip(),
+                        str(row.get("型号显示名") or row.get("标准型号键") or "").strip(),
+                    )
+            deterministic_variant_asins: set[str] = set()
+            if _question_requests_variant_context(question, catalog):
+                product = str(data.get("产品ASIN") or "").upper()
+                members = {str(value).upper() for value in (data.get("产品成员ASIN") or [])}
+                scoped_catalog = catalog
+                if not any(term in question for term in ("竞品", "全部产品", "所有产品", "全体")):
+                    product_catalog = [row for row in catalog if str(row.get("父体ASIN") or "").upper() == product or str(row.get("子ASIN") or "").upper() in members]
+                    if product_catalog:
+                        scoped_catalog = product_catalog
+                selected_variants, variant_criteria = _select_variant_rows(scoped_catalog, question)
+                if variant_criteria:
+                    deterministic_variant_asins = {str(row.get("子ASIN") or "").upper() for row in selected_variants if row.get("子ASIN")}
+                lines.extend(_variant_context_lines(selected_variants, total_catalog=len(scoped_catalog), criteria=variant_criteria))
+            search_terms = _chat_search_terms(question)
+            variant_scores: dict[str, int] = {}
+            question_lower = question.lower()
+            for row in catalog:
+                child = str(row.get("子ASIN") or row.get("asin") or "").upper().strip()
+                searchable = " ".join([
+                    str(row.get("型号显示名") or ""), str(row.get("标准型号键") or ""),
+                    " ".join(f"{value.get('字段', '')} {value.get('值', '')}" for value in (row.get("动态筛选属性") or []) if isinstance(value, dict)),
+                ]).lower()
+                score = sum(min(5, len(term)) for term in search_terms if len(term) >= 2 and term in searchable)
+                if child.lower() in question_lower:
+                    score += 20
+                if child and score:
+                    variant_scores[child] = score
+            best_variant_score = max(variant_scores.values(), default=0)
+            matched_asins = deterministic_variant_asins or {asin for asin, score in variant_scores.items() if score == best_variant_score}
+            wanted_types: set[str] = set()
+            intent_rules = {
+                "pain_point": ("痛点", "差评", "缺陷", "失败", "问题"),
+                "selling_point": ("卖点", "爽点", "好评", "优势", "喜欢"),
+                "unmet_need": ("痒点", "未满足", "需求", "改进", "希望"),
+                "scenario": ("场景", "用途", "使用", "地点", "对象"),
+                "persona": ("人群", "用户", "画像", "受众", "购买者"),
+            }
+            for item_type, terms in intent_rules.items():
+                if any(term in question for term in terms):
+                    wanted_types.add(item_type)
+            by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for item in data.get("aggregates") or []:
+                if not isinstance(item, dict):
+                    continue
+                if wanted_types and str(item.get("type") or "") not in wanted_types:
+                    continue
+                if matched_asins and str(item.get("asin") or "").upper() not in matched_asins:
+                    continue
+                label = item.get("canonical_zh") or item.get("canonical_en") or ""
+                if label:
+                    item = dict(item)
+                    item["_query_score"] = _aggregate_search_score(item, search_terms)
+                    by_type[str(item.get("type_zh") or item.get("type") or "其他")].append(item)
+            has_specific_matches = any(
+                int(row.get("_query_score") or 0) > 0
+                for rows in by_type.values()
+                for row in rows
+            )
+            row_limit, context_limit = _chat_retrieval_limits(question, has_specific_matches=has_specific_matches)
+            for typ, rows in by_type.items():
+                has_query_matches = any(int(row.get("_query_score") or 0) > 0 for row in rows)
+                candidates = [row for row in rows if int(row.get("_query_score") or 0) > 0] if has_query_matches else rows
+                top = sorted(candidates, key=lambda r: (int(r.get("_query_score") or 0), float(r.get("mention_count") or 0)), reverse=True)[:row_limit]
+                lines.append(f"{typ} 相关结果（按问题动态取前{row_limit}项）：")
+                for item in top:
+                    label = item.get("canonical_zh") or item.get("canonical_en") or ""
+                    count = item.get("mention_count") or 0
+                    rate = item.get("mention_rate") or 0
+                    asin = str(item.get("asin") or "未标注ASIN")
+                    denominator = item.get("review_total")
+                    parent, variant = variant_scope.get(asin.upper(), ("", ""))
+                    dim = item.get("dimension_name") or ""
+                    conf = item.get("confidence") or ""
+                    evidence = item.get("evidence_review_keys") or []
+                    ev = f"；证据 {len(evidence)} 条（如 {evidence[0]}）" if evidence else ""
+                    base = f"{count}/{denominator}" if denominator not in (None, "") else f"{count}/分母未提供"
+                    scope = f"父体={parent or '未提供'}；型号={variant or '未提供'}"
+                    consistency = ""
+                    if isinstance(denominator, (int, float)) and denominator > 0 and isinstance(rate, (int, float)):
+                        calculated_rate = float(count) / float(denominator)
+                        if abs(calculated_rate - float(rate)) > 0.001:
+                            consistency = f"；口径校验异常（按分母应为 {calculated_rate:.1%}）"
+                    direction = "负面问题，提及率越高通常表示风险越高" if item.get("type") in {"pain_point", "unmet_need"} else "正向卖点，提及率越高通常表示认可越多" if item.get("type") == "selling_point" else "频率指标，不代表好坏"
+                    fine_labels = "、".join(str(row.get("fine_label_zh") or row.get("fine_label_en") or "") for row in (item.get("fine_labels") or [])[:6] if isinstance(row, dict))
+                    fine_text = f"；细标签={fine_labels}" if fine_labels else ""
+                    lines.append(f"  - [{asin}；{scope}] {label}：提及 {base}（率 {rate:.1%}）｜{direction}｜{dim}｜{conf}{fine_text}{ev}{consistency}")
+            dims = data.get("dimension_summary") or []
+            if dims and (not wanted_types or any(term in question for term in ("15维", "维度", "分类"))):
+                lines.append("15维汇总：")
+                for item in dims[:14]:
+                    if not isinstance(item, dict):
+                        continue
+                    name = item.get("dimension_name") or item.get("dimension_code") or ""
+                    count = item.get("unique_review_count") or item.get("unique_review") or ""
+                    if name:
+                        lines.append(f"  - {name}：{count} 条")
+            comp = data.get("comparison") or []
+            if comp and (not wanted_types or any(term in question for term in ("竞品", "对比", "差异"))):
+                lines.append("产品/竞品对比：")
+                for item in comp[:20]:
+                    if not isinstance(item, dict):
+                        continue
+                    label = item.get("canonical_zh") or item.get("canonical_en") or ""
+                    direction = item.get("direction") or ""
+                    diff = item.get("difference")
+                    if label:
+                        diff_text = f"{diff:+.2%}" if isinstance(diff, (int, float)) else ""
+                        lines.append(f"  - {label}：产品 {item.get('product_rate'):.2%} vs 竞品均 {item.get('competitor_average_rate'):.2%}（{direction}{diff_text}）")
+            structured_context = "\n".join(lines)
+            parts.append("【结构化摘要】\n" + structured_context[:context_limit])
+    if not structured_loaded:
+        summary_path = job_dir / "评论分析总结.md"
+        if summary_path.is_file():
+            text = summary_path.read_text(encoding="utf-8", errors="replace")
+            parts.append("【降级文本摘要（结构化结果不可用，数值须标注待确认）】\n" + text[:5000])
+    alex = _alex_qa_context(job_dir, question)
+    if alex:
+        parts.append("【Alex 问答（购买前消费者提问，来源独立于评论）】\n" + alex)
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Alex 问答数据：解析、存储、摘要、上下文融合
+# ---------------------------------------------------------------------------
+
+_ALEX_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
+    'qa_id': ('问题编号', '编号', 'qaid', '问题id', '问题序号'),
+    'parent_asin': ('父asin', '父级asin', '父体asin', '父asin编号', 'parentasin'),
+    'asin': ('子asin', 'asin', '子体asin', '产品asin', '成员asin'),
+    'question': ('消费者问题', '客户问题', '问题', '问题内容', '用户问题', 'question', '消费者提问', '买家问题', '提问'),
+    'answer': ('回答', '回答内容', 'answer', 'alex回答', 'ai回答', '卖家精灵回答', '回复内容'),
+    'source': ('数据来源', '来源', 'source', '问答来源'),
+    'fetched_at': ('获取时间', '时间', '日期', '采集时间', '提问时间'),
+    'model': ('产品型号', '型号', 'model', '变体型号'),
+    'evidence_status': ('证据状态', '验证状态', '状态', 'evidence', '交叉验证状态'),
+}
+
+
+def _normalize_header(value: Any) -> str:
+    return re.sub(r'[\s_\-（）()]', '', str(value or '').strip().lower())
+
+
+def _match_alex_column(header_raw: str) -> str | None:
+    key = _normalize_header(header_raw)
+    for field, aliases in _ALEX_HEADER_ALIASES.items():
+        if key in {_normalize_header(a) for a in aliases}:
+            return field
+    return None
+
+
+def _build_alex_mapping(headers: list[str]) -> dict[str, int] | None:
+    mapping: dict[str, int] = {}
+    for idx, header in enumerate(headers):
+        field = _match_alex_column(header)
+        if field and field not in mapping:
+            mapping[field] = idx
+    return mapping
+
+
+def _coalesce_bilingual(rows: list[list[Any]]) -> list[list[Any]]:
+    """合并「原文/翻译」两行一组的问题：翻译行优先，原文行内容作为兜底。"""
+    if len(rows) < 2:
+        return rows
+    first_col = [str((r[0] if r else '')).strip() for r in rows[1:]]
+    tags = ('原文', '翻译', 'original', 'translation', 'raw', '原text', '翻译text')
+    if not any(v.lower() in tags for v in first_col):
+        return rows
+    mapping = _build_alex_mapping(rows[0])
+    q_idx = mapping.get('question')
+    if q_idx is None:
+        return rows
+    out: list[list[Any]] = [rows[0]]
+    pending: list[Any] | None = None
+    for row in rows[1:]:
+        tag = str((row[0] if row else '')).strip().lower()
+        if tag in ('原文', 'original', 'raw', '原text'):
+            pending = list(row)
+        elif tag in ('翻译', 'translation', '翻译text'):
+            if pending is not None:
+                merged = list(row)
+                for idx in (q_idx, mapping.get('answer'), mapping.get('model')):
+                    if idx is None or idx >= len(merged) or idx >= len(pending):
+                        continue
+                    if not str(merged[idx] or '').strip() and str(pending[idx] or '').strip():
+                        merged[idx] = pending[idx]
+                out.append(merged)
+                pending = None
+            else:
+                out.append(list(row))
+        else:
+            if pending is not None:
+                out.append(pending)
+                pending = None
+            out.append(list(row))
+    if pending is not None:
+        out.append(pending)
+    return out
+
+
+def parse_alex_qa_rows(rows: list[list[Any]], source: str) -> list[dict[str, Any]]:
+    """按 Alex 问答标准字段解析二维行数据（首行为表头）。"""
+    rows = _coalesce_bilingual(rows)
+    if not rows or len(rows) < 2:
+        raise ValueError('文件为空或只有表头，没有问答数据行')
+    headers = [str(h) for h in rows[0]]
+    mapping = _build_alex_mapping(headers)
+    if not mapping or 'question' not in mapping:
+        raise ValueError('未识别到必填列「问题」，请确保表头包含：消费者问题/问题/Question 等字段')
+    records: list[dict[str, Any]] = []
+    for line_no, row in enumerate(rows[1:], start=2):
+        if not any(str(c).strip() for c in row):
+            continue
+        def cell(field: str) -> str:
+            idx = mapping.get(field)
+            if idx is None or idx >= len(row):
+                return ''
+            value = row[idx]
+            return str(value).strip() if value is not None else ''
+        question = cell('question')
+        if not question:
+            continue
+        record: dict[str, Any] = {'question': question}
+        for field in ('qa_id', 'parent_asin', 'asin', 'answer', 'source', 'fetched_at', 'model', 'evidence_status'):
+            value = cell(field)
+            if value:
+                record[field] = value
+        if record.get('asin') and record['asin'].upper() != record['asin']:
+            record['asin'] = record['asin'].upper()
+        if record.get('parent_asin') and record['parent_asin'].upper() != record['parent_asin']:
+            record['parent_asin'] = record['parent_asin'].upper()
+        record.setdefault('source', source)
+        records.append(record)
+    if not records:
+        raise ValueError('未能从文件中解析出有效问答数据（问题列为空）')
+    return records
+
+
+def parse_alex_qa_bytes(filename: str, data: bytes) -> list[dict[str, Any]]:
+    if len(data) > 50 * 1024 * 1024:
+        raise ValueError('文件超过 50MB 上限，请拆分后上传')
+    ext = filename.lower().rsplit('.', 1)[-1] if '.' in filename else ''
+    if ext in ('xlsx', 'xls'):
+        import openpyxl
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+            sheet = wb.active
+            rows = [[c.value for c in row] for row in sheet.iter_rows()]
+            wb.close()
+        except Exception as exc:
+            raise ValueError(f'Excel 文件解析失败：{exc}') from exc
+        source = 'Rufus' if 'rufus' in filename.lower() else 'Alex' if 'alex' in filename.lower() else '问答文件'
+        return parse_alex_qa_rows(rows, source)
+    # csv / txt / 其他文本类：先按 UTF-8（带 BOM 兼容），失败再按 GB18030
+    if ext in ('csv', 'txt') or ext not in ('xlsx', 'xls'):
+        for encoding in ('utf-8-sig', 'gb18030'):
+            try:
+                text = data.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                text = None
+        if text is None:
+            raise ValueError('文件编码无法识别（支持 UTF-8 / GB18030）')
+        lines = text.splitlines()
+        if lines and '\t' in lines[0]:
+            reader = csv.reader(lines, delimiter='\t')
+        else:
+            reader = csv.reader(lines)
+        rows = [[c for c in row] for row in reader]
+        try:
+            source = 'Rufus' if 'rufus' in filename.lower() else 'Alex' if 'alex' in filename.lower() else '问答文件'
+            return parse_alex_qa_rows(rows, source)
+        except ValueError as exc:
+            if ext not in ('csv', 'txt'):
+                raise ValueError('文件不是可识别的表格文本（支持 .xlsx/.xls/.csv/.txt，表头需含「问题」列）') from exc
+            raise
+    raise ValueError('仅支持 .xlsx / .xls / .csv / .txt 文件')
+
+
+_CHAT_Q_RE = re.compile(r'^\s*(?:Q|问|问题|买家|用户|消费者)\s*[:：]\s*(.+)$', re.IGNORECASE)
+_CHAT_A_RE = re.compile(r'^\s*(?:A|答|回答|卖家|Alex)\s*[:：]\s*(.+)$', re.IGNORECASE)
+_QA_BLOCK_RE = re.compile(r'^\s*(?:customer\s*question|question|买家问题|买家提问|消费者问题)\s*:?\s*$', re.IGNORECASE)
+_MARKDOWN_HEADING_RE = re.compile(r'^\s*(#{1,6})\s+(.+?)\s*$')
+_MARKDOWN_TABLE_SEPARATOR_RE = re.compile(r'^\s*\|?(?:\s*:?-{2,}:?\s*\|){2,}')
+
+
+def _parse_chat_records(lines: list[str]) -> list[dict[str, Any]] | None:
+    """解析聊天记录格式：Q:/A:、问:/答: 等前缀行，A 行追加到最近一条 Q。"""
+    records: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for line in lines:
+        mq = _CHAT_Q_RE.match(line)
+        if mq:
+            cur = {'question': mq.group(1).strip()}
+            records.append(cur)
+            continue
+        ma = _CHAT_A_RE.match(line)
+        if ma and cur is not None and not cur.get('answer'):
+            cur['answer'] = ma.group(1).strip()
+    records = [r for r in records if r.get('question')]
+    return records or None
+
+
+def _parse_mixed_text(lines: list[str]) -> list[dict[str, Any]] | None:
+    """解析混合文本：`Customer question` 问答块 + 前置自然语言总结段落。"""
+    block_idx = -1
+    for i, line in enumerate(lines):
+        if _QA_BLOCK_RE.match(line):
+            block_idx = i
+            break
+    if block_idx < 0:
+        return None
+    records: list[dict[str, Any]] = []
+    intro = [l.strip() for l in lines[:block_idx] if l.strip()]
+    if intro:
+        text = '\n'.join(intro)
+        head = intro[0][:24]
+        records.append({'question': f'（购买前关注总结）{head}…', 'answer': text[:4000]})
+    cur: dict[str, Any] | None = None
+    for line in lines[block_idx:]:
+        if _QA_BLOCK_RE.match(line):
+            if cur and cur.get('question'):
+                records.append(cur)
+            cur = {'question': '', 'answer': []}
+            continue
+        if cur is not None:
+            if not cur.get('question'):
+                cur['question'] = line.strip()
+            else:
+                cur['answer'].append(line.strip())
+    if cur and cur.get('question'):
+        records.append(cur)
+    for rec in records:
+        if isinstance(rec.get('answer'), list):
+            rec['answer'] = ' '.join(str(x) for x in rec['answer'] if str(x).strip())
+    return records
+
+
+def _clean_research_heading(value: str) -> str:
+    text = html.unescape(str(value or ""))
+    text = re.sub(r'\*{1,3}|_{1,3}', '', text)
+    return re.sub(r'\s+', ' ', text).strip(' #\\')
+
+
+def _parse_research_material(lines: list[str]) -> list[dict[str, Any]] | None:
+    """解析标题、Markdown 表格和结论组成的调研材料，不伪装成原始消费者问答。"""
+    headings = [(idx, match) for idx, line in enumerate(lines) if (match := _MARKDOWN_HEADING_RE.match(line))]
+    has_table = any(_MARKDOWN_TABLE_SEPARATOR_RE.match(line) for line in lines)
+    if not headings or (not has_table and len(headings) < 2):
+        return None
+    root_title = _clean_research_heading(headings[0][1].group(2))
+    records: list[dict[str, Any]] = []
+    for pos, (start, match) in enumerate(headings):
+        end = headings[pos + 1][0] if pos + 1 < len(headings) else len(lines)
+        body = '\n'.join(line.rstrip() for line in lines[start + 1:end] if line.strip()).strip()
+        if not body:
+            continue
+        title = _clean_research_heading(match.group(2))
+        scoped_title = title if title == root_title or not root_title else f"{root_title}｜{title}"
+        records.append({
+            'question': f'（调研材料）{scoped_title}',
+            'answer': body[:12000],
+            'source': '人工粘贴-调研材料',
+            'material_type': 'research_section',
+            'evidence_status': '外部材料待评论交叉验证',
+        })
+    return records or None
+
+
+def _parse_plain_material(text: str) -> list[dict[str, Any]]:
+    """显式导入模式的兜底：完整保存无表头、无 Q/A 标记的聊天或调研文本。"""
+    normalized = str(text or "").strip()
+    if not normalized:
+        raise ValueError("粘贴内容为空")
+    chunk_size = 12000
+    chunks = [normalized[index:index + chunk_size] for index in range(0, len(normalized), chunk_size)]
+    first_line = next((line.strip() for line in normalized.splitlines() if line.strip()), "非结构化聊天材料")
+    title = re.sub(r"\s+", " ", first_line)[:48]
+    records: list[dict[str, Any]] = []
+    for index, chunk in enumerate(chunks, start=1):
+        suffix = f"（第{index}/{len(chunks)}段）" if len(chunks) > 1 else ""
+        records.append({
+            "question": f"（粘贴材料）{title}{suffix}",
+            "answer": chunk,
+            "source": "人工粘贴-非结构化材料",
+            "material_type": "plain_material",
+            "evidence_status": "外部材料待评论交叉验证",
+        })
+    return records
+
+
+def parse_alex_qa_text(text: str) -> list[dict[str, Any]]:
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        raise ValueError('粘贴内容为空')
+    chat = _parse_chat_records(lines)
+    records = chat
+    if not records:
+        records = _parse_mixed_text(lines)
+    if not records:
+        records = _parse_research_material(lines)
+    if not records:
+        rows = [line.split('\t') if '\t' in lines[0] else re.split(r'\s*[,，;；|]\s*', line) for line in lines]
+        try:
+            records = parse_alex_qa_rows(rows, '人工粘贴')
+        except ValueError:
+            records = _parse_plain_material(text)
+    for record in records:
+        if record.get("asin"):
+            continue
+        matches = set(re.findall(r"\bB0[A-Z0-9]{8}\b", f"{record.get('question', '')} {record.get('answer', '')}".upper()))
+        if len(matches) == 1:
+            record["asin"] = next(iter(matches))
+    return records
+
+
+def _alex_qa_dir(job_dir: Path) -> Path:
+    return job_dir / 'alex_qa'
+
+
+def _alex_qa_file(job_dir: Path) -> Path:
+    return _alex_qa_dir(job_dir) / 'qa.jsonl'
+
+
+def _alex_qa_meta(job_dir: Path) -> Path:
+    return _alex_qa_dir(job_dir) / 'meta.json'
+
+
+def load_alex_qa(job_id: str) -> list[dict[str, Any]]:
+    path = _alex_qa_file(_job_dir(job_id))
+    if not path.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    with path.open('r', encoding='utf-8') as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except Exception:
+                continue
+    return records
+
+
+def store_alex_qa(job_id: str, records: list[dict[str, Any]], source: str) -> dict[str, Any]:
+    job_dir = _job_dir(job_id)
+    qa_dir = _alex_qa_dir(job_dir)
+    qa_dir.mkdir(parents=True, exist_ok=True)
+    qa_path = _alex_qa_file(job_dir)
+    meta_path = _alex_qa_meta(job_dir)
+    existing: list[dict[str, Any]] = []
+    if qa_path.is_file():
+        with qa_path.open('r', encoding='utf-8') as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    try:
+                        existing.append(json.loads(line))
+                    except Exception:
+                        continue
+    seen: set[tuple[str, str]] = set()
+    for rec in existing:
+        seen.add((str(rec.get('asin') or '').upper(), str(rec.get('question') or '').strip()))
+    added = 0
+    for rec in records:
+        key = (str(rec.get('asin') or '').upper(), str(rec.get('question') or '').strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        rec.setdefault('source', source or '文件导入')
+        rec.setdefault('fetched_at', datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M'))
+        rec.setdefault('qa_id', f"QA{len(existing) + 1:04d}")
+        rec.setdefault('evidence_status', '未验证')
+        existing.append(rec)
+        added += 1
+    with qa_path.open('w', encoding='utf-8') as fh:
+        for rec in existing:
+            fh.write(json.dumps(rec, ensure_ascii=False) + '\n')
+    sources: dict[str, int] = {}
+    for rec in existing:
+        src = str(rec.get('source') or '未知')
+        sources[src] = sources.get(src, 0) + 1
+    meta = {
+        'total': len(existing),
+        'sources': sources,
+        'updated_at': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+    }
+    with meta_path.open('w', encoding='utf-8') as fh:
+        json.dump(meta, fh, ensure_ascii=False, indent=2)
+    summary = alex_qa_summary(job_id)
+    summary['added'] = added
+    return summary
+
+
+def delete_alex_qa(job_id: str) -> dict[str, Any]:
+    job_dir = _job_dir(job_id)
+    qa_dir = _alex_qa_dir(job_dir)
+    if qa_dir.is_dir():
+        shutil.rmtree(qa_dir)
+    return {'deleted': True}
+
+
+def alex_qa_summary(job_id: str) -> dict[str, Any]:
+    records = load_alex_qa(job_id)
+    if not records:
+        return {'total': 0, 'sources': {}, 'preview': [], 'top_questions': [], 'last_updated': None, 'exports': _alex_qa_exports(job_id)}
+    sources: dict[str, int] = {}
+    for rec in records:
+        src = str(rec.get('source') or '未知')
+        sources[src] = sources.get(src, 0) + 1
+    freq: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        q = str(rec.get('question') or '').strip()
+        if not q:
+            continue
+        entry = freq.setdefault(q, {'question': q, 'count': 0, 'asins': set(), 'sample_answer': ''})
+        entry['count'] += 1
+        if rec.get('asin'):
+            entry['asins'].add(str(rec['asin']))
+        if not entry['sample_answer'] and rec.get('answer'):
+            entry['sample_answer'] = str(rec['answer'])[:160]
+    top = sorted(freq.values(), key=lambda x: x['count'], reverse=True)[:15]
+    for entry in top:
+        entry['asins'] = sorted(entry['asins'])[:5]
+    meta_path = _alex_qa_meta(_job_dir(job_id))
+    last_updated = None
+    if meta_path.is_file():
+        try:
+            last_updated = json.loads(meta_path.read_text(encoding='utf-8')).get('updated_at')
+        except Exception:
+            last_updated = None
+    return {
+        'total': len(records),
+        'sources': sources,
+        'preview': records[-3:],
+        'top_questions': top,
+        'last_updated': last_updated,
+        'exports': _alex_qa_exports(job_id),
+    }
+
+
+def _alex_qa_exports(job_id: str) -> list[dict[str, Any]]:
+    export_dir = _alex_qa_dir(_job_dir(job_id)) / "exports"
+    if not export_dir.is_dir():
+        return []
+    exports: list[dict[str, Any]] = []
+    for manifest in export_dir.glob("*.json"):
+        try:
+            value = json.loads(manifest.read_text(encoding="utf-8"))
+            if isinstance(value, dict) and value.get("export_id"):
+                exports.append(value)
+        except (OSError, json.JSONDecodeError):
+            continue
+    return sorted(exports, key=lambda item: str(item.get("created_at") or ""), reverse=True)[:20]
+
+
+def resolve_alex_qa_export(job_id: str, export_id: str) -> tuple[Path | None, str]:
+    if not re.fullmatch(r"[0-9A-Za-z_-]{8,80}", str(export_id or "")):
+        return None, ""
+    path = _alex_qa_dir(_job_dir(job_id)) / "exports" / f"{export_id}.xlsx"
+    return (path if path.is_file() else None), f"Rufus与Alex需求洞察-{export_id}.xlsx"
+
+
+def _alex_qa_context(job_dir: Path, question: str = "") -> str:
+    qa_path = _alex_qa_file(job_dir)
+    if not qa_path.is_file():
+        return ''
+    records: list[dict[str, Any]] = []
+    with qa_path.open('r', encoding='utf-8') as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                try:
+                    records.append(json.loads(line))
+                except Exception:
+                    continue
+    if not records:
+        return ''
+    query_terms = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}", question.lower()))
+    freq: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        q = str(rec.get('question') or '').strip()
+        if not q:
+            continue
+        entry = freq.setdefault(q, {'question': q, 'count': 0, 'answer': '', 'asin': '', 'score': 0})
+        entry['count'] += 1
+        if not entry['answer'] and rec.get('answer'):
+            entry['answer'] = str(rec['answer'])[:120]
+        if not entry['asin'] and rec.get('asin'):
+            entry['asin'] = str(rec['asin'])
+        corpus = f"{q} {rec.get('answer') or ''}".lower()
+        entry['score'] = max(entry['score'], sum(1 for term in query_terms if term in corpus))
+    ranked = sorted(freq.values(), key=lambda x: (x['score'], x['count']), reverse=True)
+    if query_terms and any(item['score'] for item in ranked):
+        ranked = [item for item in ranked if item['score'] > 0][:20]
+    else:
+        ranked = ranked[:12]
+    lines: list[str] = [f"共 {len(records)} 条（来源：{'、'.join(f'{k}={v}' for k, v in _source_counts(records).items())}）"]
+    lines.append('与当前问题相关的问答：')
+    for i, entry in enumerate(ranked, start=1):
+        asin_tag = f"[{entry['asin']}]" if entry.get('asin') else ''
+        lines.append(f"  {i}. {entry['question']} ×{entry['count']} {asin_tag}")
+    lines.append('相关回答：')
+    for i, entry in enumerate(ranked[:12], start=1):
+        lines.append(f"  Q{i}: {entry['question']}")
+        lines.append(f"     A: {entry['answer'] or '（无回答）'}")
+    return '\n'.join(lines)
+
+
+def _source_counts(records: list[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for rec in records:
+        src = str(rec.get('source') or '未知')
+        counts[src] = counts.get(src, 0) + 1
+    return counts
+
+
+_ALEX_DEMAND_TYPES = {"痛点", "爽点", "痒点"}
+_ALEX_VALIDATION_STATES = {"强验证", "评论支持", "问答需求", "冲突", "无法验证"}
+
+
+def _model_json_object(text: str) -> dict[str, Any]:
+    value = str(text or "").lstrip("\ufeff").strip()
+    if value.startswith("```"):
+        value = re.sub(r"^```(?:json)?\s*|\s*```$", "", value, flags=re.IGNORECASE | re.DOTALL).strip()
+    decoder = json.JSONDecoder()
+    candidates = [value]
+    # A common model defect is a trailing comma before a closing bracket.
+    # Repair only that unambiguous syntax error; never invent missing fields.
+    repaired = re.sub(r",\s*([}\]])", r"\1", value)
+    if repaired != value:
+        candidates.append(repaired)
+    last_error: Exception | None = None
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if not isinstance(parsed, dict):
+                raise ValueError("模型JSON顶层必须是对象")
+            return parsed
+        except (json.JSONDecodeError, ValueError) as exc:
+            last_error = exc
+        # Decode the first complete JSON object and safely ignore explanatory
+        # text before or after it. raw_decode avoids the old first-{}/last-{}
+        # slicing bug when the suffix also contains braces.
+        for match in re.finditer(r"\{", candidate):
+            try:
+                parsed, _end = decoder.raw_decode(candidate[match.start():])
+            except json.JSONDecodeError as exc:
+                last_error = exc
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+            last_error = ValueError("模型JSON顶层必须是对象")
+    if isinstance(last_error, ValueError) and "顶层" in str(last_error):
+        raise last_error
+    raise ValueError("模型未返回有效JSON对象") from last_error
+
+
+def _model_message_text(envelope: dict[str, Any], *, is_deepseek: bool) -> str:
+    """Extract OpenAI/Ollama text without exposing response contents in errors."""
+    if is_deepseek:
+        choices = envelope.get("choices") or []
+        message = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text") or part.get("content") or "")
+                for part in content if isinstance(part, dict)
+            )
+        text = str(content or "").strip()
+        reasoning = str(message.get("reasoning_content") or "").strip()
+        # Some compatible gateways place the final JSON in reasoning_content
+        # while returning an empty content field. Use it only as a fallback.
+        if not text and reasoning:
+            text = reasoning
+        if not text:
+            finish = str((choices[0] or {}).get("finish_reason") or "") if choices else ""
+            raise ValueError(
+                "模型返回空文本"
+                f"（choices={len(choices)}，content长度=0，reasoning长度={len(reasoning)}，finish_reason={finish or '未知'}）"
+            )
+        return text
+    content = ((envelope.get("message") or {}).get("content") or "")
+    if not str(content).strip():
+        raise ValueError("本地模型返回空文本")
+    return str(content)
+
+
+def _alex_classification_items(parsed: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize a small set of explicit provider wrappers without weakening validation."""
+    candidates: Any = parsed.get("items")
+    if candidates is None:
+        for key in ("results", "classifications"):
+            if isinstance(parsed.get(key), list):
+                candidates = parsed[key]
+                break
+    if candidates is None and isinstance(parsed.get("data"), dict):
+        candidates = parsed["data"].get("items")
+    if candidates is None and parsed.get("qa_id"):
+        candidates = [parsed]
+    if not isinstance(candidates, list):
+        safe_keys = sorted(str(key)[:40] for key in parsed.keys())[:12]
+        raise ValueError(f"模型JSON缺少items数组（顶层字段：{','.join(safe_keys) or '空'}）")
+    if not all(isinstance(item, dict) for item in candidates):
+        raise ValueError("模型items包含非对象项")
+    return candidates
+
+
+def _alex_delimited_items(text: str) -> list[dict[str, Any]]:
+    """解析定界符格式，兼容真正Tab、字面量<TAB>、竖线分隔三种形式。"""
+    raw_text = str(text or "")
+    # 去掉可能的 Markdown 代码块包裹
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:\w+)?\s*|\s*```$", "", cleaned, flags=re.MULTILINE).strip()
+
+    # 统一换行，找出所有 ITEM 开头的行
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip().startswith("ITEM")]
+    if not lines:
+        raise ValueError("定界符格式未找到任何 ITEM 开头的行")
+
+    items: list[dict[str, Any]] = []
+    tsv_errors: list[str] = []
+    pipe_errors: list[str] = []
+
+    for line in lines:
+        parts = None
+        # 尝试1：真正的制表符
+        if "\t" in line:
+            parts = line.split("\t")
+        # 尝试2：字面量 <TAB>
+        elif "<TAB>" in line:
+            parts = line.split("<TAB>")
+        # 尝试3：竖线分隔
+        elif "|" in line:
+            parts = line.split("|")
+
+        if parts is None or len(parts) != 7:
+            err = f"字段数量错误：期望7段，实际{len(parts) if parts else 0}段"
+            if "|" in line:
+                pipe_errors.append(err)
+            else:
+                tsv_errors.append(err)
+            continue
+
+        _prefix, qa_id, demand_type, demand_label, related_labels_str, validation_status, confidence_str = parts
+        related = [label.strip() for label in str(related_labels_str).split("、") if label.strip()]
+        try:
+            confidence = float(confidence_str)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("置信度必须是数字") from exc
+        items.append({
+            "qa_id": str(qa_id).strip(),
+            "demand_type": str(demand_type).strip(),
+            "demand_label": str(demand_label).strip(),
+            "related_review_labels": related,
+            "validation_status": str(validation_status).strip(),
+            "confidence_score": confidence,
+        })
+
+    if not items:
+        raise ValueError(
+            f"定界符解析全部失败。"
+            f"TSV错误: {tsv_errors[:2] or '无'}; "
+            f"竖线错误: {pipe_errors[:2] or '无'}"
+        )
+    return items
+
+
+def _alex_label_catalog(report: dict[str, Any], limit_per_type: int | None = None) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    by_type: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_label: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in report.get("aggregates") or []:
+        if not isinstance(row, dict):
+            continue
+        label = str(row.get("canonical_zh") or row.get("canonical_en") or "").strip()
+        if not label:
+            continue
+        by_type[str(row.get("type") or "其他")].append(row)
+        by_label[label].append(row)
+    compact: list[dict[str, Any]] = []
+    for item_type, rows in by_type.items():
+        ordered = sorted(rows, key=lambda item: float(item.get("mention_count") or 0), reverse=True)
+        if limit_per_type is not None:
+            ordered = ordered[:limit_per_type]
+        seen_labels: set[str] = set()
+        for row in ordered:
+            label = str(row.get("canonical_zh") or row.get("canonical_en"))
+            if label in seen_labels:
+                continue
+            seen_labels.add(label)
+            compact.append({
+                "标签": label,
+                "类型": item_type,
+                "提及数": int(row.get("mention_count") or 0),
+            })
+    return compact, dict(by_label)
+
+
+def _enrich_alex_scope(records: list[dict[str, Any]], report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Join imported Q&A to the task's provider-derived variant catalog without category-specific rules."""
+    catalog = [row for row in (report.get("子体分类概览") or []) if isinstance(row, dict)]
+    by_child: dict[str, dict[str, Any]] = {}
+    parents: set[str] = set()
+    children_by_parent: defaultdict[str, list[str]] = defaultdict(list)
+    aggregate_asins = {str(row.get("asin") or "").upper() for row in (report.get("aggregates") or []) if isinstance(row, dict)}
+    for row in catalog:
+        child = str(row.get("子ASIN") or "").upper().strip()
+        parent = str(row.get("父体ASIN") or row.get("父ASIN") or "").upper().strip()
+        if parent:
+            parents.add(parent)
+        if child and child != "未归属":
+            by_child[child] = row
+            if parent and child not in children_by_parent[parent]:
+                children_by_parent[parent].append(child)
+
+    enriched: list[dict[str, Any]] = []
+    for record in records:
+        item = dict(record)
+        asin = str(item.get("asin") or "").upper().strip()
+        row = by_child.get(asin)
+        if row:
+            parent = str(row.get("父体ASIN") or row.get("父ASIN") or "").upper().strip()
+            attributes = [
+                f"{value.get('字段')}={value.get('值')}"
+                for value in (row.get("动态筛选属性") or [])
+                if isinstance(value, dict) and value.get("字段") and value.get("值")
+            ]
+            item["parent_asin"] = item.get("parent_asin") or parent
+            item["leaf_asin"] = asin
+            item["model"] = item.get("model") or row.get("型号显示名") or row.get("标准型号键") or ""
+            item["dynamic_attributes"] = "、".join(attributes)
+            item["asin_path"] = str(row.get("层级路径") or " > ".join(value for value in (parent, asin) if value))
+            item["scope_status"] = "子体明确"
+        elif asin and asin in parents:
+            item["parent_asin"] = item.get("parent_asin") or asin
+            item["asin_path"] = asin
+            item["scope_child_asins"] = "、".join(children_by_parent.get(asin, []))
+            item["scope_status"] = "父体共享"
+        elif asin and asin in aggregate_asins:
+            item["leaf_asin"] = asin
+            item["asin_path"] = asin
+            item["scope_status"] = "独立ASIN明确"
+        else:
+            item["leaf_asin"] = asin
+            item["scope_status"] = "归属不明"
+        enriched.append(item)
+    return enriched
+
+
+def _apply_alex_scope_mode(records: list[dict[str, Any]], report: dict[str, Any], scope_mode: str) -> list[dict[str, Any]]:
+    """为未携带 ASIN 的材料应用用户明确选择的任务范围。"""
+    if scope_mode not in {"product", "product_and_competitors", "source_asin"}:
+        raise ValueError("问答分析范围无效")
+    unresolved = [item for item in records if item.get("scope_status") == "归属不明"]
+    if scope_mode == "source_asin":
+        if unresolved:
+            raise ValueError(f"有 {len(unresolved)} 条材料没有可识别的 ASIN；请选择“仅产品”或“产品与竞品”，或补充 ASIN 后重试")
+        return records
+    aggregate_asins = {
+        str(row.get("asin") or "").upper().strip()
+        for row in (report.get("aggregates") or []) if isinstance(row, dict) and row.get("asin")
+    }
+    product = str(report.get("产品ASIN") or "").upper().strip()
+    members = {str(value).upper().strip() for value in (report.get("产品成员ASIN") or []) if str(value).strip()}
+    competitors = {str(value).upper().strip() for value in (report.get("竞品ASIN") or []) if str(value).strip()}
+    allowed = aggregate_asins if scope_mode == "product_and_competitors" else ((members | {product}) & aggregate_asins)
+    if not allowed:
+        raise ValueError("当前任务结构化结果没有可用于该范围的 ASIN 评论标签")
+    scope_name = "产品与竞品" if scope_mode == "product_and_competitors" else "仅产品"
+    output: list[dict[str, Any]] = []
+    for source in records:
+        item = dict(source)
+        if item.get("scope_status") == "归属不明":
+            item["parent_asin"] = product if scope_mode == "product" else ""
+            item["scope_child_asins"] = "、".join(sorted(allowed))
+            item["scope_status"] = "任务全体" if scope_mode == "product_and_competitors" else "任务产品"
+            item["asin_path"] = f"当前任务 > {scope_name}"
+            item["scope_display"] = f"{scope_name}（{len(allowed)} 个有评论标签的 ASIN）"
+        output.append(item)
+    return output
+
+
+def _alex_dynamic_scope(report: dict[str, Any], scope_mode: str, filter_query: str = "") -> dict[str, Any]:
+    """Resolve a user phrase against provider-derived attributes; never guess or fall back to all rows."""
+    if scope_mode not in {"product", "product_and_competitors"}:
+        raise ValueError("问答分析范围无效")
+    catalog = [
+        row for row in (report.get("子体分类概览") or [])
+        if isinstance(row, dict) and str(row.get("子ASIN") or "") not in {"", "未归属"}
+    ]
+    product = str(report.get("产品ASIN") or "").upper().strip()
+    members = {str(value).upper().strip() for value in (report.get("产品成员ASIN") or []) if str(value).strip()}
+    if scope_mode == "product":
+        product_catalog = [
+            row for row in catalog
+            if str(row.get("父体ASIN") or row.get("父ASIN") or "").upper().strip() == product
+            or str(row.get("子ASIN") or "").upper().strip() in members
+        ]
+        if product_catalog:
+            catalog = product_catalog
+    query = str(filter_query or "").strip()
+    if not query:
+        selected, criteria = catalog, []
+    else:
+        selected, criteria = _select_variant_rows(catalog, query)
+        if not criteria:
+            raise ValueError("未从当前任务的动态属性中识别出筛选条件；请明确属性和值后重试")
+        if not selected:
+            raise ValueError(f"筛选条件没有匹配任何子体：{' + '.join(criteria)}；已停止生成，不会回退到全量")
+    aggregate_asins = {
+        str(row.get("asin") or "").upper().strip()
+        for row in (report.get("aggregates") or []) if isinstance(row, dict) and row.get("asin")
+    }
+    selected_asins = sorted({str(row.get("子ASIN") or "").upper().strip() for row in selected} & aggregate_asins)
+    if query and not selected_asins:
+        raise ValueError("匹配到的子体没有可用评论分析数据；已停止生成，不会使用其他型号代替")
+    matched_reviews = sum(int(row.get("归属评论数") or 0) for row in selected if str(row.get("子ASIN") or "").upper().strip() in selected_asins)
+    return {
+        "filter_query": query,
+        "criteria": criteria,
+        "matched_asins": selected_asins,
+        "matched_variants": len(selected),
+        "total_variants": len(catalog),
+        "excluded_variants": max(0, len(catalog) - len(selected)),
+        "matched_reviews": matched_reviews,
+        "low_sample_warning": bool(query and matched_reviews < 30),
+    }
+
+
+def preview_alex_qa_scope(job_id: str, scope_mode: str = "product", filter_query: str = "") -> dict[str, Any]:
+    result_path = _job_dir(job_id) / _DOWNLOADS["json"][0]
+    if not result_path.is_file():
+        raise ValueError("评论分析尚未完成，无法预览筛选范围")
+    report = json.loads(result_path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        raise ValueError("评论分析结构化结果无效")
+    return _alex_dynamic_scope(report, scope_mode, filter_query)
+
+
+def _restrict_alex_records_to_asins(records: list[dict[str, Any]], allowed_asins: set[str], scope_label: str) -> list[dict[str, Any]]:
+    """Keep stored source material intact while restricting the generated artifact."""
+    output: list[dict[str, Any]] = []
+    for source in records:
+        item = dict(source)
+        leaf = str(item.get("leaf_asin") or item.get("asin") or "").upper().strip()
+        if leaf and item.get("scope_status") in {"子体明确", "独立ASIN明确"}:
+            if leaf not in allowed_asins:
+                continue
+        else:
+            existing = {value for value in str(item.get("scope_child_asins") or "").upper().split("、") if value}
+            narrowed = sorted((existing & allowed_asins) if existing else allowed_asins)
+            if not narrowed:
+                continue
+            item["scope_child_asins"] = "、".join(narrowed)
+            item["scope_status"] = "动态属性筛选"
+            item["scope_display"] = f"{scope_label}（{len(narrowed)} 个有评论标签的子ASIN）"
+            item["asin_path"] = f"当前任务 > {scope_label}"
+        output.append(item)
+    if not output:
+        raise ValueError("筛选后没有可用于交叉验证的 Rufus/Alex 材料；原始材料未删除")
+    return output
+
+
+def _request_alex_classification(batch: list[dict[str, Any]], label_catalog: list[dict[str, Any]], model_choice: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """逐条分类，单条失败不终止整个流程。返回(成功结果, 失败列表)。"""
+    classified: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    for record in batch:
+        qa_id = str(record.get("qa_id") or "unknown")
+        try:
+            candidates = _alex_candidate_labels(record, label_catalog)
+            result = _request_alex_classification_inner([record], candidates, model_choice)
+            classified.extend(result)
+        except Exception as exc:
+            failed.append({
+                "qa_id": qa_id,
+                "question": str(record.get("question") or "")[:100],
+                "error": str(exc)[:200],
+                "status": "failed",
+            })
+    return classified, failed
+
+
+def _alex_candidate_labels(
+    record: dict[str, Any],
+    label_catalog: list[dict[str, Any]],
+    *,
+    max_total: int = 24,
+    fallback_per_type: int = 2,
+) -> list[dict[str, Any]]:
+    """按当前问答检索小型候选集；无明显词面匹配时保留各类型高频标签。"""
+    text = " ".join(str(record.get(key) or "") for key in ("question", "answer", "model", "dynamic_attributes")).lower()
+    compact_text = re.sub(r"\s+", "", text)
+    scored: list[tuple[float, int, int, dict[str, Any]]] = []
+    by_type: defaultdict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    for index, item in enumerate(label_catalog):
+        label = str(item.get("标签") or "").strip()
+        if not label:
+            continue
+        mentions = int(item.get("提及数") or 0)
+        label_lower = label.lower()
+        compact_label = re.sub(r"\s+", "", label_lower)
+        overlap = 1.0 if compact_label and compact_label in compact_text else difflib.SequenceMatcher(None, compact_label, compact_text).ratio()
+        scored.append((overlap, mentions, -index, item))
+        by_type[str(item.get("类型") or "其他")].append((mentions, item))
+
+    chosen: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(item: dict[str, Any]) -> None:
+        label = str(item.get("标签") or "")
+        if label and label not in seen and len(chosen) < max_total:
+            seen.add(label)
+            chosen.append(item)
+
+    # 先保留明显相关项，再用各评论类型的高频标签兜底，防止跨品类时候选集为空。
+    for score, _mentions, _index, item in sorted(scored, reverse=True, key=lambda value: value[:3]):
+        if score < 0.18:
+            break
+        add(item)
+    for rows in by_type.values():
+        for _mentions, item in sorted(rows, reverse=True, key=lambda value: value[0])[:fallback_per_type]:
+            add(item)
+    return chosen
+
+
+def _request_alex_classification_inner(batch: list[dict[str, Any]], label_catalog: list[dict[str, Any]], model_choice: str = "") -> list[dict[str, Any]]:
+    if len(batch) != 1:
+        raise ValueError("Alex问答分类必须逐条执行")
+    settings = get_settings()
+    prompt = (
+        "你负责把一条真实的 Rufus/Alex 购买前消费者问答拆分和分类。\n"
+        "只能使用输入数据，不得补充产品常识。痛点=必须满足且失败会造成差评/退货/核心任务失败；"
+        "爽点=超出基本预期并推动好评；痒点=锦上添花、缺失通常不造成核心失败。三类必须互斥。\n"
+        "规格、价格、包装、容量等比较材料本身只表示购买决策信息需求，通常归为痒点；"
+        "只有材料明确出现失败、损坏、退货、无法完成核心任务等负面事实时才归为痛点。\n"
+        "重要：若问答被分类为痛点，related_review_labels 必须优先选择类型为 pain_point 或 unmet_need 的候选差评标签；"
+        "候选存在差评类标签时必须至少选择一个，禁止只选 selling_point 好评类标签。\n"
+        "不要输出 JSON、Markdown、解释或任何多余文字。每个主题只输出一行，严格按照以下格式：\n"
+        "第一列必须是字面量三个字母：ITEM\n"
+        "然后用真正的制表符分隔，共7列：\n"
+        "ITEM <制表符> qa_id <制表符> 需求分类 <制表符> 需求母标签 <制表符> 评论标签 <制表符> 验证状态 <制表符> 置信度\n"
+        "其中：需求分类只能是痛点/爽点/痒点；验证状态只能是评论支持/问答需求/冲突/无法验证；"
+        "评论标签多个用中文顿号、分隔，没有标签时为空；置信度是0到1之间的小数。\n"
+        "当一个回答或调研材料包含多个彼此独立的需求主题时，按主题拆成2至5行并复用同一qa_id，"
+        "不得把价格、规格、包装、性能等不同主题压成一行；没有匹配评论时评论标签留空。\n\n"
+        f"候选评论标签：{json.dumps(label_catalog, ensure_ascii=False, separators=(',', ':'))}\n"
+        f"Rufus/Alex问答：{json.dumps(batch, ensure_ascii=False, separators=(',', ':'))}"
+    )
+    import requests
+    last_error: Exception | None = None
+    delim_errors: list[str] = []
+    # 根据悬浮窗选择的模型，选不同的 endpoint 和 model_id
+    is_deepseek = model_choice in {'deepseek_v4_1_flash', 'deepseek_v4_flash'}
+    if is_deepseek:
+        endpoint = settings.deepseek_base_url
+        model_id = settings.deepseek_flash_model_id
+        api_key = settings.deepseek_api_key
+        if not api_key:
+            raise ValueError('云端模型未配置：后端缺少 DEEPSEEK_API_KEY，请联系管理员')
+        headers = {'Authorization': f'Bearer {api_key}'}
+    else:
+        endpoint = settings.review_intelligence_model_endpoint
+        model_id = settings.review_intelligence_model_id
+        headers = {}
+    for _ in range(2):
+        try:
+            payload = {
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+            }
+            if is_deepseek:
+                payload.update({"temperature": 0.1, "max_tokens": 8000})
+            else:
+                payload.update({"format": "json", "options": {"temperature": 0.1, "num_predict": 5000}})
+            response = requests.post(
+                endpoint,
+                json=payload,
+                headers=headers,
+                timeout=300,
+            )
+            http_status = response.status_code
+            response.raise_for_status()
+            envelope = response.json()
+            content = _model_message_text(envelope, is_deepseek=is_deepseek)
+            content_len = len(content)
+            finish_reason = str((envelope.get("choices") or [{}])[0].get("finish_reason") or "unknown")
+            delim_error: Exception | None = None
+            try:
+                items = _alex_delimited_items(content)
+            except ValueError as exc:
+                delim_error = exc
+                delim_errors.append(str(exc)[:100])
+                # 兼容旧模型仍返回 JSON 的情况
+                parsed = _model_json_object(content)
+                items = _alex_classification_items(parsed)
+            candidate_labels = {str(value.get("标签") or "") for value in label_catalog}
+            for item in items:
+                if str(item.get("demand_type") or "") not in _ALEX_DEMAND_TYPES:
+                    raise ValueError("模型返回了无效的需求类型")
+                if str(item.get("validation_status") or "") not in _ALEX_VALIDATION_STATES:
+                    raise ValueError("模型返回了无效的验证状态")
+                if not isinstance(item.get("related_review_labels"), list):
+                    raise ValueError("模型相关评论标签必须是数组")
+                item["related_review_labels"] = [
+                    str(value) for value in item["related_review_labels"] if str(value) in candidate_labels
+                ]
+                try:
+                    score = float(item.get("confidence_score"))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("模型置信度必须是0到1之间的数字") from exc
+                if not 0 <= score <= 1:
+                    raise ValueError("模型置信度必须是0到1之间的数字")
+                label = str(item.get("demand_label") or "").strip()
+                if not label:
+                    raise ValueError("模型需求母标签为空")
+                demand_type = str(item.get("demand_type") or "")
+                item.setdefault("topic_question", str(batch[0].get("question") or f"{label}相关问题").strip())
+                item.setdefault("topic_answer_summary", str(batch[0].get("answer") or "").strip()[:500])
+                improvement_prefix = {"痛点": "优先消除", "爽点": "保持并强化", "痒点": "评估并验证"}[demand_type]
+                item.setdefault("improvement", f"{improvement_prefix}“{label}”相关需求，并持续用评论证据验证。")
+                item.setdefault("product_fact_status", "未提供事实")
+                item.setdefault("product_fact_basis", "")
+            expected = {str(item["qa_id"]) for item in batch}
+            actual = {str(item.get("qa_id") or "") for item in items if isinstance(item, dict)}
+            counts = Counter(str(item.get("qa_id") or "") for item in items if isinstance(item, dict))
+            if actual != expected or any(counts[qa_id] < 1 or counts[qa_id] > 5 for qa_id in expected):
+                raise ValueError("模型未完整返回本批全部问答")
+            return items
+        except Exception as exc:
+            last_error = exc
+            # 记录脱敏的响应状态信息
+            try:
+                req_details = f"HTTP={http_status}, content_len={content_len}, finish={finish_reason}"
+            except NameError:
+                req_details = "请求未完成"
+    delim_summary = "; ".join(delim_errors[-2:]) or "无"
+    raise ValueError(
+        f"Alex问答分类连续失败2次。{req_details}。"
+        f"JSON错误={_safe_error_message(last_error)}；"
+        f"定界符错误={delim_summary}"
+    )
+
+
+def _backfill_negative_labels_for_pain(item: dict[str, Any], label_rows: dict[str, list[dict[str, Any]]]) -> None:
+    """痛点问答若未关联任何差评类标签，按语义相似度自动补选候选中的差评标签（模型漏选兜底）。"""
+    if str(item.get("demand_type") or "") != "痛点":
+        return
+    related = [str(value) for value in (item.get("related_review_labels") or [])]
+    has_negative = any(
+        row.get("type") in {"pain_point", "unmet_need"}
+        for label in related for row in label_rows.get(label, [])
+    )
+    if has_negative:
+        return
+    negative_candidates: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for label, rows in label_rows.items():
+        if label in seen:
+            continue
+        if any(row.get("type") in {"pain_point", "unmet_need"} for row in rows):
+            seen.add(label)
+            total = sum(int(row.get("mention_count") or 0) for row in rows)
+            negative_candidates.append((label, total))
+    if not negative_candidates:
+        return
+    anchor = str(item.get("demand_label") or "")
+    related_text = " ".join(related)
+    def score(candidate: tuple[str, int]) -> tuple[float, int]:
+        label = candidate[0]
+        return max(
+            difflib.SequenceMatcher(None, label, anchor).ratio(),
+            difflib.SequenceMatcher(None, label, related_text).ratio(),
+        ), candidate[1]
+    negative_candidates.sort(key=score, reverse=True)
+    best, _ = negative_candidates[0]
+    if best not in related:
+        item["related_review_labels"] = [*related, best]
+        item.setdefault("_backfilled_labels", []).append(best)
+
+
+def _aggregate_alex_insights(
+    classified: list[dict[str, Any]],
+    records_by_id: dict[str, dict[str, Any]],
+    label_rows: dict[str, list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    enriched: list[dict[str, Any]] = []
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    topic_counts: Counter[str] = Counter()
+    for item in classified:
+        qa_id = str(item.get("qa_id") or "")
+        original = dict(records_by_id[qa_id])
+        demand_type = str(item.get("demand_type") or "")
+        if demand_type not in _ALEX_DEMAND_TYPES:
+            raise ValueError(f"{qa_id} 的需求分类无效")
+        label = str(item.get("demand_label") or "").strip()
+        if not label:
+            raise ValueError(f"{qa_id} 的需求母标签为空")
+        _backfill_negative_labels_for_pain(item, label_rows)
+        related = [str(value) for value in (item.get("related_review_labels") or []) if str(value) in label_rows]
+        scope_status = str(original.get("scope_status") or "归属不明")
+        allowed_asins: set[str] = set()
+        if scope_status in {"子体明确", "独立ASIN明确"}:
+            allowed_asins.add(str(original.get("leaf_asin") or original.get("asin") or "").upper())
+        elif scope_status in {"父体共享", "任务产品", "任务全体", "动态属性筛选"}:
+            allowed_asins.update(str(original.get("scope_child_asins") or "").upper().split("、"))
+        elif original.get("scope_child_asins"):
+            # 新增的动态范围状态也必须按已解析的子 ASIN 约束证据，避免状态枚举扩展后再次漏证据。
+            allowed_asins.update(str(original.get("scope_child_asins") or "").upper().split("、"))
+        allowed_asins.discard("")
+        evidence_ids: list[str] = []
+        review_mentions = negative = positive = 0
+        negative_labels: dict[str, int] = {}
+        positive_labels: dict[str, int] = {}
+        matched_row_keys: set[tuple[str, str]] = set()
+        for related_label in related:
+            for row in label_rows[related_label]:
+                row_asin = str(row.get("asin") or "").upper()
+                if not allowed_asins or row_asin not in allowed_asins:
+                    continue
+                matched_row_keys.add((related_label, row_asin))
+                count = int(row.get("mention_count") or 0)
+                review_mentions += count
+                if row.get("type") in {"pain_point", "unmet_need"}:
+                    negative += count
+                    negative_labels[related_label] = negative_labels.get(related_label, 0) + count
+                elif row.get("type") == "selling_point":
+                    positive += count
+                    positive_labels[related_label] = positive_labels.get(related_label, 0) + count
+                evidence_ids.extend(str(value) for value in (row.get("evidence_review_keys") or [])[:5])
+        validation = str(item.get("validation_status") or "")
+        if validation not in _ALEX_VALIDATION_STATES:
+            validation = "评论支持" if related else "问答需求"
+        if validation in {"强验证", "评论支持", "冲突"} and not matched_row_keys:
+            validation = "问答需求"
+        elif validation == "强验证":
+            validation = "评论支持"
+        elif matched_row_keys and validation in {"问答需求", "无法验证"}:
+            validation = "评论支持"
+        conflict_reason = ""
+        if negative > 0 and positive > 0:
+            validation = "冲突"
+            conflict_reason = f"同一需求同时匹配差评证据{negative}条与好评证据{positive}条，需结合具体规格核对"
+        elif demand_type == "痛点" and negative == 0:
+            validation = "冲突" if positive > 0 else "问答需求"
+            if positive > 0:
+                conflict_reason = "问答被判为痛点，但当前范围只匹配到好评证据"
+        elif demand_type == "爽点" and positive == 0:
+            validation = "冲突" if negative > 0 else "问答需求"
+            if negative > 0:
+                conflict_reason = "问答被判为爽点，但当前范围只匹配到差评证据"
+        fact_status = str(item.get("product_fact_status") or "未提供事实")
+        if fact_status not in {"事实支持", "事实冲突", "未提供事实"}:
+            fact_status = "未提供事实"
+        fact_basis = str(item.get("product_fact_basis") or "").strip()
+        if fact_status == "事实冲突":
+            validation = "冲突"
+            conflict_reason = "；".join(filter(None, [conflict_reason, f"商品属性冲突：{fact_basis or '模型未给出依据'}"]))
+        score = max(0.0, min(1.0, float(item.get("confidence_score") or 0)))
+        confidence = "高" if score >= 0.9 else "中（待确认）" if score >= 0.7 else "低（风险提示）"
+        topic_counts[qa_id] += 1
+        topic_question = str(item.get("topic_question") or "").strip() or f"{label}相关问题"
+        topic_answer = str(item.get("topic_answer_summary") or "").strip()
+        if not topic_answer:
+            topic_answer = str(original.get("answer") or "").strip()[:500]
+        original.update({
+            "topic_id": f"{qa_id}-{topic_counts[qa_id]:02d}",
+            "source_qa_id": qa_id,
+            "topic_question": topic_question,
+            "topic_answer_summary": topic_answer,
+            "demand_type": demand_type, "demand_label": label,
+            "related_review_labels": "、".join(related),
+            "review_evidence_ids": "、".join(dict.fromkeys(evidence_ids)),
+            "negative_review_count": negative,
+            "positive_review_count": positive,
+            "review_mention_count": review_mentions,
+            "negative_review_summary": "；".join(f"{name}（{count}条）" for name, count in sorted(negative_labels.items(), key=lambda value: (-value[1], value[0]))) or "无匹配差评证据",
+            "positive_review_summary": "；".join(f"{name}（{count}条）" for name, count in sorted(positive_labels.items(), key=lambda value: (-value[1], value[0]))) or "无匹配好评证据",
+            "evidence_status": validation, "confidence": confidence,
+            "product_fact_status": fact_status, "product_fact_basis": fact_basis,
+            "conflict_reason": conflict_reason,
+        })
+        enriched.append(original)
+        key = (demand_type, label)
+        group = grouped.setdefault(key, {
+            "demand_type": demand_type, "demand_label": label, "question_count": 0,
+            "negative_review_count": 0, "positive_review_count": 0, "review_mention_count": 0,
+            "parent_asins": set(), "asins": set(), "models": set(), "review_evidence_ids": set(),
+            "review_labels": set(), "review_scope_rows": set(),
+            "validation_states": [], "confidences": [], "representative_question": "",
+            "representative_answer": "", "improvement": str(item.get("improvement") or "").strip(),
+            "negative_review_summaries": set(), "positive_review_summaries": set(), "scope_displays": set(),
+            "fact_states": [], "fact_bases": set(), "conflict_reasons": set(),
+        })
+        group["question_count"] += 1
+        group["review_labels"].update(related)
+        group["review_scope_rows"].update(matched_row_keys)
+        for field, target in (("parent_asin", "parent_asins"), ("asin", "asins"), ("model", "models")):
+            if original.get(field):
+                group[target].add(str(original[field]))
+        group["review_evidence_ids"].update(evidence_ids)
+        group["validation_states"].append(validation)
+        group["fact_states"].append(fact_status)
+        if fact_basis:
+            group["fact_bases"].add(fact_basis)
+        if conflict_reason:
+            group["conflict_reasons"].add(conflict_reason)
+        if original.get("scope_display") or original.get("asin_path"):
+            group["scope_displays"].add(str(original.get("scope_display") or original.get("asin_path")))
+        group["confidences"].append(score)
+        group["representative_question"] = group["representative_question"] or topic_question
+        group["representative_answer"] = group["representative_answer"] or topic_answer
+        if original.get("negative_review_summary") != "无匹配差评证据":
+            group["negative_review_summaries"].add(str(original["negative_review_summary"]))
+        if original.get("positive_review_summary") != "无匹配好评证据":
+            group["positive_review_summaries"].add(str(original["positive_review_summary"]))
+    insights: list[dict[str, Any]] = []
+    base_score = {"痛点": 300, "爽点": 200, "痒点": 100}
+    status_rank = {"冲突": 5, "强验证": 4, "评论支持": 3, "问答需求": 2, "无法验证": 1}
+    for group in grouped.values():
+        negative = positive = review_count = 0
+        evidence_ids: set[str] = set(group["review_evidence_ids"])
+        for related_label, row_asin in group["review_scope_rows"]:
+            for row in label_rows.get(related_label, []):
+                if str(row.get("asin") or "").upper() != row_asin:
+                    continue
+                count = int(row.get("mention_count") or 0)
+                review_count += count
+                if row.get("type") in {"pain_point", "unmet_need"}:
+                    negative += count
+                elif row.get("type") == "selling_point":
+                    positive += count
+                evidence_ids.update(str(value) for value in (row.get("evidence_review_keys") or [])[:5])
+        group["negative_review_count"] = negative
+        group["positive_review_count"] = positive
+        group["review_mention_count"] = review_count
+        q_count = int(group["question_count"])
+        aligned_review_count = (
+            negative if group["demand_type"] == "痛点"
+            else positive if group["demand_type"] == "爽点"
+            else review_count
+        )
+        importance = base_score[group["demand_type"]] + min(40, q_count * 5) + min(40, aligned_review_count)
+        status = max(group["validation_states"], key=lambda value: status_rank.get(value, 0))
+        avg_confidence = sum(group["confidences"]) / max(1, len(group["confidences"]))
+        insights.append({
+            **{key: value for key, value in group.items() if key not in {"parent_asins", "asins", "models", "review_evidence_ids", "review_labels", "review_scope_rows", "validation_states", "confidences", "negative_review_summaries", "positive_review_summaries", "scope_displays", "fact_states", "fact_bases", "conflict_reasons"}},
+            "parent_asins": "、".join(sorted(group["parent_asins"])),
+            "asins": "、".join(sorted(group["asins"])),
+            "models": "、".join(sorted(group["models"])),
+            "scope_display": "、".join(sorted(group["scope_displays"])),
+            "review_evidence_ids": "、".join(sorted(evidence_ids)),
+            "negative_review_summary": "；".join(sorted(group["negative_review_summaries"])) or "无匹配差评证据",
+            "positive_review_summary": "；".join(sorted(group["positive_review_summaries"])) or "无匹配好评证据",
+            "validation_status": status,
+            "product_fact_status": "事实冲突" if "事实冲突" in group["fact_states"] else "事实支持" if "事实支持" in group["fact_states"] else "未提供事实",
+            "product_fact_basis": "；".join(sorted(group["fact_bases"])),
+            "conflict_reason": "；".join(sorted(group["conflict_reasons"])),
+            "confidence": "高" if avg_confidence >= 0.9 else "中（待确认）" if avg_confidence >= 0.7 else "低（风险提示）",
+            "priority": "P0" if group["demand_type"] == "痛点" else "P1" if group["demand_type"] == "爽点" else "P2",
+            "importance_score": importance,
+        })
+    insights.sort(key=lambda item: (-int(item["importance_score"]), str(item["demand_label"])))
+    return enriched, insights
+
+
+def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str = "") -> None:
+    """生成仅含问答证据和三点需求的运营精简工作簿。"""
+    from openpyxl import Workbook
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+    from openpyxl.utils import get_column_letter
+
+    # 加载原始问答数据（如果传了 job_id）
+    raw_qa_items = []
+    if job_id:
+        try:
+            raw_qa_items = load_alex_qa(job_id)
+            # 过滤掉 AI 模拟的
+            raw_qa_items = [r for r in raw_qa_items if str(r.get("source") or "").lower() not in {"ai_simulated", "ai模拟"}]
+        except Exception:
+            raw_qa_items = []
+
+    # 判断是否主要是中文
+    def _is_mostly_chinese(text: str) -> bool:
+        if not text:
+            return True
+        chinese_chars = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
+        total_chars = len(text.strip())
+        if total_chars == 0:
+            return True
+        return chinese_chars / total_chars > 0.3
+
+    # 调用本地 Ollama 批量翻译
+    def _batch_translate_to_chinese(texts: list[str]) -> list[str]:
+        if not texts:
+            return []
+        # 过滤掉空的和已经是中文的
+        need_translate = []
+        results = [""] * len(texts)
+        for i, text in enumerate(texts):
+            if not text or not text.strip():
+                results[i] = ""
+            elif _is_mostly_chinese(text):
+                results[i] = ""  # 已经是中文，不用翻译
+            else:
+                need_translate.append((i, text[:2000]))
+        
+        if not need_translate:
+            return results
+        
+        try:
+            import requests
+            from app.core.config import get_settings
+            settings = get_settings()
+            endpoint = settings.review_intelligence_model_endpoint
+            model_id = settings.review_intelligence_model_id
+            
+            # 构造批量翻译 prompt
+            numbered = "\n".join([f"{i+1}. {t}" for i, (_, t) in enumerate(need_translate)])
+            prompt = f"""把下面的英文逐条翻译成简体中文。严格按编号输出，每条一行，格式：编号. 翻译结果。只输出翻译，不要解释，不要加引号。
+
+{numbered}"""
+            
+            body = {
+                "model": model_id,
+                "messages": [
+                    {"role": "system", "content": "你是翻译助手。严格按编号输出翻译结果。"},
+                    {"role": "user", "content": prompt},
+                ],
+                "stream": False,
+                "options": {"temperature": 0.1, "num_predict": 8000},
+            }
+            resp = requests.post(endpoint, json=body, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            content = data.get("message", {}).get("content", "").strip()
+            
+            # 解析返回结果
+            lines = [l.strip() for l in content.split("\n") if l.strip()]
+            for line in lines:
+                # 匹配 "1. xxx" 格式
+                if "." in line:
+                    parts = line.split(".", 1)
+                    try:
+                        idx = int(parts[0].strip()) - 1
+                        if 0 <= idx < len(need_translate):
+                            orig_idx, _ = need_translate[idx]
+                            results[orig_idx] = parts[1].strip()
+                    except (ValueError, IndexError):
+                        continue
+        except Exception:
+            pass  # 失败就留空
+        return results
+
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    header_font = Font(color="FFFFFF", bold=True)
+
+    qa_items = list(report.get("Alex问答") or [])
+    insight_items = list(report.get("Alex需求洞察") or [])
+    failed_items = [item for item in (report.get("Alex分类失败") or []) if isinstance(item, dict)]
+    evidence_items = [item for item in qa_items if item.get("review_evidence_ids")]
+    scoped_items = [item for item in qa_items if item.get("scope_status") != "归属不明"]
+    coverage = len(evidence_items) / len(qa_items) if qa_items else 0
+    scope_meta = report.get("Alex筛选口径") if isinstance(report.get("Alex筛选口径"), dict) else {}
+    scope_note = ""
+    if scope_meta.get("criteria"):
+        scope_note = (
+            f"｜筛选 {' + '.join(str(value) for value in scope_meta['criteria'])}"
+            f"｜匹配子体 {scope_meta.get('matched_variants', 0)}/{scope_meta.get('total_variants', 0)}"
+            f"｜排除 {scope_meta.get('excluded_variants', 0)}"
+            f"｜材料纳入 {scope_meta.get('source_records_included', len(qa_items))}/{scope_meta.get('source_records_total', len(qa_items))}"
+        )
+    source_total = int(scope_meta.get("source_records_total") or len({str(item.get("source_qa_id") or item.get("qa_id") or "") for item in qa_items}))
+
+    def add_sheet(name: str, purpose: str, headers: list[str], rows: list[list[Any]], widths: list[int]):
+        sheet = workbook.create_sheet(name)
+        sheet.append([name])
+        sheet.append([purpose])
+        sheet.append([f"原始材料 {source_total} 条｜拆分主题 {len(qa_items)} 个｜已确定范围 {len(scoped_items)} 个｜匹配评论证据 {len(evidence_items)} 个｜证据覆盖率 {coverage:.1%}{scope_note}"])
+        sheet.append([])
+        sheet.append(headers)
+        for row in rows:
+            sheet.append(row)
+        sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+        sheet.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(headers))
+        sheet.merge_cells(start_row=3, start_column=1, end_row=3, end_column=len(headers))
+        sheet["A1"].font = Font(size=16, bold=True, color="1F4E78")
+        sheet["A2"].font = Font(color="475569")
+        sheet["A3"].font = Font(bold=True, color="9C6500" if coverage < 1 else "006100")
+        for cell in sheet[5]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for row in sheet.iter_rows(min_row=6):
+            for cell in row:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+        for index, width in enumerate(widths, start=1):
+            sheet.column_dimensions[get_column_letter(index)].width = width
+        sheet.freeze_panes = "A6"
+        if rows:
+            table = Table(displayName=f"QaData{len(workbook.worksheets)}", ref=f"A5:{get_column_letter(len(headers))}{len(rows) + 5}")
+            table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True, showFirstColumn=False, showLastColumn=False)
+            sheet.add_table(table)
+        return sheet
+
+    def scope_text(item: dict[str, Any]) -> str:
+        return str(item.get("scope_display") or item.get("asin_path") or item.get("scope_status") or "未确定")
+
+    def evidence_count(item: dict[str, Any], key: str) -> Any:
+        return int(item.get(key) or 0)
+
+    qa_rows = [[
+        item.get("topic_id") or item.get("qa_id", ""), item.get("source_qa_id") or item.get("qa_id", ""), scope_text(item),
+        item.get("topic_question") or item.get("question", ""), item.get("topic_answer_summary") or item.get("answer", ""), item.get("source", ""),
+        item.get("demand_type", ""), item.get("demand_label", ""), item.get("evidence_status", ""),
+        item.get("product_fact_status", ""), item.get("product_fact_basis", ""), item.get("conflict_reason", ""),
+        item.get("confidence", ""), int(item.get("negative_review_count") or 0), item.get("negative_review_summary", ""),
+        int(item.get("positive_review_count") or 0), item.get("positive_review_summary", ""), item.get("review_evidence_ids", ""),
+    ] for item in qa_items]
+    qa_rows.extend([[
+        item.get("qa_id", ""), item.get("qa_id", ""), "待重试",
+        item.get("question", ""), "本条模型分类失败，原始问答仍保留，可从检查点重试。", "",
+        "", "", "分类失败", "", "", item.get("error", ""), "低（风险提示）",
+        0, "无匹配差评证据", 0, "无匹配好评证据", "",
+    ] for item in failed_items])
+    add_sheet("Rufus与Alex问答证据", "每行是从输入问答或调研材料拆出的一个独立需求主题，并与筛选范围内的购买后评论证据交叉验证。", [
+        "主题编号", "原始材料编号", "适用范围", "拆分后的消费者问题", "整理后的回答结论", "问答平台/来源", "需求分类", "需求母标签", "交叉验证状态", "商品事实状态", "商品事实依据", "冲突说明", "置信度",
+        "差评支持数", "差评评论总结", "好评支持数", "好评评论总结", "评论证据编号",
+    ], qa_rows, [16, 16, 30, 38, 48, 20, 13, 24, 18, 16, 32, 36, 14, 13, 36, 13, 36, 42])
+
+    insight_rows = [[
+        item.get("demand_type", ""), item.get("priority", ""), item.get("demand_label", ""), item.get("question_count", 0),
+        scope_text(item), evidence_count(item, "negative_review_count"), evidence_count(item, "positive_review_count"), evidence_count(item, "review_mention_count"),
+        item.get("validation_status", ""), item.get("product_fact_status", ""), item.get("conflict_reason", ""), item.get("confidence", ""), item.get("representative_question", ""),
+        item.get("review_evidence_ids", ""), item.get("improvement", ""), item.get("importance_score", 0),
+    ] for item in insight_items]
+    insight = add_sheet("需求三点与改进建议", "按痛点、爽点、痒点汇总需求。痛点优先级最高；支持数为0表示当前筛选范围内未匹配到对应评论证据。", [
+        "需求分类", "优先级", "需求母标签", "问答数量", "适用范围", "差评支持数", "好评支持数", "评论唯一提及数",
+        "交叉验证状态", "商品事实状态", "冲突说明", "置信度", "代表问题/材料", "评论证据编号", "改进建议", "重要性分",
+    ], insight_rows, [13, 11, 24, 12, 30, 13, 13, 15, 18, 16, 36, 14, 44, 42, 52, 13])
+    if insight_rows:
+        chart = BarChart()
+        chart.title = "需求优先级（按问答与同向评论证据）"
+        chart.y_axis.title = "重要性分"
+        chart.x_axis.title = "需求母标签"
+        chart.add_data(Reference(insight, min_col=16, min_row=5, max_row=len(insight_rows) + 5), titles_from_data=True)
+        chart.set_categories(Reference(insight, min_col=3, min_row=6, max_row=len(insight_rows) + 5))
+        chart.height = 8
+        chart.width = 16
+        insight.add_chart(chart, "P5")
+
+    # 原始问答 sheet
+    if raw_qa_items:
+        questions = [item.get("question", "") for item in raw_qa_items]
+        answers = [item.get("answer") or item.get("response", "") for item in raw_qa_items]
+        # 批量翻译
+        q_translations = _batch_translate_to_chinese(questions)
+        a_translations = _batch_translate_to_chinese(answers)
+        
+        raw_rows = []
+        for i, item in enumerate(raw_qa_items):
+            raw_rows.append([
+                item.get("id") or item.get("qa_id", ""),
+                questions[i],
+                answers[i],
+                q_translations[i],
+                a_translations[i],
+            ])
+        add_sheet("原始问答", "每行是一条 Hermes 采集或人工上传的原始问答。中文自动识别，英文自动用本地模型批量翻译。", [
+            "问答编号", "问题（原文）", "回答（原文）", "问题翻译", "回答翻译",
+        ], raw_rows, [14, 50, 60, 30, 30])
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    workbook.save(path)
+
+
+def _refresh_alex_reports(job_id: str, report: dict[str, Any]) -> dict[str, str]:
+    """只刷新独立 Rufus/Alex 文件，不回写或重建主评论分析报告。"""
+    directory = _job_dir(job_id)
+    _write_rufus_alex_workbook(directory / _DOWNLOADS["qa_xlsx"][0], report, job_id=job_id)
+    return {
+        kind: f"/api/v1/review-intelligence/jobs/{job_id}/downloads/{kind}"
+        for kind, (filename, _) in _DOWNLOADS.items() if (directory / filename).is_file()
+    }
+
+
+def analyze_alex_qa_and_refresh_report(job_id: str, scope_mode: str = "product", filter_query: str = "", model_choice: str = "") -> dict[str, Any]:
+    directory = _job_dir(job_id)
+    result_path = directory / _DOWNLOADS["json"][0]
+    if not result_path.is_file():
+        raise ValueError("评论分析尚未完成，无法进行Alex交叉验证")
+    records = load_alex_qa(job_id)
+    records = [record for record in records if str(record.get("source") or "").lower() not in {"ai_simulated", "ai模拟"}]
+    if not records:
+        raise ValueError("没有可分析的真实 Rufus/Alex 问答")
+    report = json.loads(result_path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        raise ValueError("评论分析结构化结果无效")
+    scope = _alex_dynamic_scope(report, scope_mode, filter_query)
+    matched_asins = set(scope["matched_asins"])
+    scoped_report = report
+    if scope["criteria"]:
+        scoped_report = dict(report)
+        scoped_report["aggregates"] = [
+            row for row in (report.get("aggregates") or [])
+            if isinstance(row, dict) and str(row.get("asin") or "").upper().strip() in matched_asins
+        ]
+    catalog, label_rows = _alex_label_catalog(scoped_report)
+    normalized: list[dict[str, Any]] = []
+    scoped_records = _apply_alex_scope_mode(_enrich_alex_scope(records, report), report, scope_mode)
+    if scope["criteria"]:
+        scope_label = f"动态筛选：{' + '.join(scope['criteria'])}"
+        scoped_records = _restrict_alex_records_to_asins(scoped_records, matched_asins, scope_label)
+    scope["source_records_total"] = len(records)
+    scope["source_records_included"] = len(scoped_records)
+    scope["source_records_excluded"] = max(0, len(records) - len(scoped_records))
+    for index, record in enumerate(scoped_records, start=1):
+        item = dict(record)
+        item["qa_id"] = str(item.get("qa_id") or f"QA{index:04d}")
+        normalized.append(item)
+    model_inputs = [
+        {key: item.get(key, "") for key in ("qa_id", "parent_asin", "asin", "leaf_asin", "asin_path", "model", "dynamic_attributes", "scope_status", "question", "answer", "source")}
+        for item in normalized
+    ]
+    input_fingerprint = hashlib.sha256(
+        json.dumps(model_inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    classified: list[dict[str, Any]] = []
+    classification_failures: list[dict[str, Any]] = []
+    partial_path = _alex_qa_dir(directory) / "classification-partial.json"
+    if partial_path.is_file():
+        try:
+            partial = _read_json(partial_path)
+            if partial.get("model_choice") == model_choice and partial.get("input_fingerprint") == input_fingerprint:
+                classified = [item for item in (partial.get("items") or []) if isinstance(item, dict)]
+        except (OSError, ValueError, json.JSONDecodeError):
+            classified = []
+    completed_qa_ids = {str(item.get("qa_id") or "") for item in classified}
+    pending_inputs = [record for record in model_inputs if str(record.get("qa_id") or "") not in completed_qa_ids]
+    for start in range(0, len(pending_inputs), 25):
+        for record in pending_inputs[start:start + 25]:
+            try:
+                success_items, failed_items = _request_alex_classification([record], catalog, model_choice)
+                classified.extend(success_items)
+                classification_failures.extend(failed_items)
+            except Exception as exc:
+                # 一条模型响应失败不能阻断其他问答；保留脱敏错误摘要供断点重试。
+                classification_failures.append({
+                    "qa_id": str(record.get("qa_id") or ""),
+                    "error": _safe_error_message(exc, 300),
+                })
+            _write_json(partial_path, {
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "model_choice": model_choice,
+                "input_fingerprint": input_fingerprint,
+                "total": len(normalized),
+                "classified": len(classified),
+                "failed": classification_failures,
+                "items": classified,
+            })
+    if not classified:
+        details = "；".join(f"{item['qa_id']}：{item['error']}" for item in classification_failures[:3])
+        raise ValueError(f"所有 Rufus/Alex 问答分类均失败，已保存检查点。{details}")
+    enriched, insights = _aggregate_alex_insights(classified, {item["qa_id"]: item for item in normalized}, label_rows)
+    report["Alex问答"] = enriched
+    report["Alex需求洞察"] = insights
+    report["Alex分类失败"] = classification_failures
+    report["Alex筛选口径"] = scope
+    export_id = ""
+    if scope["criteria"]:
+        export_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+        export_dir = _alex_qa_dir(directory) / "exports"
+        export_dir.mkdir(parents=True, exist_ok=True)
+        _write_json(export_dir / f"{export_id}-analysis.json", {"scope": scope, "records": enriched, "insights": insights, "classification_failures": classification_failures})
+        export_path = export_dir / f"{export_id}.xlsx"
+        _write_rufus_alex_workbook(export_path, report, job_id=job_id)
+        manifest = {
+            "export_id": export_id,
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "criteria": scope["criteria"],
+            "matched_asins": scope["matched_asins"],
+            "matched_reviews": scope["matched_reviews"],
+            "download": f"/api/v1/review-intelligence/jobs/{job_id}/alex-qa/exports/{export_id}",
+        }
+        _write_json(export_dir / f"{export_id}.json", manifest)
+        downloads = {"qa_xlsx": manifest["download"]}
+        current = get_job(job_id) or {}
+        _update(job_id, downloads={**current.get("downloads", {}), "qa_xlsx": manifest["download"]}, message="Rufus/Alex筛选报告已生成，全量任务报告保持不变")
+    else:
+        _write_json(_alex_qa_dir(directory) / "analysis.json", {"scope": scope, "records": enriched, "insights": insights, "classification_failures": classification_failures})
+        downloads = _refresh_alex_reports(job_id, report)
+        current = get_job(job_id) or {}
+        suffix = f"，{len(classification_failures)} 条待重试" if classification_failures else ""
+        _update(job_id, downloads=downloads, message=f"Rufus/Alex问答交叉验证完成{suffix}；独立文件已生成；主评论分析报告保持不变")
+    return {"total": len(normalized), "classified": len(enriched), "failed": len(classification_failures), "insight_count": len(insights), "scope": scope, "export_id": export_id, "downloads": downloads}
+
+
+def _alex_auto_state_path(job_id: str) -> Path:
+    return _alex_qa_dir(_job_dir(job_id)) / "auto-run.json"
+
+
+def _alex_auto_public(state: dict[str, Any]) -> dict[str, Any]:
+    return _alex_state_public(state, _safe_error_message)
+
+
+def alex_qa_auto_status(job_id: str) -> dict[str, Any]:
+    path = _alex_auto_state_path(job_id)
+    if not path.is_file():
+        return _alex_auto_public({})
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return _alex_auto_public({"status": "failed", "message": "自动采集检查点损坏，请重新创建问题计划"})
+    return _alex_auto_public(state if isinstance(state, dict) else {})
+
+
+def _save_alex_auto_state(job_id: str, state: dict[str, Any]) -> None:
+    state["updated_at"] = datetime.now(timezone.utc).isoformat()
+    _write_json(_alex_auto_state_path(job_id), state)
+
+
+def _alex_auto_callback_path(job_id: str, question_id: str) -> Path:
+    return _alex_qa_dir(_job_dir(job_id)) / "callbacks" / f"{question_id}.json"
+
+
+def handle_alex_auto_callback(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Accept a completion hint; Runs API remains the only answer source."""
+    qid = str(payload.get("question_id") or "").strip()
+    if not re.fullmatch(r"AQ\d{3}", qid):
+        raise ValueError("question_id格式无效")
+    path = _alex_auto_state_path(job_id)
+    if not path.is_file():
+        raise ValueError("自动采集状态不存在")
+    state = _read_json(path)
+    questions = state.get("questions") or []
+    item = next((entry for entry in questions if entry.get("id") == qid), None)
+    if not isinstance(item, dict):
+        raise ValueError(f"题目 {qid} 不存在")
+    if item.get("status") == "completed":
+        return {"accepted": False, "reason": "already_completed", "question_id": qid}
+    run_id = str(item.get("hermes_run_id") or "").strip()
+    if not run_id:
+        raise ValueError("题目尚未登记Hermes run_id")
+    # Never accept answer/status from the callback. The signal is idempotent
+    # and only asks the polling worker to query the registered run immediately.
+    signal_path = _alex_auto_callback_path(job_id, qid)
+    _write_json(signal_path, {
+        "question_id": qid,
+        "run_id": run_id,
+        "received_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return {"accepted": True, "question_id": qid}
+
+
+def _alex_auto_plan_context(job_id: str, scope_mode: str, filter_query: str) -> dict[str, Any]:
+    report_path = _job_dir(job_id) / _DOWNLOADS["json"][0]
+    if not report_path.is_file():
+        raise ValueError("评论分析尚未完成，无法规划 Rufus/Alex 自动调研")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        raise ValueError("评论分析结构化结果无效")
+    scope = _alex_dynamic_scope(report, scope_mode, filter_query)
+    summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
+    variants = []
+    for item in (report.get("子体分类概览") or [])[:80]:
+        if not isinstance(item, dict):
+            continue
+        variants.append({
+            "parent_asin": item.get("父体ASIN") or item.get("父ASIN") or "",
+            "asin": item.get("子ASIN") or "",
+            "model": item.get("型号显示名") or item.get("标准型号键") or "",
+            "dynamic_attributes": item.get("动态筛选属性") or [],
+        })
+    labels = []
+    for row in (report.get("aggregates") or []):
+        if not isinstance(row, dict):
+            continue
+        label = str(row.get("canonical_zh") or row.get("parent_label_zh") or row.get("normalized_label_zh") or "").strip()
+        if label and label not in labels:
+            labels.append(label)
+        if len(labels) >= 30:
+            break
+    return {
+        "job_id": job_id,
+        "product_asin": summary.get("product_asin") or report.get("product_asin") or "",
+        "competitor_asins": summary.get("competitor_asins") or report.get("competitor_asins") or [],
+        "scope_mode": scope_mode,
+        "scope_criteria": scope.get("criteria") or [],
+        "matched_asins": scope.get("matched_asins") or [],
+        "variants": variants,
+        "aggregated_demand_labels": labels,
+    }
+
+
+def _alex_skill_root() -> Path:
+    configured = Path(get_settings().review_intelligence_alex_skill_root)
+    if not configured.is_absolute():
+        configured = Path(__file__).resolve().parents[4] / configured
+    return configured.resolve()
+
+
+def _alex_gateway_preflight() -> tuple[bool, str]:
+    settings = get_settings()
+    if not settings.review_intelligence_alex_auto_enabled:
+        return False, "Rufus/Alex自动采集未启用"
+    if not settings.hermes_agent_base_url_stripped:
+        return False, "未配置本机 Hermes Gateway 地址"
+    if not settings.hermes_agent_api_key:
+        return False, "未配置 Hermes Gateway API密钥，无法安全隔离和续接任务会话"
+    if not (_alex_skill_root() / "SKILL.md").is_file():
+        return False, "amazon-alexa-qa Skill未安装到项目"
+    return True, "Hermes Gateway配置预检通过；额度、登录和页面状态将在首题校验"
+
+
+def _stop_alex_auto(job_id: str, status: str, message: str) -> None:
+    path = _alex_auto_state_path(job_id)
+    if not path.is_file():
+        return
+    try:
+        state = _read_json(path)
+    except (OSError, json.JSONDecodeError):
+        return
+    if state.get("status") not in {"completed", "abandoned", "cancelled"}:
+        state.update(status=status, message=message)
+        _save_alex_auto_state(job_id, state)
+
+
+def _alex_should_stop(job_id: str) -> str:
+    auto = alex_qa_auto_status(job_id)
+    if auto.get("status") in {"abandoned", "cancelled", "paused"}:
+        return str(auto.get("status"))
+    job = get_job(job_id) or {}
+    if job.get("status") in {"abandoned", "cancelled", "paused", "pause_requested"}:
+        return str(job.get("status"))
+    return ""
+
+
+@contextlib.contextmanager
+def _alex_cross_process_gate(job_id: str) -> Iterator[None]:
+    """Serialize browser ownership across API worker processes."""
+    gate = _root() / "alex-auto-global"
+    while True:
+        stopped = _alex_should_stop(job_id)
+        if stopped:
+            raise JobPausedError(f"Alex自动采集已{stopped}")
+        try:
+            with _file_lock(gate, timeout=1.0):
+                yield
+                return
+        except OSError:
+            continue
+
+
+def _alex_collect_question(
+    job_id: str,
+    item: dict[str, Any],
+    question: str,
+    state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    run_id = str(item.get("hermes_run_id") or "").strip()
+    if run_id:
+        # A backend restart can happen after Hermes accepted or even completed
+        # the run. Re-attach to that exact run before creating another one.
+        existing = get_alex_acquisition_run(run_id)
+        existing_status = str(existing.get("status") or "unknown").lower()
+        item["hermes_status"] = existing_status
+        if existing_status == "completed":
+            return parse_alex_acquisition_run(existing)
+        if existing_status in {"failed", "cancelled"}:
+            run_id = ""
+            item.pop("hermes_run_id", None)
+
+    if not run_id:
+        started = start_alex_acquisition_run({
+            "job_id": job_id,
+            "question_id": item.get("id"),
+            "question": question,
+        })
+        run_id = str(started.get("run_id") or "").strip()
+        if not run_id:
+            raise RuntimeError("Hermes Runs API未返回run_id")
+        item.update(hermes_run_id=run_id, hermes_status=str(started.get("status") or "started"))
+        if state is not None:
+            _save_alex_auto_state(job_id, state)
+
+    settings = get_settings()
+    deadline = time.monotonic() + max(120, int(settings.hermes_agent_timeout_seconds) * 2)
+    next_fallback_poll = 0.0
+    consecutive_poll_errors = 0
+    while True:
+        stopped = _alex_should_stop(job_id)
+        if stopped:
+            try:
+                stop_alex_acquisition_run(run_id)
+            except Exception:
+                pass
+            raise JobPausedError(f"Alex自动采集已{stopped}")
+        if time.monotonic() >= deadline:
+            try:
+                stop_alex_acquisition_run(run_id)
+            except Exception:
+                pass
+            item.update(hermes_status="stopping")
+            raise RuntimeError("Hermes单题运行超时，已请求停止；可从该题断点续跑")
+
+        signal_path = _alex_auto_callback_path(job_id, str(item.get("id") or ""))
+        callback_received = False
+        if signal_path.is_file():
+            try:
+                signal = _read_json(signal_path)
+                callback_received = str(signal.get("run_id") or "") == run_id
+                if callback_received:
+                    signal_path.unlink(missing_ok=True)
+            except (OSError, json.JSONDecodeError):
+                pass
+        now = time.monotonic()
+        if not callback_received and now < next_fallback_poll:
+            time.sleep(0.5)
+            continue
+        next_fallback_poll = now + 15.0
+        try:
+            result = get_alex_acquisition_run(run_id)
+            consecutive_poll_errors = 0
+        except Exception:
+            consecutive_poll_errors += 1
+            if consecutive_poll_errors >= 2:
+                raise
+            time.sleep(1.0)
+            continue
+        run_status = str(result.get("status") or "unknown").lower()
+        item["hermes_status"] = run_status
+        if state is not None:
+            _save_alex_auto_state(job_id, state)
+        if run_status == "completed":
+            return parse_alex_acquisition_run(result)
+        if run_status in {"failed", "cancelled"}:
+            raise RuntimeError(str(result.get("error") or f"Hermes run {run_status}"))
+        if run_status == "waiting_for_approval":
+            try:
+                stop_alex_acquisition_run(run_id)
+            except Exception:
+                pass
+            raise RuntimeError("Hermes请求了非预期人工审批，运行已停止")
+        time.sleep(1.0)
+
+
+def _alex_gateway_connection_failed(exc: Exception) -> bool:
+    """Return True when continuing would only repeat a dead Gateway request."""
+    text = str(exc).lower()
+    return any(marker in text for marker in (
+        "hermes-agent connection failed",
+        "connection refused",
+        "远程主机强迫关闭",
+        "目标计算机积极拒绝",
+        "winerror 10054",
+        "winerror 10061",
+    ))
+
+
+def _run_alex_auto(job_id: str) -> None:
+    path = _alex_auto_state_path(job_id)
+    acquired = False
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state.update(status="queued", message="正在等待本机 Hermes/Amazon 单通道队列")
+        _save_alex_auto_state(job_id, state)
+        _ALEX_AUTO_GATE.acquire()
+        acquired = True
+        with _alex_cross_process_gate(job_id):
+            state = json.loads(path.read_text(encoding="utf-8"))
+            ready, reason = _alex_gateway_preflight()
+            if not ready:
+                state.update(status="blocked", message=reason)
+                _save_alex_auto_state(job_id, state)
+                return
+            state.update(status="running", message="正在逐题采集 Rufus/Alex 问答；每题完成后立即保存")
+            _save_alex_auto_state(job_id, state)
+            questions = state.get("questions") or []
+            total_count = len(questions)
+            for item in questions:
+                if item.get("status") == "completed":
+                    continue
+                if _alex_should_stop(job_id):
+                    raise JobPausedError("Alex自动采集已停止")
+                question = str(item.get("question") or "").strip()
+                item.update(status="running", attempts=int(item.get("attempts") or 0) + 1, error="")
+                completed_before = sum(1 for entry in questions if entry.get("status") == "completed")
+                state.update(
+                    status="running",
+                    message=f"正在采集第 {completed_before + 1}/{total_count} 题；已完成内容已保存",
+                )
+                _save_alex_auto_state(job_id, state)
+                try:
+                    single = _alex_collect_question(job_id, item, question, state)
+                    response = str(single.get("response") or single.get("answer") or "").strip()
+                    if not response:
+                        raise RuntimeError(str(single.get("message") or "回答为空"))
+                    store_alex_qa(job_id, [{"question": question, "answer": response, "source": "Amazon Rufus/Alex自动采集"}], "Amazon Rufus/Alex自动采集")
+                    item.update(status="completed", answer_saved=True, error="")
+                except Exception as exc:
+                    item.update(status="failed", error=_safe_error_message(exc, 300))
+                    if _alex_gateway_connection_failed(exc):
+                        state.update(
+                            status="blocked",
+                            message="Hermes Gateway连接中断；已完成题已保存，其余问题可在Gateway恢复后续跑",
+                        )
+                        _save_alex_auto_state(job_id, state)
+                        return
+                _save_alex_auto_state(job_id, state)
+
+            completed_count = sum(1 for item in state.get("questions") or [] if item.get("status") == "completed")
+            failed_count = sum(1 for item in state.get("questions") or [] if item.get("status") == "failed")
+            if completed_count == 0:
+                state.update(status="failed", message="自动采集没有获得有效回答；检查Amazon登录、页面状态或Hermes浏览器权限")
+                _save_alex_auto_state(job_id, state)
+                return
+            result = analyze_alex_qa_and_refresh_report(
+                job_id,
+                str(state.get("scope_mode") or "product"),
+                str(state.get("filter_query") or ""),
+                str(state.get("model_choice") or "local_qwen"),
+            )
+            final_status = "failed" if failed_count else "completed"
+            final_message = (
+                f"已保存并交叉验证 {completed_count} 题，另有 {failed_count} 题失败，可从断点续跑"
+                if failed_count else "自动采集及交叉验证完成"
+            )
+            state.update(status=final_status, message=final_message, download=(result.get("downloads") or {}).get("qa_xlsx", ""))
+            _save_alex_auto_state(job_id, state)
+            _append_audit_event(job_id, "alex_auto_completed" if not failed_count else "alex_auto_partial", {
+                "question_count": len(state.get("questions") or []),
+                "completed": completed_count,
+                "failed": failed_count,
+                "model_choice": state.get("model_choice") or "local_qwen",
+            })
+    except JobPausedError:
+        pass
+    except Exception as exc:
+        try:
+            state = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        except Exception:
+            state = {}
+        state.update(status="failed", message=_safe_error_message(exc, 1000))
+        _save_alex_auto_state(job_id, state)
+    finally:
+        if acquired:
+            _ALEX_AUTO_GATE.release()
+        with _ALEX_AUTO_LOCK:
+            _ALEX_AUTO_THREADS.pop(job_id, None)
+
+
+def _launch_alex_auto(job_id: str) -> None:
+    with _ALEX_AUTO_LOCK:
+        running = _ALEX_AUTO_THREADS.get(job_id)
+        if running and running.is_alive():
+            raise ValueError("该任务的 Rufus/Alex 自动采集正在运行")
+        thread = threading.Thread(target=_run_alex_auto, args=(job_id,), name=f"alex-auto-{job_id[:8]}", daemon=True)
+        _ALEX_AUTO_THREADS[job_id] = thread
+        thread.start()
+
+
+def start_alex_qa_auto(job_id: str, request: Any) -> dict[str, Any]:
+    questions = list(request.questions or [])
+    if not questions:
+        questions = request_alex_question_plan(_alex_auto_plan_context(job_id, request.scope_mode, request.filter_query))
+    state = _build_alex_plan_state(request, questions)
+    _save_alex_auto_state(job_id, state)
+    _append_audit_event(job_id, "alex_auto_planned", {"question_count": len(questions), "confirmed": bool(request.confirmed)})
+    if request.confirmed:
+        state.update(status="queued", message="已确认，等待本机Amazon浏览器采集")
+        _save_alex_auto_state(job_id, state)
+        _launch_alex_auto(job_id)
+    return _alex_auto_public(state)
+
+
+def resume_alex_qa_auto(job_id: str) -> dict[str, Any]:
+    path = _alex_auto_state_path(job_id)
+    if not path.is_file():
+        raise ValueError("当前任务没有可恢复的 Rufus/Alex 自动采集断点")
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state = _prepare_alex_resume(state)
+    _save_alex_auto_state(job_id, state)
+    _append_audit_event(job_id, "alex_auto_resumed", {"question_count": len(state.get("questions") or [])})
+    _launch_alex_auto(job_id)
+    return _alex_auto_public(state)
+
+
+def recover_alex_auto_jobs() -> int:
+    """Recover confirmed interrupted Alex tasks after an API restart."""
+    recovered = 0
+    jobs_root = _root() / "jobs"
+    if not jobs_root.is_dir():
+        return 0
+    for path in jobs_root.glob("*/alex_qa/auto-run.json"):
+        try:
+            state = _read_json(path)
+            job_id = path.parents[1].name
+            auto_resume = bool(get_settings().review_intelligence_alex_resume_on_startup)
+            # Reconcile an accepted run before re-queueing. Completed answers
+            # are persisted; active runs are retained for exact-run adoption.
+            for item in state.get("questions") or []:
+                run_id = str(item.get("hermes_run_id") or "").strip()
+                if item.get("status") == "running" and run_id:
+                    try:
+                        remote = get_alex_acquisition_run(run_id)
+                        remote_status = str(remote.get("status") or "unknown").lower()
+                        item["hermes_status"] = remote_status
+                        if remote_status == "completed":
+                            single = parse_alex_acquisition_run(remote)
+                            response = str(single.get("response") or single.get("answer") or "").strip()
+                            if not response:
+                                raise RuntimeError("Hermes已完成Run未包含有效回答")
+                            store_alex_qa(job_id, [{
+                                "question": str(item.get("question") or ""),
+                                "answer": response,
+                                "source": "Amazon Rufus/Alex自动采集",
+                            }], "Amazon Rufus/Alex自动采集")
+                            item.update(status="completed", answer_saved=True, error="")
+                        elif not auto_resume:
+                            stop_alex_acquisition_run(run_id)
+                    except Exception:
+                        # Keep the run id. A later explicit resume will first
+                        # query it again and cannot silently duplicate a question.
+                        if not auto_resume:
+                            try:
+                                stop_alex_acquisition_run(run_id)
+                            except Exception:
+                                pass
+            state = _prepare_alex_restart(state, auto_resume)
+            if state is None:
+                continue
+            _save_alex_auto_state(job_id, state)
+            if auto_resume:
+                _launch_alex_auto(job_id)
+            recovered += 1
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+    return recovered
+
+
+def _model_stream_text(value: Any) -> str:
+    """兼容模型供应方的字符串、文本对象及内容块数组，始终返回纯文本。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(_model_stream_text(item) for item in value)
+    if isinstance(value, dict):
+        for key in ("text", "content", "value", "output_text"):
+            if key in value:
+                text = _model_stream_text(value.get(key))
+                if text:
+                    return text
+        return ""
+    return str(value)
+
+
+def chat_about_job_stream(job_id: str, question: str, reasoning: bool = False, model_choice: str = 'local_qwen'):
+    """逐段返回基于任务报告生成的回答，兼容 Ollama NDJSON 流。"""
+    job = get_job(job_id)
+    if job is None:
+        raise ValueError("任务不存在")
+    job_dir = _job_dir(job_id)
+    context = _chat_context(job_dir, question)
+    if not context:
+        raise ValueError("该任务还没有可用的分析产物（总结或结构化结果），请先完成评论分析")
+    settings = get_settings()
+    if not settings.review_intelligence_enable_model:
+        raise ValueError("本地模型未启用（REVIEW_INTELLIGENCE_ENABLE_MODEL=false）")
+    if reasoning:
+        prompt = (
+            "你是一名亚马逊评论洞察报告助手，正在为用户讲解一份中文业务报告。\n"
+            "硬性要求：\n"
+            "1. 只能依据下方【上下文】作答，禁止编造数据、标签或结论；\n"
+            "2. 在内部完成交叉核对；回答只保留与问题直接相关且能影响判断的信息，不展示无关推理过程；\n"
+            "3. 用简体中文简洁回答，先给结论，再用“依据”给出必要数据；默认最多给出5项，用户明确要求全部时才完整列举；\n"
+            "4. 引用数据时带出具体数值和标签名；引用评论证据时给出证据编号（如 B0XXXX-R0004）；\n"
+            "5. 用户询问具体问题时，优先使用命中的母标签、细标签和原始证据，不得用宽泛维度替代具体结论；\n"
+            "6. 必须解释指标方向：痛点/未满足需求提及率越高通常越差，卖点越高通常越好，场景/人群频率不表示好坏；\n"
+            "7. 不复述产品清单、任务背景或无关指标，不用低相关内容凑答案；若问题超出上下文范围，直接说明“报告中未包含该信息”。\n\n"
+            f"【上下文】\n{context[:30000]}\n\n"
+            f"【用户问题】\n{question}\n\n"
+            "【回答】"
+        )
+        temperature = 0.2
+        num_predict = 10000
+    else:
+        prompt = (
+            "你是一名亚马逊评论洞察报告助手，正在为用户讲解一份中文业务报告。\n"
+            "硬性要求：\n"
+            "1. 只能依据下方【上下文】作答，禁止编造数据、标签或结论；\n"
+            "2. 用简体中文简洁回答，先给结论再给必要依据；默认最多给出5项，用户明确要求全部时才完整列举；\n"
+            "3. 引用数据时带出具体数值和标签名；引用评论证据时给出证据编号（如 B0XXXX-R0004）；\n"
+            "4. 用户询问具体问题时，优先使用命中的母标签、细标签和原始证据，不得用宽泛维度替代具体结论；\n"
+            "5. 必须解释指标方向：痛点/未满足需求提及率越高通常越差，卖点越高通常越好，场景/人群频率不表示好坏；\n"
+            "6. 不复述产品清单、任务背景或无关指标，不用低相关内容凑答案；若问题超出上下文范围，直接说明“报告中未包含该信息”。\n\n"
+            f"【上下文】\n{context[:30000]}\n\n"
+            f"【用户问题】\n{question}\n\n"
+            "【回答】"
+        )
+        temperature = 0.5
+        num_predict = 6000
+    import requests
+    # 按用户选择路由到不同推理后端：本地 Ollama 走自有 NDJSON 协议；
+    # deepseek / ephone(gpt) 走 OpenAI 兼容协议。
+    if model_choice == 'local_qwen':
+        endpoint = settings.review_intelligence_model_endpoint
+        model_id = settings.review_intelligence_model_id
+        extra_headers = {}
+        is_ollama = True
+    elif model_choice == 'deepseek_v4_1_flash':
+        if not settings.deepseek_api_key:
+            raise ValueError("云端模型未配置：后端缺少 DEEPSEEK_API_KEY，请联系管理员")
+        endpoint = settings.deepseek_base_url
+        model_id = settings.deepseek_flash_model_id
+        extra_headers = {"Authorization": f"Bearer {settings.deepseek_api_key}"}
+        is_ollama = False
+    else:
+        endpoint = settings.review_intelligence_model_endpoint
+        model_id = settings.review_intelligence_model_id
+        extra_headers = {}
+        is_ollama = True
+
+    def _post_stream(msgs):
+        if is_ollama:
+            body = {
+                "model": model_id,
+                "messages": msgs,
+                "stream": True,
+                "options": {"temperature": temperature, "num_predict": num_predict},
+            }
+        else:
+            body = {
+                "model": model_id,
+                "messages": msgs,
+                "stream": True,
+                "temperature": temperature,
+            }
+        resp = requests.post(
+            endpoint,
+            json=body,
+            headers={"Content-Type": "application/json", **extra_headers},
+            timeout=(30, 300),
+            stream=True,
+        )
+        resp.raise_for_status()
+        return resp
+
+    def _iter_stream_deltas(resp):
+        """统一两种流式协议，yield 文本片段，返回是否被截断。"""
+        truncated = False
+        for raw in resp.iter_lines(decode_unicode=True):
+            if not raw:
+                continue
+            if is_ollama:
+                payload = json.loads(raw)
+                message = payload.get("message") or {}
+                content = _model_stream_text(message.get("content") if isinstance(message, dict) else message)
+                if payload.get("error"):
+                    raise ValueError(f"模型返回错误：{payload['error']}")
+                if payload.get("done"):
+                    truncated = str(payload.get("done_reason") or "").lower() in {"length", "max_tokens"}
+            else:
+                line = raw[5:].strip() if raw.startswith("data:") else raw.strip()
+                if line == "[DONE]":
+                    truncated = False
+                    break
+                if not line:
+                    continue
+                payload = json.loads(line)
+                if payload.get("error"):
+                    raise ValueError(f"模型返回错误：{payload['error']}")
+                choices = payload.get("choices") or []
+                content = ""
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    chunk = delta.get("content")
+                    if isinstance(chunk, str):
+                        content = chunk
+                    elif isinstance(chunk, list):
+                        content = _model_stream_text(chunk)
+            if content:
+                yield str(content), truncated
+        yield None
+
+    emitted = False
+    accumulated = ""
+    messages = [{"role": "user", "content": prompt}]
+    for segment in range(3):
+        try:
+            resp = _post_stream(messages)
+        except requests.RequestException as exc:
+            reason = str(exc)
+            # 本地模型同一时间只处理一个推理请求：评论分析任务占满 GPU 时，聊天请求会排队直到读超时。
+            # 这种情况不是故障，给运营一个可理解的提示，而不是一堆 HTTPConnectionPool 技术细节。
+            if isinstance(exc, requests.exceptions.Timeout) or 'timed out' in reason.lower() or 'timeout' in reason.lower():
+                raise ValueError(
+                    "本地模型正在排队或忙碌：当前可能有评论分析任务正在占用模型服务器，"
+                    "请稍等几分钟后再试。若急用，可在模型选项里切换到云端模型。"
+                ) from exc
+            raise ValueError(f"模型调用失败：{exc}") from exc
+        truncated = False
+        try:
+            for item in _iter_stream_deltas(resp):
+                if item is None:
+                    break
+                content, truncated = item
+                if not isinstance(content, str):
+                    content = ""
+                if not content:
+                    continue
+                emitted = True
+                accumulated += content
+                yield content
+        except Exception as exc:
+            import traceback, os, tempfile
+            tb = traceback.format_exc()
+            try:
+                logpath = os.path.join(tempfile.gettempdir(), "chat_error.log")
+                with open(logpath, "w", encoding="utf-8") as f:
+                    f.write("EXC TYPE: %r\nCONTENT TYPE: %r\nITEM: %r\n" % (type(exc).__name__, type(content).__name__ if 'content' in dir() else 'N/A', item if item is not None else None))
+                    f.write(tb)
+            except Exception:
+                pass
+            raise ValueError(f"模型流式响应无法解析：{exc}") from exc
+        if not truncated:
+            break
+        if segment >= 2:
+            yield "\n\n> 回答连续三次达到模型输出上限，以上内容可能仍不完整。请缩小问题范围后重试。"
+            break
+        messages = [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": accumulated},
+            {"role": "user", "content": "请从刚才被截断的位置直接继续，不要重复已有内容；完成剩余部分并正常收尾。"},
+        ]
+    if not emitted:
+        raise ValueError("模型返回为空，请检查模型服务或网络")
+
+
+def chat_about_job(job_id: str, question: str, reasoning: bool = False, model_choice: str = 'local_qwen') -> str:
+    """兼容旧调用：聚合流式分片并返回完整回答。"""
+    return "".join(chat_about_job_stream(job_id, question, reasoning, model_choice)).strip()

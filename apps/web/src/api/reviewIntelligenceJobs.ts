@@ -1,0 +1,307 @@
+import { getToken } from './auth'
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || ''
+const ROOT = `${API_BASE.replace(/\/$/, '')}/api/v1/review-intelligence`
+
+export type ReviewSourceMode = 'xlsx' | 'mcp' | 'mixed'
+export type ReviewModelChoice = 'local_qwen' | 'deepseek_v4_1_flash'
+
+export interface ReviewJobOptions {
+  source_mode: ReviewSourceMode
+  marketplace: string
+  product_asin: string
+  competitor_asins: string[]
+  file_asins: string[]
+  analysis_mode: 'FULL' | 'FAST'
+  model_choice: ReviewModelChoice
+  time_window: string
+  start_date: string | null
+  end_date: string | null
+  include_missing_dates: boolean
+  max_reviews_per_asin: 50 | 100 | 300 | 500 | 1000
+  variant_mode: 'input_asin' | 'separate_children'
+  fetch_product_detail: boolean
+  auto_competitors: number
+  fetch_keyword_overview: boolean
+  fetch_keyword_detail: boolean
+  competitor_children: boolean
+  fetch_sales_trend: boolean
+  sales_trend_months: 6 | 12 | 14
+  keyword_enrichment_limit: number
+  max_batch_tokens: number
+  max_reviews_per_batch: number
+  concurrency: number
+  dynamic_scheduling: boolean
+  timeout_seconds: number
+  max_attempts: number
+  mcp_requests_per_minute: number
+  cache_mode: 'prefer' | 'refresh'
+  cache_ttl_hours: number
+  checkpoint_pages: number
+  execution_owner: 'local_skill_worker' | 'hermes'
+  hermes_rescue: boolean
+}
+
+export interface ChartItem { name: string; count?: number; rate?: number; difference?: number; direction?: string }
+export interface ReviewJobStatus {
+  job_id: string
+  status: string
+  stage: string
+  progress: number
+  processed: number
+  total: number
+  metrics: Record<string, number | string | boolean>
+  executor?: string | null
+  execution_id?: string | null
+  message: string
+  error?: string | null
+  summary?: {
+    kpis: { raw_reviews: number; effective_reviews: number; core_scenes: number; priority_pains: number }
+    top_pains: ChartItem[]
+    top_scenes: ChartItem[]
+    core_differences: ChartItem[]
+    conclusions: string[]
+  } | null
+  downloads: Record<string, string>
+}
+
+function readableApiValue(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value == null) return ''
+  if (Array.isArray(value)) return value.map(readableApiValue).filter(Boolean).join('；')
+  if (typeof value === 'object') {
+    const item = value as Record<string, unknown>
+    const message = readableApiValue(item.msg ?? item.message ?? item.error ?? item.detail)
+    const location = Array.isArray(item.loc) ? item.loc.map(String).join('.') : ''
+    if (message) return location ? `${location}：${message}` : message
+    try { return JSON.stringify(value) } catch { return '服务返回了无法解析的错误信息' }
+  }
+  return String(value)
+}
+
+async function parse<T>(response: Response): Promise<T> {
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({})) as { detail?: unknown }
+    throw new Error(readableApiValue(body.detail) || `请求失败（${response.status}）`)
+  }
+  return response.json() as Promise<T>
+}
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const token = getToken()
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : extra
+}
+
+export async function createReviewJob(options: ReviewJobOptions, files: File[]): Promise<ReviewJobStatus> {
+  const form = new FormData()
+  form.append('options_json', JSON.stringify(options))
+  files.forEach((file) => form.append('files', file))
+  return parse(await fetch(`${ROOT}/jobs`, { method: 'POST', headers: authHeaders(), body: form }))
+}
+
+export async function getReviewJob(jobId: string): Promise<ReviewJobStatus> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}`, { cache: 'no-store', headers: authHeaders() }))
+}
+
+export async function cancelReviewJob(jobId: string): Promise<ReviewJobStatus> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', headers: authHeaders() }))
+}
+
+export async function pauseReviewJob(jobId: string): Promise<ReviewJobStatus> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/pause`, { method: 'POST', headers: authHeaders() }))
+}
+
+export async function abandonReviewJob(jobId: string): Promise<ReviewJobStatus> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/abandon`, { method: 'POST', headers: authHeaders() }))
+}
+
+export async function retryReviewJob(jobId: string, modelChoice?: ReviewJobOptions['model_choice'], executionOwner?: ReviewJobOptions['execution_owner']): Promise<ReviewJobStatus> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/retry-codex`, {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ model_choice: modelChoice, execution_owner: executionOwner }),
+  }))
+}
+
+export interface ReviewChatAnswer { answer: string }
+
+function streamValueText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value == null) return ''
+  if (Array.isArray(value)) return value.map(streamValueText).join('')
+  if (typeof value === 'object') {
+    const item = value as Record<string, unknown>
+    for (const key of ['text', 'content', 'value', 'output_text']) {
+      const text = streamValueText(item[key])
+      if (text) return text
+    }
+    return readableApiValue(value)
+  }
+  return String(value)
+}
+
+export async function chatReviewJob(jobId: string, question: string, reasoning = false): Promise<ReviewChatAnswer> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/chat`, {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ question, reasoning }),
+  }))
+}
+
+export async function streamReviewJob(
+  jobId: string,
+  question: string,
+  reasoning: boolean,
+  onDelta: (delta: string) => void,
+  modelChoice: ReviewModelChoice = 'local_qwen',
+): Promise<void> {
+  const response = await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/chat/stream`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ question, reasoning, model_choice: modelChoice }),
+  })
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({})) as { detail?: unknown }
+    throw new Error(readableApiValue(body.detail) || `请求失败（${response.status}）`)
+  }
+  if (!response.body) throw new Error('浏览器不支持流式响应')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let pending = ''
+  while (true) {
+    const { value, done } = await reader.read()
+    pending += decoder.decode(value, { stream: !done })
+    const lines = pending.split('\n')
+    pending = lines.pop() || ''
+    for (const line of lines) {
+      if (!line.trim()) continue
+      const event = JSON.parse(line) as { delta?: unknown; error?: unknown }
+      const errorText = streamValueText(event.error)
+      if (errorText) throw new Error(errorText)
+      const delta = streamValueText(event.delta)
+      if (delta) onDelta(delta)
+    }
+    if (done) break
+  }
+  if (pending.trim()) {
+    const event = JSON.parse(pending) as { delta?: unknown; error?: unknown }
+    const errorText = streamValueText(event.error)
+    if (errorText) throw new Error(errorText)
+    const delta = streamValueText(event.delta)
+    if (delta) onDelta(delta)
+  }
+}
+
+export interface AlexQaSummary {
+  total: number
+  sources: Record<string, number>
+  added: number
+  preview: Array<Record<string, string>>
+  top_questions: Array<{ question: string, count: number, asins: string[], sample_answer: string }>
+  last_updated: string | null
+  exports: Array<{ export_id: string, created_at: string, criteria: string[], matched_asins: string[], matched_reviews: number, download: string }>
+}
+
+export interface AlexQaAnalysisResult {
+  total: number
+  classified: number
+  insight_count: number
+  scope: AlexQaScopePreview
+  export_id: string
+  downloads: Record<string, string>
+}
+
+export interface AlexQaScopePreview {
+  filter_query: string
+  criteria: string[]
+  matched_asins: string[]
+  matched_variants: number
+  total_variants: number
+  excluded_variants: number
+  matched_reviews: number
+  low_sample_warning: boolean
+}
+
+export interface AlexQaAutoStatus {
+  status: string
+  message: string
+  total: number
+  completed: number
+  failed: number
+  pending: number
+  current_question: string
+  can_resume: boolean
+  questions: Array<{ id: string; question: string; status: string; attempts: number; error: string }>
+  download: string
+}
+
+export async function uploadAlexQaFile(jobId: string, file: File): Promise<AlexQaSummary> {
+  const form = new FormData()
+  form.append('file', file)
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa/file`, {
+    method: 'POST', headers: authHeaders(), body: form,
+  }))
+}
+
+export async function importAlexQaText(jobId: string, text: string, source = '人工粘贴'): Promise<AlexQaSummary> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa/text`, {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ text, source }),
+  }))
+}
+
+export async function getAlexQa(jobId: string): Promise<AlexQaSummary> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa`, {
+    method: 'GET', headers: authHeaders(),
+  }))
+}
+
+export type AlexQaScopeMode = 'product' | 'product_and_competitors'
+
+export async function previewAlexQaScope(jobId: string, scopeMode: AlexQaScopeMode, filterQuery: string): Promise<AlexQaScopePreview> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa/scope-preview`, {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ scope_mode: scopeMode, filter_query: filterQuery }),
+  }))
+}
+
+export async function analyzeAlexQa(jobId: string, scopeMode: AlexQaScopeMode = 'product', filterQuery = '', modelChoice: ReviewModelChoice = 'local_qwen'): Promise<AlexQaAnalysisResult> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa/analyze`, {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ scope_mode: scopeMode, filter_query: filterQuery, model_choice: modelChoice }),
+  }))
+}
+
+export async function clearAlexQa(jobId: string): Promise<AlexQaSummary> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa`, {
+    method: 'DELETE', headers: authHeaders(),
+  }))
+}
+
+export async function startAlexAuto(jobId: string, modelChoice: ReviewModelChoice = 'local_qwen'): Promise<AlexQaAutoStatus> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa/auto`, {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ scope_mode: 'product', filter_query: '', confirmed: true, model_choice: modelChoice }),
+  }))
+}
+
+export async function getAlexAuto(jobId: string): Promise<AlexQaAutoStatus> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa/auto`, {
+    headers: authHeaders(),
+  }))
+}
+
+export async function resumeAlexAuto(jobId: string): Promise<AlexQaAutoStatus> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa/auto/resume`, {
+    method: 'POST', headers: authHeaders(),
+  }))
+}
+
+export async function downloadReviewFile(path: string): Promise<void> {
+  const url = path.startsWith('http') ? path : `${API_BASE.replace(/\/$/, '')}${path}`
+  const response = await fetch(url, { headers: authHeaders() })
+  if (!response.ok) throw new Error(`下载失败（${response.status}）`)
+  const blob = await response.blob()
+  const disposition = response.headers.get('content-disposition') || ''
+  const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
+  const filename = encodedName ? decodeURIComponent(encodedName) : '评论分析结果'
+  const objectUrl = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = objectUrl
+  anchor.download = filename
+  anchor.click()
+  URL.revokeObjectURL(objectUrl)
+}
