@@ -13,18 +13,25 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
 def init_db() -> None:
+    from app.models import email_verification  # noqa: F401
     from app.models import image_history  # noqa: F401
     from app.models import image_template  # noqa: F401
     from app.models import listing_workflow  # noqa: F401
+    from app.models import market_research  # noqa: F401
     from app.models import user  # noqa: F401
     from app.models import video_generation  # noqa: F401
     from app.models import image_workspace  # noqa: F401
+    from app.models import image_quota  # noqa: F401
+    from app.models import product_analytics  # noqa: F401
+    from app.models import skill_release  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
     ensure_user_columns()
     ensure_owner_columns()
     ensure_listing_workflow_columns()
     ensure_image_workspace_columns()
+    ensure_image_quota_columns()
+    ensure_market_research_skill_columns()
 
 
 def ensure_user_columns() -> None:
@@ -47,6 +54,32 @@ def ensure_user_columns() -> None:
                 conn.execute(text("ALTER TABLE users ADD COLUMN session_updated_at DATETIME"))
             else:
                 conn.execute(text("ALTER TABLE users ADD COLUMN session_updated_at TIMESTAMPTZ"))
+        if "email" not in columns:
+            conn.execute(text("ALTER TABLE users ADD COLUMN email VARCHAR(254)"))
+        if "module_permissions_json" not in columns:
+            conn.execute(text("ALTER TABLE users ADD COLUMN module_permissions_json TEXT"))
+        if "gpt_image_2_monthly_limit" not in columns:
+            conn.execute(text("ALTER TABLE users ADD COLUMN gpt_image_2_monthly_limit INTEGER"))
+        if "report_person_name" not in columns:
+            conn.execute(text("ALTER TABLE users ADD COLUMN report_person_name VARCHAR(128)"))
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email_unique ON users (email) WHERE email IS NOT NULL"))
+        report_people = {
+            'wyx': '王玉轩',
+            'yangan': '杨安--钉子',
+            'zhangwd': '张维丹',
+            'miaozyi': '缪子怡-轮子',
+            'xhhh': '谢涵--轮子',
+            'pengyou': '彭友--钉子',
+            'hyl': '韩亚莉',
+        }
+        for username, person_name in report_people.items():
+            conn.execute(
+                text(
+                    "UPDATE users SET report_person_name = :person_name "
+                    "WHERE lower(username) = :username AND report_person_name IS NULL"
+                ),
+                {'person_name': person_name, 'username': username},
+            )
 
 
 def ensure_owner_columns() -> None:
@@ -129,6 +162,32 @@ def ensure_image_workspace_columns() -> None:
                 conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archive_error TEXT"))
             if "nas_archive_retry_count" not in columns:
                 conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archive_retry_count INTEGER NOT NULL DEFAULT 0"))
+
+
+def ensure_image_quota_columns() -> None:
+    inspector = inspect(engine)
+    if not inspector.has_table('image_quota_usage'):
+        return
+    columns = {column['name'] for column in inspector.get_columns('image_quota_usage')}
+    if 'counting_mode' not in columns:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE image_quota_usage ADD COLUMN counting_mode VARCHAR(16) NOT NULL DEFAULT 'requests'"))
+
+
+def ensure_market_research_skill_columns() -> None:
+    inspector = inspect(engine)
+    if not inspector.has_table('market_research_jobs'):
+        return
+    columns = {column['name'] for column in inspector.get_columns('market_research_jobs')}
+    additions = {
+        'skill_name': 'VARCHAR(128)',
+        'skill_version': 'VARCHAR(128)',
+        'skill_sha256': 'VARCHAR(64)',
+    }
+    with engine.begin() as conn:
+        for name, sql_type in additions.items():
+            if name not in columns:
+                conn.execute(text(f'ALTER TABLE market_research_jobs ADD COLUMN {name} {sql_type}'))
 
 
 def get_db() -> Generator[Session, None, None]:

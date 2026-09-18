@@ -3,9 +3,24 @@ import { getToken } from './auth'
 export interface AdminUserItem {
   id: number
   username: string
+  email: string | null
   is_active: boolean
   is_superuser: boolean
+  module_permissions: Record<string, boolean>
+  gpt_image_2_monthly_limit: number | null
+  report_person_name: string | null
   created_at: string
+}
+
+export interface AdminUserPayload {
+  username: string
+  password?: string
+  email?: string | null
+  is_active: boolean
+  is_superuser: boolean
+  module_permissions: Record<string, boolean>
+  gpt_image_2_monthly_limit: number | null
+  report_person_name?: string | null
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -33,12 +48,15 @@ export async function fetchAdminUsers(): Promise<AdminUserItem[]> {
   return requestJson<AdminUserItem[]>('/api/v1/admin/users')
 }
 
-export async function updateAdminUser(userId: number, payload: {
-  username: string
-  password?: string
-  is_active: boolean
-  is_superuser: boolean
-}): Promise<AdminUserItem> {
+export async function createAdminUser(payload: AdminUserPayload & { password: string }): Promise<AdminUserItem> {
+  return requestJson<AdminUserItem>('/api/v1/admin/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updateAdminUser(userId: number, payload: AdminUserPayload): Promise<AdminUserItem> {
   return requestJson<AdminUserItem>(`/api/v1/admin/users/${userId}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },

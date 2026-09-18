@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "approved_at": "2026-08-31",
+  "xlsx": {
+    "filename": "运营数据汇总模板.xlsx",
+    "sha256": "92c07c471b3e4afd13044f7b3768ec5a171411840d4fd603da20f99899b49e2a",
+    "sheet_order": ["数据汇总", "品牌", "市场需求", "销售量", "平均单价"],
+    "market_demand_prefix_headers": ["ASIN", "品牌", "颜色", "形状", "尺寸（ft）", "直径", "数量（pcs）"],
+    "body_style_source_row": 2,
+    "must_preserve_average_price_formulas": true
+  },
+  "markdown": {
+    "filename": "运营报告参考样例.md",
+    "sha256": "2bb67caaef110aadc2040f2233e34bd0c0014b193da3924181f85687f7acb558",
+    "required_front_sections": [
+      "公司品牌与关键结论（请优先阅读）",
+      "大细分市场、公司份额与行动建议",
+      "运营与新品动作优先级"
+    ]
+  }
+}

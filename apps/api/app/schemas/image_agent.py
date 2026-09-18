@@ -23,6 +23,23 @@ class ImageBatchUploadResponse(BaseModel):
     items: list[ImageUploadResponse]
 
 
+class ImageDirectUploadCreate(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_type: str = Field(..., min_length=1, max_length=255)
+    size_bytes: int = Field(..., gt=0)
+
+
+class ImageDirectUploadTicket(BaseModel):
+    upload_url: str
+    upload_token: str
+    headers: dict[str, str]
+    expires_at: str
+
+
+class ImageDirectUploadComplete(BaseModel):
+    upload_token: str = Field(..., min_length=20, max_length=4096)
+
+
 class ImageTemplateBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     template_type: str = Field(default='image', pattern='^(image|video)$')

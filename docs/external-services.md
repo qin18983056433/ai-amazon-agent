@@ -18,9 +18,10 @@
 | Image Agent | 文生图上游任务提交与轮询 | FastAPI 后端 | 是，图片工作区依赖 |
 | FLUX2 本地服务 | 本地图片生成 / 取消任务 | FastAPI 后端 | 是，部分图片链路依赖 |
 | Image Upload Service | 图片上传与 COS 持久化 | FastAPI 后端 | 是，图库持久化依赖 |
+| Hermes Skill Manager | 两个市场调研 Skill 的原子发布、reload、健康检查与回滚 | 管理员 API（内网服务间鉴权） | 否；不可用时仅关闭发布功能 |
 | ComfyUI | 视频生成工作流执行 | FastAPI 后端 | 是，视频工作区依赖 |
 | NAS 共享目录 | 图片/视频等历史归档 | FastAPI 后端 | 中，归档依赖 |
-| Reports Service | 日报/半月报服务 | Vite 前端代理 | 中，日报页面依赖 |
+| Reports Service | 日报/半月报服务 | FastAPI 权限代理 | 中，日报页面依赖 |
 
 ---
 
@@ -50,7 +51,7 @@ Vue 前端
 - 文生图结果依赖 **Image Agent / FLUX2**。
 - 生成图片能否长期访问依赖 **Image Upload Service / COS 持久化**。
 - 视频能力依赖 **ComfyUI** 和本地工作流 JSON。
-- 日报页在开发环境下走 **独立 Reports Service**，不一定进入当前 FastAPI 主后端。
+- 日报页先进入主 FastAPI 完成模块权限和人员映射校验，再由后端访问 **独立 Reports Service**。
 
 ---
 
@@ -192,6 +193,7 @@ Hermes Agent 是通用智能体 / LLM 推理服务，主要用于：
 - 白名单动作识别
 - Listing 相关生成/分析能力
 - 评论、关键词、Rufus 等分析链路中的模型推理
+- 市场调研异步任务：运营调研调用 `market-operations-research`，选品调研调用 `market-analysis`
 
 ## 6.2 配置项
 
@@ -201,6 +203,18 @@ Hermes Agent 是通用智能体 / LLM 推理服务，主要用于：
 | `HERMES_AGENT_API_KEY` | 访问密钥，可为空但取决于上游服务配置 |
 | `HERMES_AGENT_MODEL` | 模型名，默认类似 `hermes-agent` |
 | `HERMES_AGENT_TIMEOUT_SECONDS` | 调用超时时间 |
+| `MARKET_RESEARCH_TIMEOUT_SECONDS` | 市场调研任务专用超时，默认 1800 秒 |
+| `MARKET_RESEARCH_ARTIFACT_DIR` | 市场调研 Excel/Markdown 报告目录，默认 `./data/market-research` |
+| `MARKET_RESEARCH_UPLOAD_DIR` | FastAPI 保存市场原始上传文件的受控目录 |
+| `MARKET_RESEARCH_HERMES_UPLOAD_DIR` | 同一共享上传目录在 Hermes Linux 主机上的挂载路径；跨主机上传必须配置 |
+| `MARKET_RESEARCH_HERMES_ARTIFACT_DIR` | Hermes 返回的远端产物根目录，默认 `/home/leping/.hermes/artifacts` |
+| `MARKET_RESEARCH_ARTIFACT_MIRROR_DIR` | Hermes 产物根目录在 FastAPI 主机上的只读共享映射 |
+| `MARKET_RESEARCH_COS_ENABLED` | 是否开启市场调研私有 COS 传输，默认 `false` |
+| `MARKET_RESEARCH_COS_SERVICE_BASE_URL` | 内网 COS Upload Service 地址 |
+| `MARKET_RESEARCH_COS_INTERNAL_TOKEN` | FastAPI 访问 COS 内部接口的令牌，仅放 `.env` |
+| `MARKET_RESEARCH_COS_URL_TTL_SECONDS` | Hermes 临时 GET/PUT URL 有效期，默认 7200 秒 |
+| `MARKET_RESEARCH_COS_REQUEST_TIMEOUT_SECONDS` | FastAPI 上传/验证 COS 的超时 |
+| `MARKET_RESEARCH_COS_TRUST_ENV_PROXY` | 是否读取本机代理环境变量，默认 `false` |
 
 ## 6.3 代码入口
 
@@ -210,6 +224,15 @@ Hermes Agent 是通用智能体 / LLM 推理服务，主要用于：
 | `apps/api/app/api/v1/endpoints/agent.py` | Agent 页面接口入口 |
 | `apps/api/app/services/hermes_validation.py` | Hermes 结果校验相关逻辑 |
 | `apps/api/app/services/listing_analysis_service.py` | Listing 分析可能间接依赖 Hermes |
+| `apps/api/app/services/market_research_service.py` | 创建后台任务、构造 Skill 输入并持久化结果 |
+| `apps/api/app/services/market_research_contract.py` | 校验两阶段状态、产物类型和最终缺失单元格审计 |
+| `apps/api/app/services/market_research_artifacts.py` | 映射并校验 Hermes 生成的 Excel/Markdown 原始产物 |
+| `apps/api/app/services/market_research_uploads.py` | 上传文件安全校验、归档、归属验证与跨主机路径映射 |
+| `apps/api/app/integrations/market_research_cos.py` | 请求临时签名、上传输入、验证 COS 报告和生成下载 URL |
+
+新链路使用与公开图片桶隔离的私有 COS Bucket。COS Upload Service 保管长期密钥，FastAPI 仅持有内网服务令牌，Hermes 仅获得当前任务的短期签名 URL。后端从 COS 读回实际产物并校验大小与 SHA-256 后才标记任务完成。数据库不保存签名 URL。
+
+旧共享目录链路仅用于过渡和旧任务下载；两条链路都不允许用 JSON/占位内容生成兜底报告。
 
 ## 6.4 上游接口约定
 
@@ -254,12 +277,16 @@ choices[0].message.content
 | 返回内容为空 | 上游模型异常或返回格式变更 | 看原始 response |
 | JSON 解析失败 | 模型返回了非严格 JSON | 看 `repair_json` 和调用提示词 |
 | Listing 分析结果为空 | Hermes 返回非预期结构 | 看 service 层是否吞掉了解析异常 |
+| 市场调研长时间停在 running | Skill/MCP 耗时、Hermes 网关不可达或进程中断 | 检查 Hermes 与 MCP 日志、任务错误字段和服务进程 |
+| 选品任务提示 skill 不存在 | Hermes 尚未安装或未 reload `market-analysis` | 在 Hermes 上确认 skill 清单并执行 reload |
 
 ## 6.6 注意事项
 
 - 不要随意修改 Hermes 返回解析逻辑，否则可能影响多个业务模块。
 - 如果要让模型返回结构化数据，要增强 Prompt 和后端 JSON 校验。
 - 白名单动作集合在 `WHITE_LIST_ACTIONS` 中定义。
+- 运营调研依赖 Hermes 上的 `market-operations-research`、SellerSprite MCP 和 Xiyou MCP；选品调研依赖 `market-analysis`。
+- API Key 只通过 `.env` 中的 `HERMES_AGENT_API_KEY` 注入，文档与源码不得记录真实值。
 
 ---
 
@@ -459,6 +486,10 @@ Image Upload Service 用于将图片持久化到统一存储，当前主要承�
 | `IMAGE_UPLOAD_BASE_URL` | 图片上传服务地址 |
 | `IMAGE_UPLOAD_TIMEOUT_SECONDS` | 下载/上传超时时间 |
 
+Linux Docker 部署中，上传服务作为 `cos-upload` Compose 服务运行，API 地址固定为
+`http://cos-upload:8899`。该容器不映射宿主机端口，COS 凭据和内部鉴权令牌只从
+`deploy/linux/.env` 注入。Windows 的 `8899` 服务仅供 Windows 本地开发使用。
+
 ## 9.3 代码入口
 
 | 文件 | 作用 |
@@ -495,6 +526,9 @@ Content-Type: multipart/form-data
 | `response did not contain public url` | 上传服务返回格式变化 | 调整返回解析 |
 | 上传超时 | 文件过大或服务慢 | 调整超时或检查上传服务 |
 | 连接失败 | 上传服务未启动或地址不通 | 检查 `IMAGE_UPLOAD_BASE_URL` |
+
+Linux 生产排查时先检查 `cos-upload` 容器健康状态；不要把地址改回开发机 IP 作为
+长期方案，否则 Windows 关机或 IP 变化会同时影响图片持久化和市场调研报告签名。
 
 ## 9.6 注意事项
 
@@ -622,25 +656,25 @@ NAS 用于历史归档，主要保存：
 
 ## 12.1 职责
 
-Reports Service 是日报/半月报页面使用的独立报表服务。
+Reports Service 是日报/半月报页面使用的独立报表服务。浏览器不再直接访问它，而是先进入主 FastAPI，由主 API 校验模块权限并把普通用户强制映射到本人日报人员。
 
 当前页面：
 
 - `apps/web/src/views/DailyReportView.vue`
 
-前端代理：
+主 API 代理：
 
-- `apps/web/vite.config.ts`
+- `apps/api/app/api/v1/endpoints/reports.py`
 
 ## 12.2 代理规则
 
 当前开发环境代理：
 
 ```text
-/api/v1/reports -> 独立 Reports Service
+/api/v1/reports -> FastAPI 权限网关 -> 独立 Reports Service
 ```
 
-这意味着它不一定进入当前 `apps/api` FastAPI 服务。
+普通用户的下载请求会被转换为指定 `report_person_name` 的预览下载；管理员可以下载完整报告。独立服务的 8001 端口不应直接暴露给员工网络。
 
 ## 12.3 页面接口
 

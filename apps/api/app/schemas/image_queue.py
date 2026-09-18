@@ -7,7 +7,7 @@ class ImageTaskBatchItemCreate(BaseModel):
     quality: str = Field(default='auto', max_length=32)
     size: str = Field(default='1024x1024', max_length=32)
     model: str = Field(default='gpt-image-2', max_length=64)
-    n: int = Field(default=1, ge=1, le=4)
+    n: int = Field(default=1, ge=1, le=3)
     flux_job_id: str | None = Field(default=None, max_length=128)
 
 

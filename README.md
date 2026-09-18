@@ -93,6 +93,7 @@ ai-amazon-agent/
 - 模板、历史、图片队列管理
 - 图片上传 / COS 持久化 / NAS 归档
 - Teable / Hermes / ComfyUI / 外部 image agent 集成
+- 管理员可查看市场调研 Skill，并以“只读基线 → 不可变草稿 → Diff/离线校验 → 任务排空 → 原子发布/reload/健康检查 → 可回滚版本”的方式维护规则；发布审计可同步为独立 GitHub PR
 
 ### 后端目录结构
 
@@ -312,6 +313,10 @@ apps/web/
 
 如果 Codex 需要修图片链路，优先从这些文件入手。
 
+图片额度口径：GPT 图片按上游实际返回图片张数扣减，单次默认 1 张、最多 3 张；普通用户每月 50 张，`hxx`、`ysy`、`lcrzxh` 每月 100 张，管理员不限。旧的“按请求次数”当月记录会在用户下一次使用额度时，根据成功图片任务懒迁移为实际图片张数。
+
+全局反馈与使用统计由 `product_analytics` 模型、接口和 `UsageTrackingMiddleware` 提供。管理员入口为 `/workspace/admin-analytics`，页面访问与 API 请求分别展示。
+
 ---
 
 ## 4.4 视频生成链路
@@ -504,6 +509,20 @@ pip install -r requirements.txt
 copy .env.example .env
 ```
 
+邮箱验证码登录、邮箱绑定和验证码改密需要在 `apps/api/.env` 配置 SMTP。QQ 邮箱使用的是 SMTP 授权码，不是邮箱登录密码：
+
+```dotenv
+SMTP_HOST=smtp.qq.com
+SMTP_PORT=465
+SMTP_USERNAME=your-account@qq.com
+SMTP_PASSWORD=填写邮箱授权码
+SMTP_FROM_EMAIL=your-account@qq.com
+SMTP_USE_SSL=true
+SMTP_USE_STARTTLS=false
+```
+
+真实邮箱和授权码只允许保存在 `.env`，不得提交到 Git。公开注册接口已移除，新账号由管理员在 `/workspace/admin-users` 创建。
+
 初始化管理员：
 
 ```bash
@@ -548,12 +567,12 @@ npm run dev
 当前代理逻辑：
 
 - `/api` -> `VITE_API_TARGET` 或默认 `http://127.0.0.1:8000`
-- `/api/v1/reports` -> 一个单独报表服务地址
+- `/api/v1/reports` -> 主 FastAPI 权限网关，再由后端请求独立报表服务
 
 这意味着：
 
 1. 前端页面能打开，不代表 API 正常
-2. `/api/v1/reports` 不是当前 FastAPI 自己处理，而是代理给另一个服务
+2. `/api/v1/reports` 会先校验当前用户的报告模块权限和日报人员映射
 3. 如果报表页面单独报错，要检查额外上游服务
 
 ---

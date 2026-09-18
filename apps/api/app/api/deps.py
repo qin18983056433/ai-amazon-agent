@@ -5,6 +5,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.core.security import decode_token
+from app.core.modules import user_has_module_access
 from app.db.session import get_db
 from app.models.user import User
 
@@ -41,3 +42,15 @@ def get_current_admin(current: Annotated[User, Depends(get_current_user)]) -> Us
     if not current.is_superuser:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin privileges required")
     return current
+
+
+def require_module_access(module_key: str):
+    def dependency(current: Annotated[User, Depends(get_current_user)]) -> User:
+        if not user_has_module_access(current, module_key):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail='当前账号没有此模块的访问权限，请联系管理员',
+            )
+        return current
+
+    return dependency

@@ -1,0 +1,594 @@
+{
+  "valid": false,
+  "kind": "windows_offline_review_with_explicit_linux_fixture_newlines",
+  "package": "mpsr-boundary4-20260917T062911Z",
+  "package_modified": false,
+  "internet_or_cos_used": false,
+  "loopback_http_used": true,
+  "linux_entry_acceptance_complete": false,
+  "remote_cos_verified": false,
+  "test_adapter": "Only BaseBindingTest._freeze writes test JSON with LF (Linux behavior); no assertion/source changes",
+  "tests": {
+    "ran": 65,
+    "passed": 39,
+    "failed": 0,
+    "errors": 19,
+    "skipped": [
+      {
+        "test": "test_upload_binding.EntryStageTests.test_22_stage_is_mandatory",
+        "reason": "Requires native Linux shell entry/runtime; not certified on Windows"
+      },
+      {
+        "test": "test_upload_binding.EntryStageTests.test_23_finalize_stage_requires_a_upload_record",
+        "reason": "Requires native Linux shell entry/runtime; not certified on Windows"
+      },
+      {
+        "test": "test_upload_binding.EntryStageTests.test_24_finalize_stage_with_a_valid_record_completes",
+        "reason": "Requires native Linux shell entry/runtime; not certified on Windows"
+      },
+      {
+        "test": "test_upload_binding.EntryStageTests.test_25_finalize_stage_with_a_failed_record_does_not_complete",
+        "reason": "Requires native Linux shell entry/runtime; not certified on Windows"
+      },
+      {
+        "test": "test_upload_binding.EntryStageFailureTests.test_49_entry_blocks_when_the_validator_exit_file_is_non_zero",
+        "reason": "Requires native Linux shell entry/runtime; not certified on Windows"
+      },
+      {
+        "test": "test_upload_binding.EntryStageFailureTests.test_50_entry_blocks_when_the_validator_exit_file_is_missing",
+        "reason": "Requires native Linux shell entry/runtime; not certified on Windows"
+      },
+      {
+        "test": "test_upload_binding.EntryStageFailureTests.test_51_entry_publishes_only_with_exit_0_and_true",
+        "reason": "Requires native Linux shell entry/runtime; not certified on Windows"
+      }
+    ]
+  },
+  "test_log": "test_01_record_comes_from_the_actual_upload (test_upload_binding.UploadActionTests.test_01_record_comes_from_the_actual_upload) ... ok\ntest_02_uploader_refuses_bytes_changed_after_freeze (test_upload_binding.UploadActionTests.test_02_uploader_refuses_bytes_changed_after_freeze) ... ERROR\ntest_03_production_mode_refuses_a_loopback_target (test_upload_binding.UploadActionTests.test_03_production_mode_refuses_a_loopback_target) ... ERROR\ntest_04_foreign_object_key_is_refused_before_upload (test_upload_binding.UploadActionTests.test_04_foreign_object_key_is_refused_before_upload) ... ok\ntest_05_partial_upload_failure_is_recorded_and_not_hidden (test_upload_binding.UploadActionTests.test_05_partial_upload_failure_is_recorded_and_not_hidden) ... ok\ntest_05b_uploader_refuses_without_an_artifact_directory (test_upload_binding.UploadActionTests.test_05b_uploader_refuses_without_an_artifact_directory) ... ok\ntest_06_record_carries_no_signed_url_and_no_remote_claim (test_upload_binding.UploadActionTests.test_06_record_carries_no_signed_url_and_no_remote_claim) ... ok\ntest_07_all_agree_completes (test_upload_binding.FinalizeBindingTests.test_07_all_agree_completes) ... ok\ntest_08_uploaded_a_then_file_became_b_is_refused (test_upload_binding.FinalizeBindingTests.test_08_uploaded_a_then_file_became_b_is_refused) ... ERROR\ntest_09_no_record_blocks (test_upload_binding.FinalizeBindingTests.test_09_no_record_blocks) ... ok\ntest_10_partial_failure_record_blocks (test_upload_binding.FinalizeBindingTests.test_10_partial_failure_record_blocks) ... ERROR\ntest_11_record_of_another_task_blocks (test_upload_binding.FinalizeBindingTests.test_11_record_of_another_task_blocks) ... ERROR\ntest_12_record_describing_other_bytes_blocks (test_upload_binding.FinalizeBindingTests.test_12_record_describing_other_bytes_blocks) ... ok\ntest_13_record_from_another_freeze_round_blocks (test_upload_binding.FinalizeBindingTests.test_13_record_from_another_freeze_round_blocks) ... ERROR\ntest_14_mock_record_refused_without_the_explicit_opt_in (test_upload_binding.FinalizeBindingTests.test_14_mock_record_refused_without_the_explicit_opt_in) ... ok\ntest_15_cross_task_object_key_blocks (test_upload_binding.FinalizeBindingTests.test_15_cross_task_object_key_blocks) ... ERROR\ntest_16_unverifiable_task_id_blocks (test_upload_binding.FinalizeBindingTests.test_16_unverifiable_task_id_blocks) ... ok\ntest_17_upload_that_predates_the_last_write_blocks (test_upload_binding.FinalizeBindingTests.test_17_upload_that_predates_the_last_write_blocks) ... ERROR\ntest_18_artifact_changed_during_upload_blocks (test_upload_binding.FinalizeBindingTests.test_18_artifact_changed_during_upload_blocks) ... ERROR\ntest_19_missing_artifact_blocks_and_is_never_rebuilt (test_upload_binding.FinalizeBindingTests.test_19_missing_artifact_blocks_and_is_never_rebuilt) ... ok\ntest_20_failed_validator_blocks_even_with_a_valid_record (test_upload_binding.FinalizeBindingTests.test_20_failed_validator_blocks_even_with_a_valid_record) ... ok\ntest_20b_non_object_record_blocks (test_upload_binding.FinalizeBindingTests.test_20b_non_object_record_blocks) ... ERROR\ntest_21_stale_completed_is_removed_on_failure (test_upload_binding.FinalizeBindingTests.test_21_stale_completed_is_removed_on_failure) ... ok\ntest_22_stage_is_mandatory (test_upload_binding.EntryStageTests.test_22_stage_is_mandatory) ... skipped 'Requires native Linux shell entry/runtime; not certified on Windows'\ntest_23_finalize_stage_requires_a_upload_record (test_upload_binding.EntryStageTests.test_23_finalize_stage_requires_a_upload_record) ... skipped 'Requires native Linux shell entry/runtime; not certified on Windows'\ntest_24_finalize_stage_with_a_valid_record_completes (test_upload_binding.EntryStageTests.test_24_finalize_stage_with_a_valid_record_completes) ... skipped 'Requires native Linux shell entry/runtime; not certified on Windows'\ntest_25_finalize_stage_with_a_failed_record_does_not_complete (test_upload_binding.EntryStageTests.test_25_finalize_stage_with_a_failed_record_does_not_complete) ... skipped 'Requires native Linux shell entry/runtime; not certified on Windows'\ntest_28_fresh_task_key_comes_from_the_verified_id_not_the_dir_name (test_upload_binding.ManifestKeyConstructionTests.test_28_fresh_task_key_comes_from_the_verified_id_not_the_dir_name) ... ok\ntest_29_fresh_task_with_a_verifiable_id_uploads_and_completes (test_upload_binding.ManifestKeyConstructionTests.test_29_fresh_task_with_a_verifiable_id_uploads_and_completes) ... ok\ntest_30_fresh_task_without_any_verifiable_id_fails_closed (test_upload_binding.ManifestKeyConstructionTests.test_30_fresh_task_without_any_verifiable_id_fails_closed) ... ERROR\ntest_31_duplicate_target_type_is_not_merged (test_upload_binding.TargetSetPreflightTests.test_31_duplicate_target_type_is_not_merged) ... ok\ntest_32_extra_target_type_is_rejected (test_upload_binding.TargetSetPreflightTests.test_32_extra_target_type_is_rejected) ... ok\ntest_33_both_inputs_pointing_at_another_task_is_still_rejected (test_upload_binding.TargetSetPreflightTests.test_33_both_inputs_pointing_at_another_task_is_still_rejected) ... ok\ntest_34_wrong_suffix_for_the_type_is_rejected (test_upload_binding.TargetSetPreflightTests.test_34_wrong_suffix_for_the_type_is_rejected) ... ok\ntest_35_target_without_backend_headers_is_rejected (test_upload_binding.TargetSetPreflightTests.test_35_target_without_backend_headers_is_rejected) ... ok\ntest_36_duplicate_artifact_type_in_the_freeze_manifest_is_rejected (test_upload_binding.TargetSetPreflightTests.test_36_duplicate_artifact_type_in_the_freeze_manifest_is_rejected) ... ok\ntest_37_content_type_must_match_the_artifact_type (test_upload_binding.TargetSetPreflightTests.test_37_content_type_must_match_the_artifact_type) ... ok\ntest_38_second_file_changed_blocks_before_the_first_put (test_upload_binding.PreflightBothFilesTests.test_38_second_file_changed_blocks_before_the_first_put) ... ERROR\ntest_39_second_file_missing_blocks_before_the_first_put (test_upload_binding.PreflightBothFilesTests.test_39_second_file_missing_blocks_before_the_first_put) ... ok\ntest_40_mid_transfer_abort_on_the_first_artifact_keeps_the_true_record (test_upload_binding.PreflightBothFilesTests.test_40_mid_transfer_abort_on_the_first_artifact_keeps_the_true_record)\n异常发生在第一份：第一份 failed、第二份 not_attempted，且阻断完成。 ... ok\ntest_40b_abort_on_the_second_artifact_keeps_what_did_upload (test_upload_binding.PreflightBothFilesTests.test_40b_abort_on_the_second_artifact_keeps_what_did_upload)\n异常发生在第二份：第一份如实记为 ok，不得因为第二份失败而丢掉真实记录。 ... ok\ntest_41_unparseable_quality_json_quarantines_and_blocks (test_upload_binding.FailureLifecycleTests.test_41_unparseable_quality_json_quarantines_and_blocks) ... ok\ntest_42_null_record_is_rejected_without_a_traceback (test_upload_binding.FailureLifecycleTests.test_42_null_record_is_rejected_without_a_traceback) ... ERROR\ntest_43_list_and_string_records_are_rejected (test_upload_binding.FailureLifecycleTests.test_43_list_and_string_records_are_rejected) ... \n  test_43_list_and_string_records_are_rejected (test_upload_binding.FailureLifecycleTests.test_43_list_and_string_records_are_rejected) (payload='[]') ... ERROR\n  test_43_list_and_string_records_are_rejected (test_upload_binding.FailureLifecycleTests.test_43_list_and_string_records_are_rejected) (payload='\"a string\"') ... ERROR\n  test_43_list_and_string_records_are_rejected (test_upload_binding.FailureLifecycleTests.test_43_list_and_string_records_are_rejected) (payload='123') ... ERROR\ntest_44_missing_record_file_is_rejected (test_upload_binding.FailureLifecycleTests.test_44_missing_record_file_is_rejected) ... ok\ntest_45_non_zero_validator_exit_blocks_even_when_stdout_says_true (test_upload_binding.FailureLifecycleTests.test_45_non_zero_validator_exit_blocks_even_when_stdout_says_true) ... ERROR\ntest_46_freeze_manifest_of_the_wrong_json_type_is_rejected (test_upload_binding.FailureLifecycleTests.test_46_freeze_manifest_of_the_wrong_json_type_is_rejected) ... ERROR\ntest_47_unusable_response_json_blocks (test_upload_binding.FailureLifecycleTests.test_47_unusable_response_json_blocks) ... ok\ntest_48_quarantine_touches_only_the_completed_file (test_upload_binding.FailureLifecycleTests.test_48_quarantine_touches_only_the_completed_file) ... ok\ntest_49_entry_blocks_when_the_validator_exit_file_is_non_zero (test_upload_binding.EntryStageFailureTests.test_49_entry_blocks_when_the_validator_exit_file_is_non_zero) ... skipped 'Requires native Linux shell entry/runtime; not certified on Windows'\ntest_50_entry_blocks_when_the_validator_exit_file_is_missing (test_upload_binding.EntryStageFailureTests.test_50_entry_blocks_when_the_validator_exit_file_is_missing) ... skipped 'Requires native Linux shell entry/runtime; not certified on Windows'\ntest_51_entry_publishes_only_with_exit_0_and_true (test_upload_binding.EntryStageFailureTests.test_51_entry_publishes_only_with_exit_0_and_true) ... skipped 'Requires native Linux shell entry/runtime; not certified on Windows'\ntest_00_frozen_bytes_are_the_declared_ones (test_response_artifact_manifest.ManifestContractTests.test_00_frozen_bytes_are_the_declared_ones) ... ok\ntest_01_manifest_from_final_bytes_passes (test_response_artifact_manifest.ManifestContractTests.test_01_manifest_from_final_bytes_passes) ... ok\ntest_02_manifest_generation_is_reproducible (test_response_artifact_manifest.ManifestContractTests.test_02_manifest_generation_is_reproducible) ... ok\ntest_03_stale_manifest_after_rebuild_is_rejected (test_response_artifact_manifest.ManifestContractTests.test_03_stale_manifest_after_rebuild_is_rejected) ... ok\ntest_04_stale_manifest_from_the_production_upload_is_rejected (test_response_artifact_manifest.ManifestContractTests.test_04_stale_manifest_from_the_production_upload_is_rejected)\nThe exact defect: the shipped response declared the earlier production bytes. ... ok\ntest_05_size_only_mismatch_is_rejected (test_response_artifact_manifest.ManifestContractTests.test_05_size_only_mismatch_is_rejected) ... ok\ntest_06_sha_only_mismatch_is_rejected (test_response_artifact_manifest.ManifestContractTests.test_06_sha_only_mismatch_is_rejected) ... ok\ntest_07_missing_final_file_is_rejected_not_ignored (test_response_artifact_manifest.ManifestContractTests.test_07_missing_final_file_is_rejected_not_ignored) ... ok\ntest_08_cli_verify_and_reject (test_response_artifact_manifest.ManifestContractTests.test_08_cli_verify_and_reject) ... ok\ntest_09_packaging_does_not_touch_report_content (test_response_artifact_manifest.ManifestContractTests.test_09_packaging_does_not_touch_report_content)\nRepackaging must not zero low-coverage/unverified values or drop suppressed text. ... ok\ntest_19_manifest_provider_reports_the_task_id_source (test_response_artifact_manifest.OfficialEntryPointTests.test_19_manifest_provider_reports_the_task_id_source) ... ok\ntest_20_cli_requires_artifacts_dir_for_completed (test_response_artifact_manifest.OfficialEntryPointTests.test_20_cli_requires_artifacts_dir_for_completed) ... ERROR\ntest_21_display_invariant_is_relational (test_response_artifact_manifest.OfficialEntryPointTests.test_21_display_invariant_is_relational) ... ok\n\n======================================================================\nERROR: test_02_uploader_refuses_bytes_changed_after_freeze (test_upload_binding.UploadActionTests.test_02_uploader_refuses_bytes_changed_after_freeze)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 267, in test_02_uploader_refuses_bytes_changed_after_freeze\n    self.assertIn(\"freeze manifest\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_03_production_mode_refuses_a_loopback_target (test_upload_binding.UploadActionTests.test_03_production_mode_refuses_a_loopback_target)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 274, in test_03_production_mode_refuses_a_loopback_target\n    self.assertIn(\"not a remote HTTPS endpoint\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_08_uploaded_a_then_file_became_b_is_refused (test_upload_binding.FinalizeBindingTests.test_08_uploaded_a_then_file_became_b_is_refused)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 353, in test_08_uploaded_a_then_file_became_b_is_refused\n    self.assertIn(\"stale\", res.stdout.lower())\n                           ^^^^^^^^^^^^^^^^\nAttributeError: 'NoneType' object has no attribute 'lower'\n\n======================================================================\nERROR: test_10_partial_failure_record_blocks (test_upload_binding.FinalizeBindingTests.test_10_partial_failure_record_blocks)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 368, in test_10_partial_failure_record_blocks\n    self.assertIn(\"report_zip upload FAILED\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_11_record_of_another_task_blocks (test_upload_binding.FinalizeBindingTests.test_11_record_of_another_task_blocks)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 380, in test_11_record_of_another_task_blocks\n    self.assertIn(\"DIFFERENT task\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_13_record_from_another_freeze_round_blocks (test_upload_binding.FinalizeBindingTests.test_13_record_from_another_freeze_round_blocks)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 399, in test_13_record_from_another_freeze_round_blocks\n    self.assertIn(\"DIFFERENT freeze manifest\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_15_cross_task_object_key_blocks (test_upload_binding.FinalizeBindingTests.test_15_cross_task_object_key_blocks)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 415, in test_15_cross_task_object_key_blocks\n    self.assertIn(\"not the frozen artifact's key\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_17_upload_that_predates_the_last_write_blocks (test_upload_binding.FinalizeBindingTests.test_17_upload_that_predates_the_last_write_blocks)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 438, in test_17_upload_that_predates_the_last_write_blocks\n    self.assertIn(\"predates the newest artifact write\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_18_artifact_changed_during_upload_blocks (test_upload_binding.FinalizeBindingTests.test_18_artifact_changed_during_upload_blocks)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 447, in test_18_artifact_changed_during_upload_blocks\n    self.assertIn(\"changed while it was being uploaded\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_20b_non_object_record_blocks (test_upload_binding.FinalizeBindingTests.test_20b_non_object_record_blocks)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 475, in test_20b_non_object_record_blocks\n    self.assertIn(\"not an object\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_30_fresh_task_without_any_verifiable_id_fails_closed (test_upload_binding.ManifestKeyConstructionTests.test_30_fresh_task_without_any_verifiable_id_fails_closed)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 618, in test_30_fresh_task_without_any_verifiable_id_fails_closed\n    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)\n                                           ~~~~~~~~~~~^~~~~~~~~~~~\nTypeError: can only concatenate str (not \"NoneType\") to str\n\n======================================================================\nERROR: test_38_second_file_changed_blocks_before_the_first_put (test_upload_binding.PreflightBothFilesTests.test_38_second_file_changed_blocks_before_the_first_put)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 703, in test_38_second_file_changed_blocks_before_the_first_put\n    self.assertIn(ZIP_NAME.split(\"_\")[-1][:0] or \"report_zip\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_42_null_record_is_rejected_without_a_traceback (test_upload_binding.FailureLifecycleTests.test_42_null_record_is_rejected_without_a_traceback)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 786, in test_42_null_record_is_rejected_without_a_traceback\n    self.assertIn(\"not an object\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_43_list_and_string_records_are_rejected (test_upload_binding.FailureLifecycleTests.test_43_list_and_string_records_are_rejected) (payload='[]')\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 798, in test_43_list_and_string_records_are_rejected\n    self.assertIn(\"not an object\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_43_list_and_string_records_are_rejected (test_upload_binding.FailureLifecycleTests.test_43_list_and_string_records_are_rejected) (payload='\"a string\"')\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 798, in test_43_list_and_string_records_are_rejected\n    self.assertIn(\"not an object\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_43_list_and_string_records_are_rejected (test_upload_binding.FailureLifecycleTests.test_43_list_and_string_records_are_rejected) (payload='123')\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 798, in test_43_list_and_string_records_are_rejected\n    self.assertIn(\"not an object\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_45_non_zero_validator_exit_blocks_even_when_stdout_says_true (test_upload_binding.FailureLifecycleTests.test_45_non_zero_validator_exit_blocks_even_when_stdout_says_true)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 815, in test_45_non_zero_validator_exit_blocks_even_when_stdout_says_true\n    self.assertIn(\"exited 1\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_46_freeze_manifest_of_the_wrong_json_type_is_rejected (test_upload_binding.FailureLifecycleTests.test_46_freeze_manifest_of_the_wrong_json_type_is_rejected)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_upload_binding.py\", line 823, in test_46_freeze_manifest_of_the_wrong_json_type_is_rejected\n    self.assertIn(\"not an object\", res.stdout)\n  File \"C:\\Users\\Mayn\\AppData\\Local\\Programs\\Python\\Python311\\Lib\\unittest\\case.py\", line 1137, in assertIn\n    if member not in container:\n       ^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: argument of type 'NoneType' is not iterable\n\n======================================================================\nERROR: test_20_cli_requires_artifacts_dir_for_completed (test_response_artifact_manifest.OfficialEntryPointTests.test_20_cli_requires_artifacts_dir_for_completed)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Users\\Mayn\\Desktop\\AI开发\\mpsr-boundary4-20260917T062911Z\\scripts\\test_response_artifact_manifest.py\", line 248, in test_20_cli_requires_artifacts_dir_for_completed\n    self.assertNotEqual(without.returncode, 0, without.stdout + without.stderr)\n                                               ~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~\nTypeError: unsupported operand type(s) for +: 'NoneType' and 'str'\n\n----------------------------------------------------------------------\nRan 65 tests in 14.015s\n\nFAILED (errors=19, skipped=7)\n",
+  "roundtrip": {
+    "backend_contract_accepted": true,
+    "hermes_finalizer_exit": 0,
+    "hermes_validate_response_used": true,
+    "full_report_quality_validator_recomputed": false,
+    "quality_source": "bundled immutable report_quality_audit fixture",
+    "completed_mode": "offline_mock",
+    "production_upload_credential": false,
+    "artifacts": [
+      {
+        "type": "xlsx",
+        "size_bytes": 93262,
+        "sha256": "a3738adbd1b347ca604e1d46e9b9ada90565ef52409b07e38fd91a9ade231cdd",
+        "manifest_matches": true,
+        "http_put_count": 1,
+        "received_bytes_match": true
+      },
+      {
+        "type": "report_zip",
+        "size_bytes": 40755,
+        "sha256": "258a08f7cc65886a63fc196fac75ba0f1d93c602298ab69352e3f568607daf12",
+        "manifest_matches": true,
+        "http_put_count": 1,
+        "received_bytes_match": true
+      }
+    ],
+    "remote_cos_verified": false
+  },
+  "integrity": {
+    "manifest_sha256": "130297a94cc78fb271079efb1b013ed9fb5adf5db6367617e7bb4d598a3f18da",
+    "checked": 102,
+    "errors": [],
+    "files": [
+      {
+        "file": "deps/cos_artifact_transfer.py",
+        "sha256": "970bfc74e3e17fb178f76ee6877d8735832c8f3a5472ff77baeed3139d0f7711",
+        "matches": true
+      },
+      {
+        "file": "HANDOFF.md",
+        "sha256": "f58ee67dff4c5413164fc917edb31fe810135d0c4a81a5a1d121ada0a78393cf",
+        "matches": true
+      },
+      {
+        "file": "logs/case1_prepare.log",
+        "sha256": "4206aa06abdae34d0aa4e9527e761ac5cd9802683791e0e8581beb30a32100dd",
+        "matches": true
+      },
+      {
+        "file": "logs/case2_norecord.log",
+        "sha256": "817155b2c1d63d7c277bee3806ef096c5663b0c3346d8c7738c6270f3a2b5b23",
+        "matches": true
+      },
+      {
+        "file": "logs/case3_dup.log",
+        "sha256": "c37dc51972427d5678a85909042d1dfe82cded144eaf8adfffea7811390fc66b",
+        "matches": true
+      },
+      {
+        "file": "logs/case4_drift.log",
+        "sha256": "60559bb979b0ddc66ee9cc0768cfea76496ab7ecf26889ce65d6d2026f686c44",
+        "matches": true
+      },
+      {
+        "file": "logs/case4_refreeze.log",
+        "sha256": "fdf3e8fe72e2871de9804ff4f06744608a1c74d8b2864826a2eb401cc2a69fd5",
+        "matches": true
+      },
+      {
+        "file": "logs/case5_upload.log",
+        "sha256": "fee2ce0fed2980640fc5327393202eb3f6d08959722ffef769a615e2464f1e84",
+        "matches": true
+      },
+      {
+        "file": "logs/case6_finalize.log",
+        "sha256": "52d3d431e93d23f87943810e303daebb78216b8faf01c0ede98d98999e08bfdd",
+        "matches": true
+      },
+      {
+        "file": "logs/case7_exit1.log",
+        "sha256": "458a5eda8dc65d625783fc8f72d18a1ae48ffb9055e276ae2c7a34b9d5e61277",
+        "matches": true
+      },
+      {
+        "file": "logs/case8_null.log",
+        "sha256": "f7cbfb61819700abbc7b4b6528855e7b73c8260c9df28df91bd777aa45ecf709",
+        "matches": true
+      },
+      {
+        "file": "logs/case9_prod.log",
+        "sha256": "d1215ba70127801ad348dd2af5d5c35889bb3f19d9f837e3c756d3fa24f60dea",
+        "matches": true
+      },
+      {
+        "file": "logs/dryrun-v2-superseded.out",
+        "sha256": "f7ac26fba7e6a42a1d70c4d3f049a1f467743f02c488cfc8bb7e5af0ae6ab4a4",
+        "matches": true
+      },
+      {
+        "file": "logs/dryrun-v2-superseded-recipe.sh",
+        "sha256": "0eab8241423d051600e8653d589e8254e4669252178577f46a16fbcff07f1982",
+        "matches": true
+      },
+      {
+        "file": "logs/dryrun-v3.out",
+        "sha256": "85814283a39b1c64e320140b5ecd79b67c2724e98f4e9c92f8da39e63966dfc0",
+        "matches": true
+      },
+      {
+        "file": "logs/dryrun-v3-recipe.sh",
+        "sha256": "94d87b5047c5a010d3de29f9790e940a31de0222301fe7d5c9ed1849236e1c74",
+        "matches": true
+      },
+      {
+        "file": "logs/mock_endpoint.py",
+        "sha256": "702f84915241ace100504fe89efc3cb2144bd3162632258f9bb092882d0a4c1e",
+        "matches": true
+      },
+      {
+        "file": "logs/mock_endpoint_requests.log",
+        "sha256": "8f5632fedf14b2b7d89235fc36b23b0983e7d5ca26f119bc1b1ff3753f0ef514",
+        "matches": true
+      },
+      {
+        "file": "logs/README-superseded-v2.txt",
+        "sha256": "1bd166e59d3cc3bff06adec0e7529079bbaceed4fabf5ec0000c67c92719a721",
+        "matches": true
+      },
+      {
+        "file": "logs/regress-suites.log",
+        "sha256": "81e8e1cd9b0d2b84cd31447c6f77dcb43633471cd73c1fa630cdb387da18b342",
+        "matches": true
+      },
+      {
+        "file": "logs/superseded-v2-case1b_norecord.log",
+        "sha256": "817155b2c1d63d7c277bee3806ef096c5663b0c3346d8c7738c6270f3a2b5b23",
+        "matches": true
+      },
+      {
+        "file": "logs/superseded-v2-case1_prepare.log",
+        "sha256": "9984fff9b5e0f39d1643653514ef151b381fa6cb9a9fd72d9e50f768d768db42",
+        "matches": true
+      },
+      {
+        "file": "logs/superseded-v2-case2_dup.log",
+        "sha256": "c37dc51972427d5678a85909042d1dfe82cded144eaf8adfffea7811390fc66b",
+        "matches": true
+      },
+      {
+        "file": "logs/superseded-v2-case3_drift.log",
+        "sha256": "42076dd0166e65a2460202e5eed613505794670298ff57ee62dafc0043cd9b09",
+        "matches": true
+      },
+      {
+        "file": "logs/superseded-v2-case4_upload.log",
+        "sha256": "ca2ea597c0c54efe6d8ebb0a94e2081c1a479ae0a94de3663543fc9fcbf3f2a9",
+        "matches": true
+      },
+      {
+        "file": "logs/superseded-v2-case5_finalize.log",
+        "sha256": "2d851b3d6e3fa54acc12c59cbbfeca3ad91315a54555ab2295ea51c98ca8f11c",
+        "matches": true
+      },
+      {
+        "file": "logs/superseded-v2-case6_exit1.log",
+        "sha256": "6fc592bd150b7d8cbee323eb276298a777129b0d421fee6796a38454993f0a6f",
+        "matches": true
+      },
+      {
+        "file": "logs/superseded-v2-case7b_null.log",
+        "sha256": "f440db039c2f4c308b1005f5106553c94cb7b3f555e5ff1889a1ecf2e835f9d6",
+        "matches": true
+      },
+      {
+        "file": "logs/superseded-v2-case7_null.log",
+        "sha256": "46ea7d4a1cbb0710426fb93354921777d61fd34a5876906d68c271d9215a61c2",
+        "matches": true
+      },
+      {
+        "file": "logs/test_conclusion_registry.log",
+        "sha256": "6ab02b5e1d00cb3b40e83d69c778178265056e35966a4d7636778c25e4fe673b",
+        "matches": true
+      },
+      {
+        "file": "logs/test_response_artifact_manifest.log",
+        "sha256": "6beb59573f39dde483afdb0331b9e954f187b16ed43838ce4b70743cd395506e",
+        "matches": true
+      },
+      {
+        "file": "logs/test_upload_binding.log",
+        "sha256": "ec9719d06cdb05c6bac27a708a2b22b3fe10482f617b0e368d8b661cbf14e766",
+        "matches": true
+      },
+      {
+        "file": "logs/verify_package_offline.log",
+        "sha256": "702850788d9584fce3f4c12b9631497d87139aa65ec7c21bceb5d85ac469ca9a",
+        "matches": true
+      },
+      {
+        "file": "README-RUN-OFFLINE.md",
+        "sha256": "4eed859e8b366298f2efa38efebf9676c81e10b993b7c74efbdb0696ad4b338a",
+        "matches": true
+      },
+      {
+        "file": "references/accept-data-review-runbook.md",
+        "sha256": "8b34f9d20c6f885591e268c0b815db7d446cee04975ec2cae550437926d5b91c",
+        "matches": true
+      },
+      {
+        "file": "references/artifact-label-validation-and-mutation-tests.md",
+        "sha256": "33a9ccab46736feb4dfa6e81774108e7b4ddf0b6c3d87c97de45ad2e157b9d43",
+        "matches": true
+      },
+      {
+        "file": "references/artifact-upload-binding-and-staged-entry.md",
+        "sha256": "e0311165f46afca44b806f600ef3ba2aaff8eb9dffa3d501c9cd47c6ddf3fcce",
+        "matches": true
+      },
+      {
+        "file": "references/conclusion-registry-and-evidence-chain.md",
+        "sha256": "c446c3044403f1147dcb8d4b81b557466d74ece59026ebd8cfe08d079975593b",
+        "matches": true
+      },
+      {
+        "file": "references/conclusion-render-and-verify-contract.md",
+        "sha256": "08007d34e023475a883041140552da794e6b5d5a6ebf54023321e8b3b7dfc8b7",
+        "matches": true
+      },
+      {
+        "file": "references/data-summary-contract.md",
+        "sha256": "c9ab17f96f3a2f7f39318e5623c13109e12a1b2ee5eafea98505706db05c5330",
+        "matches": true
+      },
+      {
+        "file": "references/data-summary-runbook.md",
+        "sha256": "501cb22bb50cedb481c37091fa53727678f86478ce667fcd295d2f2f34e8c2b8",
+        "matches": true
+      },
+      {
+        "file": "references/delivery-manifest-and-handoff-integrity.md",
+        "sha256": "cc79019db1a1a7f7499b56c7631c325028f17d44fa9b07f4a514acbb6c7e82f4",
+        "matches": true
+      },
+      {
+        "file": "references/pagination-cache.md",
+        "sha256": "28eb7bba2b23022cf17b774289f6fd1306f6997d921b501603c120a920d57f17",
+        "matches": true
+      },
+      {
+        "file": "references/period-labels-and-derived-windows.md",
+        "sha256": "9c1b9ef4892db412310d383517254aa2db1e994214e01c15926b8e9bb1d4422d",
+        "matches": true
+      },
+      {
+        "file": "references/price-scope-audit-and-scope-hardening.md",
+        "sha256": "3c4c69535aadf699297a91c9bd36efedcc7ec3aa3397a2947d692c2cb1af1f49",
+        "matches": true
+      },
+      {
+        "file": "references/product-count-scope-and-cross-file-reconciliation.md",
+        "sha256": "dd1d7e613995fc64365b892d8f1b1318b18831b3fb82dcb74826d3f78e1bd064",
+        "matches": true
+      },
+      {
+        "file": "references/report-quality-fix-notes.md",
+        "sha256": "53b0f6028d05a748b0a54b692856103063e7db7ddade68a47d6cfa6788529258",
+        "matches": true
+      },
+      {
+        "file": "references/report-quality-v1.1-notes.md",
+        "sha256": "e89e2bef5b73165c181c123409349b40e2c17fe3af455904e7cd814874abd551",
+        "matches": true
+      },
+      {
+        "file": "references/report-validation-testing.md",
+        "sha256": "46e4fd6c6b087e453ee425bd41687db6b59c34424a013ac730c56a3c474fb374",
+        "matches": true
+      },
+      {
+        "file": "references/runbook-conventions.md",
+        "sha256": "58a3866e671a1a591b8aa4e75749aa2f6524ec4b22315d8eeea7b3c188df8835",
+        "matches": true
+      },
+      {
+        "file": "references/script-invocation-and-env.md",
+        "sha256": "0462f57e93bd701ba086f8c6bf2749b67a07595bfe1523e2b38f5e6c0f212ce5",
+        "matches": true
+      },
+      {
+        "file": "references/segmentation-report-contract.md",
+        "sha256": "d498fd330760af6f4c093e3663affea0331b56f23d718420729a88a29bba7f59",
+        "matches": true
+      },
+      {
+        "file": "references/segment-report-runbook.md",
+        "sha256": "0b54fc14ea13ae51e2125259af780b5d709467474dbd0d70f331f1f293b2517d",
+        "matches": true
+      },
+      {
+        "file": "references/semantic-closeout-and-freeze.md",
+        "sha256": "a8bb12eda6a3017e5255c2925af23dde0da17be65227e4888485fe785a38b358",
+        "matches": true
+      },
+      {
+        "file": "references/state-machine.md",
+        "sha256": "4c4a3ce3feb9f4fda029247a9e77f1c81c77a4ef891cd316321edfeccd351b7a",
+        "matches": true
+      },
+      {
+        "file": "references/workbook-contract.md",
+        "sha256": "15cc91d69a49b67989a7375fdc23e00ced8aa2048ff091c2c299c2cb23cc9f3c",
+        "matches": true
+      },
+      {
+        "file": "scripts/accept_review_check.py",
+        "sha256": "0336b67c17b63456a14706b9d4c2d061af2c5828ffbf3f8b5a963b0fc452f6d7",
+        "matches": true
+      },
+      {
+        "file": "scripts/build_conclusion_registry.py",
+        "sha256": "08db99f98fac4874bdec96f6de78e5fee4736a4df7c8574890e8f272b44f67cd",
+        "matches": true
+      },
+      {
+        "file": "scripts/build_raw_market_workbook.py",
+        "sha256": "bddce6dec35a1b15db9f7877fd0bf051d55ad4a38d79ce77ed9e85578495208f",
+        "matches": true
+      },
+      {
+        "file": "scripts/build_report_metric_rows.py",
+        "sha256": "7561f4b039ca84b7dd03e02efdb29c5e527dd3b4391530e83f4e65b52fdf3346",
+        "matches": true
+      },
+      {
+        "file": "scripts/build_response_artifact_manifest.py",
+        "sha256": "7218da4e7798a8255d5216c6b67ac607089cf64dc137cadc819d84a26483c0b7",
+        "matches": true
+      },
+      {
+        "file": "scripts/build_segment_report_markdown.py",
+        "sha256": "e7e281052285727f4269c50a4d5ebf8a2d55b1b592cb0022e52a324ae49ac05b",
+        "matches": true
+      },
+      {
+        "file": "scripts/build_segment_report_segment_sheets.py",
+        "sha256": "61c6126b09ffc24f28feeb27bcbc9ea6095155504b97946cbb7ee23a977d111d",
+        "matches": true
+      },
+      {
+        "file": "scripts/build_segment_report_workbook.py",
+        "sha256": "7322c3d53f8b0baf27af94198137333f0bbe797eb48e0a11aeec4bb448f0831a",
+        "matches": true
+      },
+      {
+        "file": "scripts/check_conclusion_backrefs.py",
+        "sha256": "48d28e464cbd211d481ab14547557778bfefcab99f36d868521a83896fa50620",
+        "matches": true
+      },
+      {
+        "file": "scripts/clean_market_workbook.py",
+        "sha256": "1f2b37557e3340872e92ec16857e5124799495aac30dd5db68c1e143e79d7391",
+        "matches": true
+      },
+      {
+        "file": "scripts/collect_market_workbook.py",
+        "sha256": "4b8d79cb1f9dfaaad757de39684793db5b1d4df7d3f7f227d3e5109b6ca3ba44",
+        "matches": true
+      },
+      {
+        "file": "scripts/conclusion_registry_access.py",
+        "sha256": "2c100a38c1b23c964e34eace611c95bc6fd203c5d26da60fd1b2ef2dc1415afa",
+        "matches": true
+      },
+      {
+        "file": "scripts/embed_cleaned_images.py",
+        "sha256": "cca3df9a4e242b50f0fdf97097a49714d7d4d2f52ab346ba2e3988e2386844fc",
+        "matches": true
+      },
+      {
+        "file": "scripts/fact_evidence_index.py",
+        "sha256": "fb04d472e6c3c15ba31f680645144444dda7885e2801f503bbd4b6108944c395",
+        "matches": true
+      },
+      {
+        "file": "scripts/finalize_data_summary_styles.py",
+        "sha256": "5b0bc0e9fc1e2599ce076b3eef7e80cff363b1a904ed6832eaab0dc07f4611d1",
+        "matches": true
+      },
+      {
+        "file": "scripts/finalize_response_completed.py",
+        "sha256": "b946ec31443711603ca0f937558a9186191f6e907266ab38547601cae55bf14b",
+        "matches": true
+      },
+      {
+        "file": "scripts/periods.py",
+        "sha256": "f62cdcd515e6b754a7bcb3d944bb56336be3ab55b12b46ef4450eed0dd62158e",
+        "matches": true
+      },
+      {
+        "file": "scripts/rebuild_and_freeze_task.sh",
+        "sha256": "d4a79d91875965e30a50700aa5fdf25575a4b0ebd3526cc26eb68c9947525faf",
+        "matches": true
+      },
+      {
+        "file": "scripts/run_final_report_pipeline.sh",
+        "sha256": "3c8d59404ee6707dab91d59e783f238604251506d7b16bd7db52bbaaded1299f",
+        "matches": true
+      },
+      {
+        "file": "scripts/task_dir.py",
+        "sha256": "63896856f127e8f3550f66123f63bb500d023a5d66eacedd9c30b29e847f26a4",
+        "matches": true
+      },
+      {
+        "file": "scripts/test_accept_review_check.py",
+        "sha256": "7bbe1973f532575138e7014e52975e3a94c66ee9583575276fdfba5d591b35dc",
+        "matches": true
+      },
+      {
+        "file": "scripts/test_conclusion_registry.py",
+        "sha256": "54f24e00cb3fe088418fb7ed0e9d9e77a48f332e5dbad12b48f4c438c4a46857",
+        "matches": true
+      },
+      {
+        "file": "scripts/test_final_outputs.py",
+        "sha256": "c092b6c150c7d569c32f5c6512320ffaa1bb8de106faab59636f5a30bc2fdaf0",
+        "matches": true
+      },
+      {
+        "file": "scripts/test_offline_fix22.py",
+        "sha256": "cf686eb230c468866c9a47bf6e0d0455b4523e6b49e4c00658304ba6b54549a7",
+        "matches": true
+      },
+      {
+        "file": "scripts/test_report_quality.py",
+        "sha256": "4c24620e6ae93878c31a441d88ef4a2e714ea052921424fb703e4c4184721702",
+        "matches": true
+      },
+      {
+        "file": "scripts/test_response_artifact_manifest.py",
+        "sha256": "19dccfe0cc5129a15f73744d77f1ca65d72d679d5ecfac3c4ec9fe117265834c",
+        "matches": true
+      },
+      {
+        "file": "scripts/test_upload_binding.py",
+        "sha256": "91892573ff045faa97f2eb1b507d6699f433adcce0fd3b9120b6b1a2afd50a11",
+        "matches": true
+      },
+      {
+        "file": "scripts/upload_frozen_artifacts.py",
+        "sha256": "2fda55b55697ced1a812d6e21c087f134951ad1fd77444449a714ab098429ee1",
+        "matches": true
+      },
+      {
+        "file": "scripts/validate_data_summary.py",
+        "sha256": "09a614a57896a88ec672ac63f79567885fb06d88ff7047d8cfa61adfca7c91d8",
+        "matches": true
+      },
+      {
+        "file": "scripts/validate_final_outputs.py",
+        "sha256": "c1a7d7d6c40859107df093d2ef701ca3725826ffd02bccf6b4bb8d4a7200c2b8",
+        "matches": true
+      },
+      {
+        "file": "scripts/validate_report_quality.py",
+        "sha256": "77e96149eb9eeca62cb1361d58515b99820909025d045b3af756f186d5f164c8",
+        "matches": true
+      },
+      {
+        "file": "scripts/validate_response.py",
+        "sha256": "9e7bcf7be5adb26846e7bbc753ce9deb989437768bdd63628c012c3ec8f0ab36",
+        "matches": true
+      },
+      {
+        "file": "scripts/verify_cleaned_workbook.py",
+        "sha256": "ebb540453652ef4b703251b2f164456b9215b249c074eab5b07c0d61d315e4d3",
+        "matches": true
+      },
+      {
+        "file": "SHA256SUMS_code.txt",
+        "sha256": "22ec66c8437654f280fba8da975696fa9a7f8655e64d1b04b99ca0856b9dc976",
+        "matches": true
+      },
+      {
+        "file": "SHA256SUMS_fixtures.txt",
+        "sha256": "517bc0812f90acbd3fb97ff2364bb93ec854120e0f6fd3895d570127e5e8efb1",
+        "matches": true
+      },
+      {
+        "file": "SKILL.md",
+        "sha256": "2d8feb2a297816ddd2ed57f38e219e96d19c4c0205734357b1899b8f69ade7dc",
+        "matches": true
+      },
+      {
+        "file": "test_fixtures/artifacts/rebar stakes_选品市场准入分析_Markdown报告.zip",
+        "sha256": "258a08f7cc65886a63fc196fac75ba0f1d93c602298ab69352e3f568607daf12",
+        "matches": true
+      },
+      {
+        "file": "test_fixtures/artifacts/rebar stakes_选品市场准入分析.xlsx",
+        "sha256": "a3738adbd1b347ca604e1d46e9b9ada90565ef52409b07e38fd91a9ade231cdd",
+        "matches": true
+      },
+      {
+        "file": "test_fixtures/json/conclusion_registry.json",
+        "sha256": "492cda1d908d63d699ba57d8a64c74a1c42a168d6f6755b8681235677c34f525",
+        "matches": true
+      },
+      {
+        "file": "test_fixtures/json/outlier_verification.json",
+        "sha256": "0371249eef1490e2abc536d885ad4f1236b93386c68abb80e225b594214a2463",
+        "matches": true
+      },
+      {
+        "file": "test_fixtures/json/report_metric_rows.json",
+        "sha256": "1dcea2b2b6772699fac180756a8902b8c8340604c9bfb142f1264d4141e063d6",
+        "matches": true
+      },
+      {
+        "file": "test_fixtures/json/report_quality_audit.json",
+        "sha256": "6892047ee06a7e61aaa6b9c1bdbdfc4be70b074479c4cdcf597fbf93ee1ae6b0",
+        "matches": true
+      },
+      {
+        "file": "test_fixtures/json/segment_analysis.json",
+        "sha256": "5e8368bfa3549685917ec675801223530b926383d693bad413b2cd0fd85058e4",
+        "matches": true
+      },
+      {
+        "file": "test_fixtures/json/source_response.json",
+        "sha256": "b3b0cf03543c2e47757f8a6af05e80a28b8d33fcc61fff59a289d04b4d894c22",
+        "matches": true
+      },
+      {
+        "file": "test_fixtures/SHA256SUMS_fixtures.txt",
+        "sha256": "3b7c3e1cc7842f120eb7fb9406393b8a2730be43ec09aa14b6e93d39e8c8ae2b",
+        "matches": true
+      },
+      {
+        "file": "verify_package_offline.sh",
+        "sha256": "24604d324887289c57e0cb82e55bfcffe1603262ca7e730f81075687db628b32",
+        "matches": true
+      }
+    ]
+  },
+  "captured_test_stdout": ""
+}

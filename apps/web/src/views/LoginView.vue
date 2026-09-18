@@ -1,17 +1,25 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { fetchMe, forgotPassword, login, register } from '../api/auth'
+import { useRoute, useRouter } from 'vue-router'
+import { fetchMe, forgotPassword, login, loginWithEmail, requestEmailCode } from '../api/auth'
 
 const router = useRouter()
+const route = useRoute()
 const username = ref('')
 const password = ref('')
-const mode = ref<'login' | 'register'>('login')
+const email = ref('')
+const emailCode = ref('')
+const mode = ref<'password' | 'email' | 'register'>('password')
+const codeSending = ref(false)
+const codeMessage = ref('')
 const showForgotDialog = ref(false)
-const forgotUsername = ref('')
+const forgotEmail = ref('')
+const forgotCode = ref('')
 const forgotPasswordValue = ref('')
 const forgotShowPassword = ref(false)
 const forgotError = ref('')
+const forgotMessage = ref('')
+const forgotCodeSending = ref(false)
 const forgotSubmitting = ref(false)
 const error = ref('')
 const submitting = ref(false)
@@ -19,20 +27,51 @@ const ready = ref(false)
 
 async function onSubmit() {
   error.value = ''
+  if (mode.value === 'register') {
+    error.value = '注册新账号请联系管理员。'
+    return
+  }
   submitting.value = true
   try {
-    if (mode.value === 'register') {
-      await register(username.value.trim(), password.value)
+    if (mode.value === 'email') {
+      await loginWithEmail(email.value.trim(), emailCode.value.trim())
     } else {
       await login(username.value.trim(), password.value)
     }
     await fetchMe().catch(() => null)
-    await router.push('/')
+    const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/') ? route.query.redirect : '/workspace'
+    await router.push(redirect)
     window.dispatchEvent(new Event('auth-changed'))
   } catch (e) {
-    error.value = e instanceof Error ? e.message : mode.value === 'register' ? '注册失败' : '登录失败'
+    error.value = e instanceof Error ? e.message : '登录失败'
   } finally {
     submitting.value = false
+  }
+}
+
+async function sendLoginCode() {
+  codeSending.value = true
+  error.value = ''
+  codeMessage.value = ''
+  try {
+    codeMessage.value = await requestEmailCode(email.value.trim(), 'login')
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '验证码发送失败'
+  } finally {
+    codeSending.value = false
+  }
+}
+
+async function sendForgotCode() {
+  forgotCodeSending.value = true
+  forgotError.value = ''
+  forgotMessage.value = ''
+  try {
+    forgotMessage.value = await requestEmailCode(forgotEmail.value.trim(), 'reset')
+  } catch (e) {
+    forgotError.value = e instanceof Error ? e.message : '验证码发送失败'
+  } finally {
+    forgotCodeSending.value = false
   }
 }
 
@@ -40,13 +79,14 @@ async function submitForgotPassword() {
   forgotError.value = ''
   forgotSubmitting.value = true
   try {
-    await forgotPassword(forgotUsername.value.trim(), forgotPasswordValue.value)
+    await forgotPassword(forgotEmail.value.trim(), forgotCode.value.trim(), forgotPasswordValue.value)
     showForgotDialog.value = false
-    forgotUsername.value = ''
+    forgotEmail.value = ''
+    forgotCode.value = ''
     forgotPasswordValue.value = ''
     forgotShowPassword.value = false
     password.value = ''
-    mode.value = 'login'
+    mode.value = 'password'
     error.value = '密码已重置，请使用新密码重新登录'
   } catch (e) {
     forgotError.value = e instanceof Error ? e.message : '重置密码失败'
@@ -86,44 +126,63 @@ onMounted(() => {
         </div>
 
         <div class="form-heading">
-          <p class="eyebrow">{{ mode === 'login' ? 'Sign in' : 'Create account' }}</p>
-          <h2>{{ mode === 'login' ? '登录控制台' : '创建普通用户' }}</h2>
-          <p>{{ mode === 'login' ? '请输入账号信息以进入工作台。' : '注册后会自动登录，并获得普通用户访问权限。' }}</p>
+          <p class="eyebrow">{{ mode === 'register' ? 'Create account' : 'Sign in' }}</p>
+          <h2>{{ mode === 'register' ? '申请新账号' : '登录控制台' }}</h2>
+          <p>{{ mode === 'register' ? '公司账号统一由管理员创建并分配权限。' : mode === 'email' ? '使用已绑定邮箱接收验证码登录。' : '请输入用户名和密码进入工作台。' }}</p>
         </div>
 
         <div class="mode-switch" role="tablist" aria-label="账号操作">
-          <button type="button" :class="{ active: mode === 'login' }" @click="mode = 'login'">登录</button>
+          <button type="button" :class="{ active: mode === 'password' }" @click="mode = 'password'; error = ''">密码登录</button>
+          <button type="button" :class="{ active: mode === 'email' }" @click="mode = 'email'; error = ''">邮箱登录</button>
           <button type="button" :class="{ active: mode === 'register' }" @click="mode = 'register'">注册</button>
         </div>
 
-        <form @submit.prevent="onSubmit">
-          <label>
+        <form v-if="mode !== 'register'" @submit.prevent="onSubmit">
+          <label v-if="mode === 'password'">
             <span>用户名</span>
             <input v-model="username" type="text" autocomplete="username" placeholder="至少 3 个字符" required />
           </label>
-          <label>
+          <label v-if="mode === 'password'">
             <span>密码</span>
             <input
               v-model="password"
               type="password"
-              :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
+              autocomplete="current-password"
               placeholder="至少 6 个字符"
               required
             />
           </label>
+          <label v-if="mode === 'email'">
+            <span>已绑定邮箱</span>
+            <input v-model="email" type="email" autocomplete="email" placeholder="name@example.com" required />
+          </label>
+          <label v-if="mode === 'email'">
+            <span>邮箱验证码</span>
+            <div class="code-row">
+              <input v-model="emailCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位验证码" required />
+              <button type="button" class="ghost-btn code-btn" :disabled="codeSending || !email.trim()" @click="sendLoginCode">{{ codeSending ? '发送中…' : '发送验证码' }}</button>
+            </div>
+          </label>
+          <p v-if="codeMessage" class="ok-message">{{ codeMessage }}</p>
           <div class="action-row">
             <button type="button" class="link-btn" @click="showForgotDialog = true">忘记密码</button>
           </div>
           <p v-if="error" class="err">{{ error }}</p>
           <button class="submit-btn" type="submit" :disabled="submitting">
-            <span>{{ submitting ? '处理中…' : mode === 'login' ? '登录并进入' : '注册并进入' }}</span>
+            <span>{{ submitting ? '处理中…' : mode === 'email' ? '验证码登录' : '登录并进入' }}</span>
             <i aria-hidden="true">→</i>
           </button>
         </form>
 
+        <div v-else class="registration-disabled">
+          <strong>注册新账号请联系管理员。</strong>
+          <p>管理员可在“工作台 → 用户管理”中创建账号、绑定邮箱并分配模块权限。</p>
+          <button type="button" class="submit-btn" @click="mode = 'password'">返回登录</button>
+        </div>
+
         <div class="sub-note">
           <span></span>
-          <p>{{ mode === 'login' ? '没有账号？切换到注册即可创建普通用户。' : '已有账号？切换到登录继续使用。' }}</p>
+          <p>{{ mode === 'register' ? '已有账号可返回密码登录或邮箱验证码登录。' : '邮箱登录仅适用于已经绑定邮箱的账号。' }}</p>
         </div>
       </div>
     </section>
@@ -135,8 +194,15 @@ onMounted(() => {
           <button type="button" class="close-btn" @click="showForgotDialog = false">✕</button>
         </div>
         <label>
-          <span>用户名</span>
-          <input v-model="forgotUsername" type="text" autocomplete="username" placeholder="请输入用户名" />
+          <span>已绑定邮箱</span>
+          <input v-model="forgotEmail" type="email" autocomplete="email" placeholder="请输入已绑定邮箱" />
+        </label>
+        <label>
+          <span>邮箱验证码</span>
+          <div class="code-row">
+            <input v-model="forgotCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位验证码" />
+            <button type="button" class="ghost-btn code-btn" :disabled="forgotCodeSending || !forgotEmail.trim()" @click="sendForgotCode">{{ forgotCodeSending ? '发送中…' : '发送验证码' }}</button>
+          </div>
         </label>
         <label>
           <span>新密码</span>
@@ -145,6 +211,7 @@ onMounted(() => {
         <button type="button" class="link-btn forgot-toggle" @click="forgotShowPassword = !forgotShowPassword">
           {{ forgotShowPassword ? '隐藏密码' : '显示密码' }}
         </button>
+        <p v-if="forgotMessage" class="ok-message">{{ forgotMessage }}</p>
         <p v-if="forgotError" class="err">{{ forgotError }}</p>
         <div class="forgot-actions">
           <button type="button" class="ghost-btn" @click="showForgotDialog = false">取消</button>
@@ -357,11 +424,47 @@ form {
   gap: 1rem;
 }
 
+.code-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.65rem;
+}
+
+.code-btn {
+  min-width: 118px;
+}
+
+.ok-message {
+  margin: 0;
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  border-radius: 14px;
+  padding: 0.75rem 0.85rem;
+  color: #a7f3d0;
+  background: rgba(6, 78, 59, 0.22);
+  font-size: 0.9rem;
+}
+
+.registration-disabled {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  gap: 0.85rem;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 18px;
+  padding: 1rem;
+  background: rgba(2, 6, 23, 0.34);
+}
+
+.registration-disabled p {
+  margin: 0;
+  color: var(--text-tertiary);
+}
+
 .mode-switch {
   position: relative;
   z-index: 1;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.35rem;
   margin-bottom: 1rem;
   border: 1px solid var(--border);
@@ -597,6 +700,11 @@ input:focus-visible {
 
   .trust-grid {
     display: grid;
+  }
+
+  .mode-switch,
+  .code-row {
+    grid-template-columns: 1fr;
   }
 }
 

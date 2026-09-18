@@ -11,6 +11,7 @@ from app.models.image_workspace import ImageFolder, ImageJob
 from app.models.user import User
 from app.schemas.image_workspace import ImageFolderCreate, ImageFolderResponse, ImageFolderUpdate, ImageJobCreate, ImageJobResponse, ImageJobUpdate
 from app.schemas.image_quota import ImageQuotaResponse
+from app.services.flux_image_jobs import create_pending_flux_job, submit_flux_image_job
 from app.services.image_generation import build_image_job_response, generate_image_job
 from app.services.image_quota import get_gpt_image_2_quota
 
@@ -36,13 +37,29 @@ def get_quota(current_user: User = Depends(get_current_user), db: Session = Depe
 
 
 @router.post('/flux/cancel')
-def cancel_flux(payload: dict = Body(...), current_user: User = Depends(get_current_user)) -> dict:
+def cancel_flux(payload: dict = Body(...), current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
     job_id = str(payload.get('job_id') or '').strip()
     if not job_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='job_id is required')
+    job = db.query(ImageJob).filter(
+        ImageJob.task_id_primary == job_id,
+        ImageJob.model_requested == 'FLUX2',
+        ImageJob.created_by == current_user.id,
+    ).order_by(ImageJob.created_at.desc()).first()
+    if job is not None and job.status in {'queued', 'running'}:
+        job.status = 'cancelling'
+        db.commit()
     try:
-        return cancel_flux2_agent(job_id)
+        result = cancel_flux2_agent(job_id)
+        if job is not None and result.get('status') == 'no_match':
+            job.status = 'cancelled'
+            job.error_message = '用户已取消生成'
+            db.commit()
+        return result
     except RuntimeError as exc:
+        if job is not None and job.status == 'cancelling':
+            job.status = 'running'
+            db.commit()
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
@@ -113,7 +130,14 @@ def get_job(job_id: int, current_user: User = Depends(get_current_user), db: Ses
 
 @router.post('/jobs', response_model=ImageJobResponse, status_code=status.HTTP_201_CREATED)
 def create_job(payload: ImageJobCreate, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> ImageJobResponse:
-    job = generate_image_job(db, current_user, payload)
+    if (payload.model or '').strip().upper() == 'FLUX2':
+        try:
+            job = create_pending_flux_job(db, current_user, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        submit_flux_image_job(job.id)
+    else:
+        job = generate_image_job(db, current_user, payload)
     folder_name = None
     if job.folder_id:
         folder = db.query(ImageFolder).filter(ImageFolder.id == job.folder_id).first()

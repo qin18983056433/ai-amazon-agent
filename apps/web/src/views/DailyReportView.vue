@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { getToken } from '../api/auth'
+import { fetchMe, getToken, type CurrentUser } from '../api/auth'
 
 interface ReportItem {
   id: number
@@ -27,10 +27,11 @@ const previewReport = ref<ReportItem | null>(null)
 const previewContent = ref('')
 const previewLoading = ref(false)
 const error = ref('')
+const currentUser = ref<CurrentUser | null>(null)
 
 const tabLabel = computed(() => ({ daily: '日报', biweekly: '半月报' }))
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
-const showPersonFilter = computed(() => activeTab.value === 'daily')
+const showPersonFilter = computed(() => activeTab.value === 'daily' && Boolean(currentUser.value?.is_superuser))
 const previewTitle = computed(() => {
   const base = previewReport.value?.title || ''
   if (selectedPerson.value) {
@@ -39,7 +40,7 @@ const previewTitle = computed(() => {
   return base
 })
 const filteredReports = computed(() => {
-  if (!selectedPerson.value) return reports.value
+  if (!selectedPerson.value || !currentUser.value?.is_superuser) return reports.value
   return reports.value.filter((r) => r.title.includes(selectedPerson.value))
 })
 
@@ -55,6 +56,7 @@ async function fetchPersons() {
     if (!res.ok) return
     const data = await res.json()
     persons.value = data.persons || []
+    if (!currentUser.value?.is_superuser && persons.value.length === 1) selectedPerson.value = persons.value[0]
   } catch (e) {
     console.error('Failed to fetch persons:', e)
   }
@@ -126,14 +128,15 @@ function closePreview() {
 
 function switchTab(tab: 'daily' | 'biweekly') {
   activeTab.value = tab
-  selectedPerson.value = ''
+  selectedPerson.value = currentUser.value?.is_superuser ? '' : (currentUser.value?.report_person_name || '')
   page.value = 1
   void fetchReports()
 }
 
-onMounted(() => {
-  void fetchReports()
-  void fetchPersons()
+onMounted(async () => {
+  currentUser.value = await fetchMe().catch(() => null)
+  await fetchPersons()
+  await fetchReports()
 })
 </script>
 
@@ -144,6 +147,7 @@ onMounted(() => {
         <p class="eyebrow">Report Center</p>
         <h1>报告中心</h1>
         <p>查看和下载日报与半月报。日报每日生成，半月报按月 1 日和 16 日生成。</p>
+        <p v-if="!currentUser?.is_superuser && selectedPerson" class="scope-note">当前账号仅可查看「{{ selectedPerson }}」对应的报告内容。</p>
       </div>
       <div class="hero-stats">
         <div><b>日报</b><span>每日营业数据</span></div>

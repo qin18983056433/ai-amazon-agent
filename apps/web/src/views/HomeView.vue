@@ -1,47 +1,10 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { clearToken, fetchMe, getToken, type CurrentUser } from '../api/auth'
+import { onMounted, ref } from 'vue'
+import { fetchMe, getToken, type CurrentUser } from '../api/auth'
 
 const user = ref<CurrentUser | null>(null)
 const error = ref('')
 const loading = ref(false)
-let observer: IntersectionObserver | null = null
-
-const featureCards = [
-  {
-    title: '智能内容引擎',
-    status: 'Content Studio',
-    desc: '将零散资料整理成结构化草稿，帮助团队快速完成内容初稿、审核与发布准备。',
-    metric: '01',
-    to: '/listing',
-    wide: true,
-  },
-  {
-    title: '洞察分析中心',
-    status: 'Insight Lab',
-    desc: '把文本、反馈和趋势拆解成清晰结论，让决策从经验判断转向证据驱动。',
-    metric: '02',
-  },
-  {
-    title: '自动化任务流',
-    status: 'Flow Board',
-    desc: '把重复流程沉淀为可追踪任务，减少人工交接损耗，保持团队节奏一致。',
-    metric: '03',
-  },
-  {
-    title: '创意生成空间',
-    status: 'Creative AI',
-    desc: '围绕视觉、文案与素材灵感建立统一入口，让创意产出更稳定。',
-    metric: '04',
-  },
-  {
-    title: '数据协作底座',
-    status: 'Data Sync',
-    desc: '统一保存过程记录、生成结果和复核状态，为后续自动化扩展预留空间。',
-    metric: '05',
-    wide: true,
-  },
-]
 
 async function load() {
   if (!getToken()) {
@@ -60,49 +23,13 @@ async function load() {
   }
 }
 
-function logout() {
-  clearToken()
-  user.value = null
-}
-
-function moveSpotlight(event: MouseEvent) {
-  const target = event.currentTarget as HTMLElement
-  const rect = target.getBoundingClientRect()
-  target.style.setProperty('--mx', `${event.clientX - rect.left}px`)
-  target.style.setProperty('--my', `${event.clientY - rect.top}px`)
-}
-
-async function initReveal() {
-  await nextTick()
-  observer?.disconnect()
-  observer = new IntersectionObserver(
-    (entries) => {
-      entries.forEach((entry) => {
-        if (entry.isIntersecting) {
-          entry.target.classList.add('in-view')
-          observer?.unobserve(entry.target)
-        }
-      })
-    },
-    { threshold: 0.12 },
-  )
-  document.querySelectorAll('.reveal').forEach((item) => observer?.observe(item))
-}
-
-onMounted(async () => {
-  await load()
-  await initReveal()
-})
-
-onUnmounted(() => {
-  observer?.disconnect()
-})
+onMounted(load)
 </script>
 
 <template>
   <main class="home-shell">
     <section class="hero-section">
-      <div class="hero-copy reveal">
+      <div class="hero-copy">
         <p class="eyebrow">Enterprise AI Control Tower</p>
         <h1>乐萍电商</h1>
         <p class="hero-copy-text">
@@ -111,9 +38,6 @@ onUnmounted(() => {
         <div class="hero-actions">
           <router-link v-if="user" class="primary-btn" to="/workspace">进入智能工作台</router-link>
           <router-link v-else class="primary-btn" to="/login">登录后开始体验</router-link>
-          <router-link class="secondary-btn" to="/agent">乐萍智能体</router-link>
-          <a class="secondary-btn" href="#features">浏览能力矩阵</a>
-          <button v-if="user" type="button" class="secondary-btn" @click="logout">退出登录</button>
         </div>
         <div class="session-line">
           <span v-if="loading">正在同步会话状态…</span>
@@ -125,68 +49,6 @@ onUnmounted(() => {
 
     </section>
 
-    <section class="live-strip reveal">
-      <div>
-        <p class="eyebrow">Operations Pulse</p>
-        <h2>状态、入口和智能体都在同一视图中</h2>
-      </div>
-      <div class="live-strip-grid">
-        <div>
-          <span>登录状态</span>
-          <b>{{ user ? '已连接' : '未连接' }}</b>
-        </div>
-        <div>
-          <span>工作台</span>
-          <b>5 个任务入口</b>
-        </div>
-        <div>
-          <span>智能体</span>
-          <b>Hermes-agent</b>
-        </div>
-      </div>
-    </section>
-
-    <section id="features" class="section-block">
-      <div class="section-heading reveal">
-        <p class="eyebrow">Capability Matrix</p>
-        <h2>把灵感、资料、判断和行动压缩进同一个节奏</h2>
-      </div>
-
-      <div class="bento-grid">
-        <article
-          v-for="item in featureCards"
-          :key="item.title"
-          class="bento-card reveal"
-          :class="{ wide: item.wide }"
-          @mousemove="moveSpotlight"
-        >
-          <div class="metric">{{ item.metric }}</div>
-          <div>
-            <span class="badge">{{ item.status }}</span>
-            <h3>{{ item.title }}</h3>
-            <p>{{ item.desc }}</p>
-          </div>
-          <router-link v-if="item.to && user" class="card-link" :to="item.to">打开工作台 →</router-link>
-          <router-link v-else-if="item.to" class="card-link" to="/login">登录后打开 →</router-link>
-        </article>
-      </div>
-    </section>
-
-    <section class="workflow reveal">
-      <div>
-        <p class="eyebrow">Designed for Focus</p>
-        <h2>少一点切换，多一点连续完成</h2>
-      </div>
-      <div class="workflow-steps">
-        <span>收集资料</span>
-        <i></i>
-        <span>补充上下文</span>
-        <i></i>
-        <span>生成草稿</span>
-        <i></i>
-        <span>复核归档</span>
-      </div>
-    </section>
   </main>
 </template>
 

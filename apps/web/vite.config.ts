@@ -8,10 +8,6 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',
     proxy: {
-      '/api/v1/reports': {
-        target: 'http://192.168.10.19:8001',
-        changeOrigin: true,
-      },
       '/api': {
         target: apiTarget,
         changeOrigin: true,

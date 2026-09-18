@@ -22,15 +22,78 @@ export interface ListingGeneratePayload {
   review_analysis?: Record<string, unknown> | null
   rufus_analysis?: Record<string, unknown> | null
   keyword_analysis?: Record<string, unknown> | null
+  market_analysis?: Record<string, unknown> | null
+}
+
+export interface EvidenceBackedItem {
+  id?: string
+  title?: string
+  claim?: string
+  customer_benefit?: string
+  proof?: string
+  evidence_refs?: string[]
+  confidence?: string
+  caveat?: string | null
+}
+
+export interface ListingImagePrompt {
+  id?: string
+  type?: string
+  goal?: string
+  prompt?: string
+  negative_prompt?: string
+  overlay_text?: string
+  evidence_refs?: string[]
+}
+
+export interface ListingVideoScene {
+  scene_no?: number
+  time_range?: string
+  visual?: string
+  camera?: string
+  action?: string
+  voiceover?: string
+  onscreen_text?: string
+  video_prompt?: string
+  evidence_refs?: string[]
 }
 
 export interface ListingResult {
+  schema_version?: string | null
   title: string
   bullet_points: string[]
   description: string
   search_terms: string
   used_keywords: string[]
   aplus_content?: Record<string, unknown> | null
+  product_selling_points?: EvidenceBackedItem[]
+  image_prompts?: {
+    main_image?: ListingImagePrompt
+    secondary_images?: ListingImagePrompt[]
+  } | null
+  aplus_video?: {
+    duration_seconds?: number
+    aspect_ratio?: string
+    concept?: string
+    scenes?: ListingVideoScene[]
+    generation_prompt?: string
+    negative_prompt?: string
+  } | null
+  decision_rationale?: Array<{
+    id?: string
+    output_targets?: string[]
+    argument?: string
+    evidence_refs?: string[]
+    confidence?: string
+    caveat?: string | null
+  }>
+  evidence_index?: Array<{
+    id?: string
+    source_type?: string
+    source_path?: string
+    observation?: string
+    scope?: string
+  }>
 }
 
 export interface ListingGenerateResponse {

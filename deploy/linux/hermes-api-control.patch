@@ -1,0 +1,59 @@
+diff --git a/gateway/platforms/api_server.py b/gateway/platforms/api_server.py
+--- a/gateway/platforms/api_server.py
++++ b/gateway/platforms/api_server.py
+@@ -14,6 +14,7 @@ Exposes an HTTP server with endpoints:
+ - POST /v1/runs/{run_id}/approval — resolve a pending run approval
+ - POST /v1/runs/{run_id}/stop       — interrupt a running agent
+ - GET  /health                     — health check
++- POST /internal/skills/reload      — token-protected Skill metadata reload
+ - GET  /health/detailed            — rich status for cross-container dashboard probing
+ 
+ Any OpenAI-compatible frontend (Open WebUI, LobeChat, LibreChat,
+@@ -866,6 +867,39 @@ class APIServerAdapter(BasePlatformAdapter):
+         """GET /health — simple health check."""
+         return web.json_response({"status": "ok", "platform": "hermes-agent"})
+ 
++    async def _handle_skills_reload(self, request: "web.Request") -> "web.Response":
++        """Reload the existing Skill command catalog for trusted local callers."""
++        control_token = os.getenv("HERMES_CONTROL_TOKEN", "").strip()
++        if not control_token:
++            return web.json_response(
++                {"error": "Hermes control token is not configured"}, status=503
++            )
++        authorization = request.headers.get("Authorization", "")
++        if not hmac.compare_digest(authorization, f"Bearer {control_token}"):
++            return web.json_response({"error": "invalid control credential"}, status=401)
++        try:
++            payload = await request.json()
++        except (json.JSONDecodeError, Exception):
++            return web.json_response({"error": "invalid JSON body"}, status=400)
++        if payload.get("action") != "reload_skills":
++            return web.json_response({"error": "unsupported control action"}, status=400)
++        skills = payload.get("skills") or []
++        allowed = {"market-operations-research", "market-product-selection-research"}
++        if (
++            not isinstance(skills, list)
++            or not skills
++            or any(not isinstance(name, str) or name not in allowed for name in skills)
++        ):
++            return web.json_response({"error": "invalid Skill allowlist"}, status=400)
++        try:
++            from agent.skill_commands import reload_skills
++
++            result = reload_skills()
++        except Exception as exc:
++            logger.exception("Skill reload failed")
++            return web.json_response({"error": str(exc)}, status=500)
++        return web.json_response({"ok": True, "skills": skills, "result": result})
++
+     async def _handle_health_detailed(self, request: "web.Request") -> "web.Response":
+         """GET /health/detailed — rich status for cross-container dashboard probing.
+ 
+@@ -3342,6 +3376,7 @@ class APIServerAdapter(BasePlatformAdapter):
+             self._app = web.Application(middlewares=mws, client_max_size=MAX_REQUEST_BYTES)
+             self._app["api_server_adapter"] = self
+             self._app.router.add_get("/health", self._handle_health)
++            self._app.router.add_post("/internal/skills/reload", self._handle_skills_reload)
+             self._app.router.add_get("/health/detailed", self._handle_health_detailed)
+             self._app.router.add_get("/v1/health", self._handle_health)
+             self._app.router.add_get("/v1/models", self._handle_models)

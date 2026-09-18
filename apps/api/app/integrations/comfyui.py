@@ -9,7 +9,11 @@ from urllib.request import Request, urlopen
 
 from app.core.config import get_settings
 
-BASE_DIR = Path(__file__).resolve().parents[4]
+_MODULE_PATH = Path(__file__).resolve()
+BASE_DIR = next(
+    (parent for parent in _MODULE_PATH.parents if (parent / 'workflows').is_dir()),
+    Path.cwd(),
+)
 WORKFLOW_DIR = BASE_DIR / 'workflows'
 WORKFLOW_DIR_FALLBACK = BASE_DIR.parent / 'workflows'
 

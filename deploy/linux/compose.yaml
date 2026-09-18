@@ -1,0 +1,204 @@
+name: ai-amazon-agent
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: 20m
+    max-file: "5"
+
+services:
+  postgres:
+    image: ${DOCKER_REGISTRY:-docker.m.daocloud.io}/library/postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-amazon_agent}
+    volumes:
+      - postgres-data-v18:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - backend
+    logging: *default-logging
+
+  cos-upload:
+    build:
+      context: ../..
+      dockerfile: deploy/linux/cos-upload.Dockerfile
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      INTERNAL_API_TOKEN: ${MARKET_RESEARCH_COS_INTERNAL_TOKEN:?MARKET_RESEARCH_COS_INTERNAL_TOKEN is required}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8899/health', timeout=5)"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 20s
+    networks:
+      - backend
+      - edge
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/linux/api.Dockerfile
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-amazon_agent}
+      CORS_ORIGINS: https://agent.csleping.com,http://127.0.0.1:18080
+      REPORTS_SERVICE_BASE_URL: ${REPORTS_SERVICE_BASE_URL:-http://host.docker.internal:8001}
+      MARKET_RESEARCH_ARTIFACT_DIR: /app/data/market-research
+      MARKET_RESEARCH_UPLOAD_DIR: /app/data/market-research/uploads
+      IMAGE_UPLOAD_BASE_URL: http://cos-upload:8899
+      MARKET_RESEARCH_COS_SERVICE_BASE_URL: http://cos-upload:8899
+      SKILL_CATALOG_ROOT: /app/hermes-skills
+      SKILL_MANAGEMENT_ROOT: /app/data/skill-management
+      SKILL_MANAGER_BASE_URL: http://hermes-skill-manager:8787
+      SKILL_MANAGER_INTERNAL_TOKEN: ${SKILL_MANAGER_INTERNAL_TOKEN:-}
+      SKILL_GIT_SYNC_ENABLED: ${SKILL_GIT_SYNC_ENABLED:-false}
+      SKILL_GIT_GITHUB_TOKEN: ${SKILL_GIT_GITHUB_TOKEN:-}
+      SKILL_GIT_REPOSITORY: ${SKILL_GIT_REPOSITORY:-amazonAgent/leping}
+      SKILL_GIT_BASE_BRANCH: ${SKILL_GIT_BASE_BRANCH:-main}
+      IMAGE_DIRECT_UPLOAD_ENABLED: ${IMAGE_DIRECT_UPLOAD_ENABLED:-true}
+      IMAGE_DIRECT_UPLOAD_TTL_SECONDS: ${IMAGE_DIRECT_UPLOAD_TTL_SECONDS:-600}
+      IMAGE_DIRECT_UPLOAD_MAX_SIZE_MB: ${MAX_FILE_SIZE_MB:-20}
+      NAS_ARCHIVE_ROOT_PATH: /data/nas
+    volumes:
+      - ./runtime/api-data:/app/data
+      - ${NAS_HOST_PATH:-./runtime/nas-placeholder}:/data/nas
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    depends_on:
+      postgres:
+        condition: service_healthy
+        restart: true
+      cos-upload:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5)"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 30s
+    networks:
+      - backend
+      - edge
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+  hermes-skill-manager:
+    profiles: ["skill-management"]
+    build:
+      context: ../..
+      dockerfile: deploy/linux/hermes-skill-manager.Dockerfile
+    restart: unless-stopped
+    init: true
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      HERMES_SKILLS_ROOT: /hermes/skills/amazon
+      HERMES_SKILL_RELEASES_ROOT: /hermes/releases
+      SKILL_MANAGER_INTERNAL_TOKEN: ${SKILL_MANAGER_INTERNAL_TOKEN:-}
+      HERMES_RELOAD_URL: ${HERMES_RELOAD_URL:-}
+      HERMES_HEALTH_URL: ${HERMES_HEALTH_URL:-}
+      HERMES_CONTROL_TOKEN: ${HERMES_CONTROL_TOKEN:-}
+      ALLOW_NOOP_RELOAD: "false"
+    volumes:
+      - ${HERMES_SKILLS_HOST_PATH:-./runtime/hermes-skills-placeholder}:/hermes/skills/amazon
+      - ${HERMES_RELEASES_HOST_PATH:-./runtime/hermes-skill-releases}:/hermes/releases
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    networks:
+      - backend
+      - edge
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=5)"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 20s
+    logging: *default-logging
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: deploy/linux/gateway.Dockerfile
+    restart: unless-stopped
+    init: true
+    ports:
+      - ${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-18080}:8080
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    depends_on:
+      api:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 20s
+    networks:
+      - backend
+      - edge
+    read_only: true
+    tmpfs:
+      - /data
+      - /config
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+  cloudflared:
+    image: ${DOCKER_REGISTRY:-docker.m.daocloud.io}/cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "run"]
+    volumes:
+      - ./cloudflared:/etc/cloudflared:ro
+    depends_on:
+      gateway:
+        condition: service_healthy
+        restart: true
+    networks:
+      - edge
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+networks:
+  backend:
+    internal: true
+  edge: {}
+
+volumes:
+  postgres-data-v18: {}

@@ -1,0 +1,7 @@
+tunnel: b8f964e9-f6a9-43da-a297-05b4685dc49a
+credentials-file: C:\Users\Mayn\.cloudflared\b8f964e9-f6a9-43da-a297-05b4685dc49a.json
+
+ingress:
+  - hostname: agent.csleping.com
+    service: http://127.0.0.1:8080
+  - service: http_status:404

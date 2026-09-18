@@ -1,0 +1,820 @@
+{
+  "schema_version": "3.0",
+  "skill": "market-product-selection-research",
+  "request_id": "mr-d108ab8399614e0986ef6a423c886132",
+  "status": "completed",
+  "stage": "completed",
+  "progress": {
+    "stage": "completed",
+    "percent": 100
+  },
+  "summary": {
+    "status": "completed",
+    "keyword": "rebar stakes",
+    "marketplace": "US",
+    "month": "202609",
+    "report_date": "2026-09-09",
+    "rule_title": "钢筋钉细分规则",
+    "base_asin_count": 162,
+    "accepted_asin_count": 162,
+    "removed_asin_count": 0,
+    "removed_asins": [],
+    "segment_order": [
+      "01_J型12寸以内",
+      "02_J型12至18寸",
+      "03_J型18寸以上",
+      "04_U型10寸以内",
+      "05_U型10至16寸",
+      "06_U型16寸以上",
+      "07_I型12寸以内",
+      "08_I型12至18寸",
+      "09_I型18寸以上",
+      "10_T型14寸以内",
+      "11_T型14至17寸",
+      "12_T型17寸以上",
+      "13_q型所有规格"
+    ],
+    "window": "2025-01..2026-08",
+    "categorized_asin_count": 160,
+    "unmatched_asin_count": 2,
+    "outlier_audit": {
+      "total_checked_count": 108,
+      "verified_count": 101,
+      "unverified_count": 7,
+      "conflict_count": 0,
+      "low_coverage_count": 50,
+      "low_base_count": 2,
+      "blocking_unverified_count": 0,
+      "displayed_unverified_count": 0,
+      "used_in_conclusions_unverified_count": 0
+    },
+    "report_quality_audit": {
+      "contract_version": "1.1",
+      "canonical_segment_order": [
+        "J型 12寸以内",
+        "J型 12寸-18寸",
+        "J型 18寸以上",
+        "U型 10寸以内",
+        "U型 10寸-16寸",
+        "U型 16寸以上",
+        "I型 12寸以内",
+        "I型 12寸-18寸",
+        "I型 18寸以上",
+        "T型 14寸以内",
+        "T型 14寸-17寸",
+        "T型 17寸以上",
+        "q型所有规格"
+      ],
+      "rendered_segment_order": [
+        "J型 12寸以内",
+        "J型 12寸-18寸",
+        "J型 18寸以上",
+        "U型 10寸以内",
+        "U型 10寸-16寸",
+        "U型 16寸以上",
+        "I型 12寸以内",
+        "I型 12寸-18寸",
+        "I型 18寸以上",
+        "T型 14寸以内",
+        "T型 14寸-17寸",
+        "T型 17寸以上",
+        "q型所有规格"
+      ],
+      "zero_sample_segments_included": true,
+      "amount_growth_basis_consistent": true,
+      "quarter_growth_basis_explicit": true,
+      "workbook_markdown_consistent": true,
+      "low_base_rules_applied": true,
+      "price_outlier_rules_applied": true,
+      "low_base_threshold_usd": 5000,
+      "minimum_comparable_asins": 10,
+      "segment_order_mismatch_count": 0,
+      "row_math_mismatch_count": 0,
+      "markdown_invalid_table_count": 0,
+      "period_label_conflict_count": 0,
+      "product_count_mismatch_count": 0,
+      "xlsx_formula_error_count": 0,
+      "unexplained_reconciliation_count": 0,
+      "unverified_metrics_displayed_count": 0,
+      "unverified_metrics_used_in_conclusions_count": 0,
+      "low_base_metrics_used_in_rankings_count": 0,
+      "low_coverage_metrics_used_in_rankings_count": 0,
+      "price_outliers_unhandled_count": 0,
+      "nan_inf_count": 0,
+      "source_value_mismatch_count": 0,
+      "period_label_mismatch_count": 0,
+      "metric_label_mismatch_count": 0,
+      "cohort_mismatch_count": 0,
+      "cross_format_value_mismatch_count": 0,
+      "source_lineage_missing_count": 0,
+      "cohort_mix_warning_count": 12,
+      "unexplained_cohort_divergence_count": 0,
+      "extreme_growth_metric_count": 17,
+      "extreme_growth_safely_disclosed_count": 17,
+      "extreme_growth_unsafe_count": 0,
+      "validation_passed": true,
+      "low_base_metric_count": 5,
+      "low_base_period_count": 1,
+      "low_base_brand_count": 32,
+      "low_coverage_metric_count": 118,
+      "low_coverage_period_count": 28,
+      "canonical_segment_count": 13,
+      "active_segment_count": 9,
+      "no_data_segment_count": 4,
+      "segment_inventory_mismatch_count": 0,
+      "visible_metric_lineage_coverage": 1,
+      "price_outlier_detected_count": 7,
+      "price_outlier_unhandled_count": 0,
+      "conclusion_eligibility_audit": {
+        "conclusion_count": 171,
+        "conclusion_metric_ref_count": 0,
+        "resolved_metric_ref_count": 0,
+        "missing_metric_ref_count": 0,
+        "ineligible_metric_ref_count": 0,
+        "low_base_ref_count": 0,
+        "low_coverage_ref_count": 0,
+        "unverified_ref_count": 0,
+        "unit_ambiguous_ref_count": 0,
+        "unexplained_cohort_mix_ref_count": 0
+      },
+      "conclusion_registry_audit": {
+        "contract_version": "1.1",
+        "registry_file": "output/conclusion_registry.json",
+        "manifest_files": [
+          "conclusion_display_markdown.json",
+          "conclusion_display_segment_sheets.json"
+        ],
+        "conclusion_registry_count": 91,
+        "conclusion_displayed_count": 86,
+        "conclusion_display_occurrence_count": 212,
+        "conclusion_suppressed_count": 5,
+        "conclusion_rewritten_count": 31,
+        "conclusion_retained_count": 55,
+        "conclusion_missing_in_artifacts_count": 0,
+        "conclusion_unknown_id_count": 0,
+        "conclusion_unregistered_count": 0,
+        "conclusion_suppressed_leak_count": 0,
+        "conclusion_text_conflict_count": 0,
+        "conclusion_ref_missing_count": 0,
+        "conclusion_ref_mismatch_count": 0,
+        "conclusion_ref_ineligible_count": 0,
+        "conclusion_display_map_mismatch_count": 0,
+        "conclusion_marker_missing_count": 0
+      },
+      "outlier_audit": {
+        "total_checked_count": 108,
+        "verified_count": 101,
+        "unverified_count": 7,
+        "conflict_count": 0,
+        "low_coverage_count": 50,
+        "low_base_count": 2,
+        "blocking_unverified_count": 0,
+        "displayed_unverified_count": 0,
+        "used_in_conclusions_unverified_count": 0
+      },
+      "metric_quality_audit": {
+        "total_metric_row_count": 207,
+        "low_base_metric_count": 5,
+        "low_base_period_count": 1,
+        "low_coverage_metric_count": 118,
+        "low_coverage_period_count": 28,
+        "extreme_growth_metric_count": 17,
+        "extreme_growth_safely_disclosed_count": 17,
+        "extreme_growth_unsafe_count": 0
+      },
+      "basis_difference_mislabel_count": 0
+    },
+    "metric_quality_audit": {
+      "total_metric_row_count": 207,
+      "low_base_metric_count": 5,
+      "low_base_period_count": 1,
+      "low_coverage_metric_count": 118,
+      "low_coverage_period_count": 28,
+      "extreme_growth_metric_count": 17,
+      "extreme_growth_safely_disclosed_count": 17,
+      "extreme_growth_unsafe_count": 0
+    },
+    "conclusion_registry_audit": {
+      "contract_version": "1.1",
+      "registry_file": "output/conclusion_registry.json",
+      "manifest_files": [
+        "conclusion_display_markdown.json",
+        "conclusion_display_segment_sheets.json"
+      ],
+      "conclusion_registry_count": 91,
+      "conclusion_displayed_count": 86,
+      "conclusion_display_occurrence_count": 212,
+      "conclusion_suppressed_count": 5,
+      "conclusion_rewritten_count": 31,
+      "conclusion_retained_count": 55,
+      "conclusion_missing_in_artifacts_count": 0,
+      "conclusion_unknown_id_count": 0,
+      "conclusion_unregistered_count": 0,
+      "conclusion_suppressed_leak_count": 0,
+      "conclusion_text_conflict_count": 0,
+      "conclusion_ref_missing_count": 0,
+      "conclusion_ref_mismatch_count": 0,
+      "conclusion_ref_ineligible_count": 0,
+      "conclusion_display_map_mismatch_count": 0,
+      "conclusion_marker_missing_count": 0
+    },
+    "conclusion_eligibility_audit": {
+      "conclusion_count": 171,
+      "conclusion_metric_ref_count": 0,
+      "resolved_metric_ref_count": 0,
+      "missing_metric_ref_count": 0,
+      "ineligible_metric_ref_count": 0,
+      "low_base_ref_count": 0,
+      "low_coverage_ref_count": 0,
+      "unverified_ref_count": 0,
+      "unit_ambiguous_ref_count": 0,
+      "unexplained_cohort_mix_ref_count": 0
+    },
+    "segment_inventory": {},
+    "price_outlier_audit": {
+      "method": "q3_plus_3_iqr",
+      "scope": "accepted_asins",
+      "scope_note": "价格分位数/离群阈值/中位数/典型价格/包装归一化/分组统计一律限定 accepted_asins 并按 ASIN 去重；非 accepted 商品只进入排除审计，不影响任何阈值、典型价格或结论",
+      "threshold": null,
+      "original_asin_count": 191,
+      "accepted_asin_count": 162,
+      "accepted_priced_asin_count": 162,
+      "accepted_unpriced_asin_count": 0,
+      "non_accepted_asin_count": 29,
+      "out_of_scope_exclusions": [
+        {
+          "asin": "B014W3M8T6",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 55.14
+        },
+        {
+          "asin": "B01FS2X8CG",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 71.99
+        },
+        {
+          "asin": "B01N64QTM5",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 665
+        },
+        {
+          "asin": "B086SC2XTW",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 19.99
+        },
+        {
+          "asin": "B096426YHF",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 29.99
+        },
+        {
+          "asin": "B09NCM8L47",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 62
+        },
+        {
+          "asin": "B09ZPHBFY7",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 29.49
+        },
+        {
+          "asin": "B0BR4J9FRJ",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 64
+        },
+        {
+          "asin": "B0CHYCDSCM",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 7.99
+        },
+        {
+          "asin": "B0CKHJ5XB4",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 16.99
+        },
+        {
+          "asin": "B0CKR2FRJQ",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 11.99
+        },
+        {
+          "asin": "B0CKRDD6QX",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 22.98
+        },
+        {
+          "asin": "B0D6QVXR8F",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 35.99
+        },
+        {
+          "asin": "B0D6W14329",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 14.95
+        },
+        {
+          "asin": "B0DKG3NF7F",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 56
+        },
+        {
+          "asin": "B0DWWHJW37",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 41.44
+        },
+        {
+          "asin": "B0DXV5ZHRW",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 59.99
+        },
+        {
+          "asin": "B0FCG1RYY6",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 26.99
+        },
+        {
+          "asin": "B0FNM1TPZP",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 83.98
+        },
+        {
+          "asin": "B0FRGCW92N",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 20.59
+        },
+        {
+          "asin": "B0FY33STJB",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 65.99
+        },
+        {
+          "asin": "B0FYFBXRPD",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 7.09
+        },
+        {
+          "asin": "B0G2B99T4R",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 20.99
+        },
+        {
+          "asin": "B0G2C4WWNQ",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 28.55
+        },
+        {
+          "asin": "B0G8JTSZNC",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 39.99
+        },
+        {
+          "asin": "B0G8ZCYKP1",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 26.99
+        },
+        {
+          "asin": "B0GLG6J4B3",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 39.99
+        },
+        {
+          "asin": "B0GX2TYT6M",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 82.9
+        },
+        {
+          "asin": "B0GYWQHLC2",
+          "reason": "不在最终审核范围",
+          "detail": "该 ASIN 不在本次权威 accepted_asins 范围内，只作排除审计；不参与价格分位数、离群阈值、典型价格或任何结论",
+          "listing_price": 68.98
+        }
+      ],
+      "listing_price_stats": {
+        "scope": "accepted_asins",
+        "basis": "listing_price（某时点报价）",
+        "n": 162,
+        "median": 22.29,
+        "mean": 32.47,
+        "q1": 16.99,
+        "q3": 29.59,
+        "min": 7.49,
+        "max": 456.96
+      },
+      "typical_listing_price": {
+        "scope": "accepted_asins",
+        "basis": "listing_price（某时点报价），排除已检出离群与不可用于价格结论的候选后，用于典型价/推荐",
+        "n": 154,
+        "median": 21.89,
+        "mean": 24.58,
+        "q1": 16,
+        "q3": 27.99,
+        "min": 7.49,
+        "max": 94.98,
+        "pool_check": {
+          "accepted_priced_asin_count": 162,
+          "detected_count": 7,
+          "unusable_candidate_count": 1,
+          "excluded_union_count": 8,
+          "reconciles": true
+        }
+      },
+      "window_implied_avg_price": {
+        "scope": "cleaned_sample",
+        "scope_note": "来源为清洗后市场样本（含未通过最终审核的商品）；既不是公司自有商品，也不是整个市场总体。审核保留口径请用 accepted_classified_window_avg_price",
+        "basis": "清洗市场样本的窗口销售额/窗口销量（窗口平均成交估算价；与某时点挂单价不同源，不共用阈值）",
+        "window_revenue": 12162509.91000005,
+        "window_units": 474193,
+        "company_only": false,
+        "value": 25.65,
+        "accepted_classified_window_avg_price": {
+          "scope": "accepted_asins_classified",
+          "scope_note": "已归类审核保留细分（不含未匹配组）的窗口销售额/销量推算",
+          "n_segments": 9,
+          "n_products": 160,
+          "window_revenue": 11942479.13,
+          "window_units": 473544,
+          "value": 25.22
+        }
+      },
+      "detected_count": 7,
+      "flagged_count": 7,
+      "candidate_count": 10,
+      "excluded_candidates": [
+        {
+          "asin": "B0CDBWMLZF",
+          "reason": "低于重算阈值",
+          "detail": "价 94.98 <= 组上界 141.98（I型 18寸以上）；仅高于全池包络上界 67.39",
+          "listing_price": 94.98,
+          "group": "I_C",
+          "group_label": "I型 18寸以上",
+          "group_upper": 141.98,
+          "verification_status": "阈值可判定，未超过组上界",
+          "usable_for_price_conclusion": true
+        },
+        {
+          "asin": "B0DBRZH6C3",
+          "reason": "其他明确原因",
+          "detail": "所在组「U型 16寸以上」价格样本<4，组内重算阈值不可判定（总体池上界 不可判定）；高于全池包络上界 67.39",
+          "listing_price": 176.73,
+          "group": "U_C",
+          "group_label": "U型 16寸以上",
+          "group_upper": null,
+          "verification_status": "样本不足，无法判定",
+          "usable_for_price_conclusion": false
+        },
+        {
+          "asin": "B0DKG73N4J",
+          "reason": "低于重算阈值",
+          "detail": "价 89.00 <= 组上界 141.98（I型 18寸以上）；仅高于全池包络上界 67.39",
+          "listing_price": 89,
+          "group": "I_C",
+          "group_label": "I型 18寸以上",
+          "group_upper": 141.98,
+          "verification_status": "阈值可判定，未超过组上界",
+          "usable_for_price_conclusion": true
+        }
+      ],
+      "group_bounds": {
+        "J_B": {
+          "label": "J型 12寸-18寸",
+          "n_prices": 16,
+          "q1": 17.99,
+          "q3": 27.99,
+          "upper": 57.99,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 19.99
+        },
+        "J_A": {
+          "label": "J型 12寸以内",
+          "n_prices": 53,
+          "q1": 13.99,
+          "q3": 23.9,
+          "upper": 53.63,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 18.99
+        },
+        "J_C": {
+          "label": "J型 18寸以上",
+          "n_prices": 5,
+          "q1": 29.99,
+          "q3": 39.99,
+          "upper": 69.99,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 31.99
+        },
+        "U_B": {
+          "label": "U型 10寸-16寸",
+          "n_prices": 31,
+          "q1": 12.99,
+          "q3": 22.99,
+          "upper": 52.99,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 16.99
+        },
+        "I_A": {
+          "label": "I型 12寸以内",
+          "n_prices": 5,
+          "q1": 24.99,
+          "q3": 39.99,
+          "upper": 84.99,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 29.59
+        },
+        "I_B": {
+          "label": "I型 12寸-18寸",
+          "n_prices": 30,
+          "q1": 22.96,
+          "q3": 36.64,
+          "upper": 77.68,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 24.99
+        },
+        "I_C": {
+          "label": "I型 18寸以上",
+          "n_prices": 9,
+          "q1": 29.98,
+          "q3": 57.98,
+          "upper": 141.98,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 38.99
+        },
+        "U_A": {
+          "label": "U型 10寸以内",
+          "n_prices": 8,
+          "q1": 22.59,
+          "q3": 36.99,
+          "upper": 80.19,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 25.67
+        },
+        "__unmatched__": {
+          "label": "未匹配规则组",
+          "n_prices": 2,
+          "q1": 16.99,
+          "q3": 29.59,
+          "upper": 67.39,
+          "bound_source": "pool_envelope(样本<4，回退总体池上界；仅用于检测，不用于典型价)",
+          "median": 238.26
+        }
+      },
+      "group_sample_counts": {
+        "J_B": 16,
+        "J_A": 53,
+        "J_C": 5,
+        "U_C": 3,
+        "U_B": 31,
+        "I_A": 5,
+        "I_B": 30,
+        "I_C": 9,
+        "U_A": 8,
+        "__unmatched__": 2
+      },
+      "pool_bounds": {
+        "J_B": {
+          "label": "J型 12寸-18寸",
+          "n_prices": 16,
+          "q1": 17.99,
+          "q3": 27.99,
+          "upper": 57.99,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 19.99
+        },
+        "J_A": {
+          "label": "J型 12寸以内",
+          "n_prices": 53,
+          "q1": 13.99,
+          "q3": 23.9,
+          "upper": 53.63,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 18.99
+        },
+        "J_C": {
+          "label": "J型 18寸以上",
+          "n_prices": 5,
+          "q1": 29.99,
+          "q3": 39.99,
+          "upper": 69.99,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 31.99
+        },
+        "U_B": {
+          "label": "U型 10寸-16寸",
+          "n_prices": 31,
+          "q1": 12.99,
+          "q3": 22.99,
+          "upper": 52.99,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 16.99
+        },
+        "I_A": {
+          "label": "I型 12寸以内",
+          "n_prices": 5,
+          "q1": 24.99,
+          "q3": 39.99,
+          "upper": 84.99,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 29.59
+        },
+        "I_B": {
+          "label": "I型 12寸-18寸",
+          "n_prices": 30,
+          "q1": 22.96,
+          "q3": 36.64,
+          "upper": 77.68,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 24.99
+        },
+        "I_C": {
+          "label": "I型 18寸以上",
+          "n_prices": 9,
+          "q1": 29.98,
+          "q3": 57.98,
+          "upper": 141.98,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 38.99
+        },
+        "U_A": {
+          "label": "U型 10寸以内",
+          "n_prices": 8,
+          "q1": 22.59,
+          "q3": 36.99,
+          "upper": 80.19,
+          "bound_source": "group_q3_plus_3iqr",
+          "median": 25.67
+        },
+        "__unmatched__": {
+          "label": "未匹配规则组",
+          "n_prices": 2,
+          "q1": 16.99,
+          "q3": 29.59,
+          "upper": 67.39,
+          "bound_source": "pool_envelope(样本<4，回退总体池上界；仅用于检测，不用于典型价)",
+          "median": 238.26
+        }
+      },
+      "envelope_bound": {
+        "n_prices": 162,
+        "q1": 16.99,
+        "q3": 29.59,
+        "upper": 67.39,
+        "median": 22.29
+      },
+      "accepted_scope": "accepted_asins.json",
+      "pack_count_resolved_count": 6,
+      "unit_price_normalized_count": 6,
+      "unit_ambiguous_count": 1,
+      "excluded_from_typical_price_count": 7,
+      "unhandled_count": 0,
+      "items": [
+        {
+          "asin": "B0D62NZHKK",
+          "listing_price": 59.98,
+          "group": "J_B",
+          "group_label": "J型 12寸-18寸",
+          "group_upper": 57.99,
+          "parsed_pack_count": 40,
+          "normalized_unit_price": 1.5,
+          "unit_ambiguous": false,
+          "included_in_raw_market_value": true,
+          "included_in_typical_price_metric": false,
+          "handling": "离群价(整包规格),保留原价并换算每件价;进入明细但不进入典型价/推荐/结论"
+        },
+        {
+          "asin": "B08CSS686B",
+          "listing_price": 68.4,
+          "group": "J_A",
+          "group_label": "J型 12寸以内",
+          "group_upper": 53.63,
+          "parsed_pack_count": 50,
+          "normalized_unit_price": 1.37,
+          "unit_ambiguous": false,
+          "included_in_raw_market_value": true,
+          "included_in_typical_price_metric": false,
+          "handling": "离群价(整包规格),保留原价并换算每件价;进入明细但不进入典型价/推荐/结论"
+        },
+        {
+          "asin": "B0FHDWMVGY",
+          "listing_price": 71.52,
+          "group": "J_A",
+          "group_label": "J型 12寸以内",
+          "group_upper": 53.63,
+          "parsed_pack_count": null,
+          "normalized_unit_price": null,
+          "unit_ambiguous": true,
+          "included_in_raw_market_value": true,
+          "included_in_typical_price_metric": false,
+          "handling": "离群价(整包规格),保留原价并按包装披露;单位不明确,不进入典型价/推荐/结论"
+        },
+        {
+          "asin": "B0G2S7TP3F",
+          "listing_price": 76.95,
+          "group": "J_C",
+          "group_label": "J型 18寸以上",
+          "group_upper": 69.99,
+          "parsed_pack_count": 40,
+          "normalized_unit_price": 1.92,
+          "unit_ambiguous": false,
+          "included_in_raw_market_value": true,
+          "included_in_typical_price_metric": false,
+          "handling": "离群价(整包规格),保留原价并换算每件价;进入明细但不进入典型价/推荐/结论"
+        },
+        {
+          "asin": "B0B2BXH8FF",
+          "listing_price": 195.99,
+          "group": "I_B",
+          "group_label": "I型 12寸-18寸",
+          "group_upper": 77.68,
+          "parsed_pack_count": 50,
+          "normalized_unit_price": 3.92,
+          "unit_ambiguous": false,
+          "included_in_raw_market_value": true,
+          "included_in_typical_price_metric": false,
+          "handling": "离群价(整包规格),保留原价并换算每件价;进入明细但不进入典型价/推荐/结论"
+        },
+        {
+          "asin": "B0H6379VD9",
+          "listing_price": 368.99,
+          "group": "I_B",
+          "group_label": "I型 12寸-18寸",
+          "group_upper": 77.68,
+          "parsed_pack_count": 100,
+          "normalized_unit_price": 3.69,
+          "unit_ambiguous": false,
+          "included_in_raw_market_value": true,
+          "included_in_typical_price_metric": false,
+          "handling": "离群价(整包规格),保留原价并换算每件价;进入明细但不进入典型价/推荐/结论"
+        },
+        {
+          "asin": "B0F1ZQD7YG",
+          "listing_price": 456.96,
+          "group": "__unmatched__",
+          "group_label": "未匹配规则组",
+          "group_upper": 67.39,
+          "parsed_pack_count": 20,
+          "normalized_unit_price": 22.85,
+          "unit_ambiguous": false,
+          "included_in_raw_market_value": true,
+          "included_in_typical_price_metric": false,
+          "handling": "离群价(整包规格),保留原价并换算每件价;进入明细但不进入典型价/推荐/结论"
+        }
+      ],
+      "source_unavailable": false,
+      "typical_price_excluded_asins": [
+        "B08CSS686B",
+        "B0B2BXH8FF",
+        "B0D62NZHKK",
+        "B0DBRZH6C3",
+        "B0F1ZQD7YG",
+        "B0FHDWMVGY",
+        "B0G2S7TP3F",
+        "B0H6379VD9"
+      ]
+    }
+  },
+  "artifacts": [
+    {
+      "type": "xlsx",
+      "storage": "cos",
+      "object_key": "market-research/mr-d108ab8399614e0986ef6a423c886132/reports/report.xlsx",
+      "filename": "rebar stakes_选品市场准入分析.xlsx",
+      "size_bytes": 89948,
+      "sha256": "07426809b20c840523dc7734c0563b94165bebe4a06c2f22dbd1c605a9b92844"
+    },
+    {
+      "type": "report_zip",
+      "storage": "cos",
+      "object_key": "market-research/mr-d108ab8399614e0986ef6a423c886132/reports/report.zip",
+      "filename": "rebar stakes_选品市场准入分析_Markdown报告.zip",
+      "size_bytes": 36434,
+      "sha256": "de896d690bf496a192692560de0c2c2295da5984ab7e1493def138e5f16872e3"
+    }
+  ]
+}

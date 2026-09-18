@@ -11,7 +11,17 @@ build/
 # Node
 node_modules/
 apps/web/dist/
+apps/api/data/market-research/
+apps/api/data/skill-management/
+apps/api/logs/
+apps/web/logs/
+.local-logs/
 *.local
+deploy/linux/runtime/
+deploy/linux/cloudflared/
+deploy/linux/.env
+deploy/linux/.source-db.env
+deploy/linux/*.tar.gz
 
 # IDE
 .idea/

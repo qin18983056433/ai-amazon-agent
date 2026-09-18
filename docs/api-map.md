@@ -42,8 +42,13 @@ View 页面
 | 前端路由 | 页面组件 | 说明 |
 |---|---|---|
 | `/` | `HomeView.vue` | 首页 / 工作台入口 |
-| `/login` | `LoginView.vue` | 登录 / 注册 / 重置密码 |
+| `/login` | `LoginView.vue` | 密码登录 / 邮箱验证码登录 / 邮箱验证码改密 |
 | `/workspace` | `WorkspaceView.vue` | 工作台导航页 |
+| `/workspace/account` | `AccountSettingsView.vue` | 用户绑定或更换邮箱 |
+| `/workspace/visual` | `VisualWorkspaceView.vue` | 图片与视频工作台统一入口 |
+| `/workspace/market-research` | `MarketResearchView.vue` | 市场调研分流页 |
+| `/workspace/market-research/operations` | `MarketOperationsResearchView.vue` | 运营市场调研工作区 |
+| `/workspace/market-research/product-selection` | `MarketProductSelectionView.vue` | 选品市场调研工作区 |
 | `/workspace/daily-report` | `DailyReportView.vue` | 日报 / 半月报中心 |
 | `/workspace/review-insights` | `ReviewInsightsView.vue` | 评论洞察页 |
 | `/workspace/text-to-image` | `TextToImageView.vue` | 文生图工作区 |
@@ -52,6 +57,7 @@ View 页面
 | `/workspace/admin-history/folder/:folderId` | `AdminUserHistoryView.vue` | 管理后台历史详情（文件夹路由形式） |
 | `/workspace/admin-history/:username` | `AdminUserHistoryView.vue` | 管理后台历史详情（用户名） |
 | `/workspace/admin-users` | `AdminUsersView.vue` | 用户管理 |
+| `/workspace/admin-analytics` | `AdminAnalyticsView.vue` | 管理员查看用户×模块使用统计和反馈处理 |
 | `/workspace/video-generation` | `VideoGenerationView.vue` | 视频生成工作区 |
 | `/workspace/ad-optimizer` | `AdOptimizerView.vue` | 广告优化页 |
 | `/agent` | `AgentView.vue` | 乐萍智能体 |
@@ -97,8 +103,9 @@ View 页面
 **页面作用**
 
 - 登录
-- 注册普通用户
-- 忘记密码 / 重置密码
+- 邮箱验证码登录
+- 邮箱验证码重置密码
+- 公开注册只提示联系管理员，不再提供注册 API
 
 **前端 API**
 
@@ -107,8 +114,9 @@ View 页面
 **调用的函数**
 
 - `login(username, password)`
-- `register(username, password)`
-- `forgotPassword(username, newPassword)`
+- `requestEmailCode(email, purpose)`
+- `loginWithEmail(email, code)`
+- `forgotPassword(email, code, newPassword)`
 - `fetchMe()`
 
 **对应后端接口**
@@ -116,13 +124,15 @@ View 页面
 | 前端函数 | HTTP | 后端接口 | 后端模块 |
 |---|---|---|---|
 | `login` | `POST` | `/api/v1/auth/login` | `auth.py` |
-| `register` | `POST` | `/api/v1/auth/register` | `auth.py` |
+| `requestEmailCode` | `POST` | `/api/v1/auth/email-code` | `auth.py` |
+| `loginWithEmail` | `POST` | `/api/v1/auth/email-login` | `auth.py` |
 | `forgotPassword` | `POST` | `/api/v1/auth/forgot-password` | `auth.py` |
 | `fetchMe` | `GET` | `/api/v1/auth/me` | `auth.py` |
 
 **备注**
 
-- 登录成功后会回到首页，再由首页或路由后续进入业务页。
+- 新账号只能由管理员通过 `/api/v1/admin/users` 创建。
+- SMTP 授权信息只从 `.env` 读取。
 
 ---
 
@@ -134,7 +144,7 @@ View 页面
 
 **前端 API**
 
-- 当前未见明确业务 API 依赖
+- `fetchMe()` 读取十个模块的访问权限
 
 **对应后端接口**
 
@@ -142,7 +152,62 @@ View 页面
 
 **备注**
 
-- 更偏导航聚合页，如后续增加卡片统计，再补接口映射。
+- 桌面端按 5×2 展示十个模块；未开发或无权限模块以暗色展示。
+
+---
+
+## 3.3.1 市场调研工作区
+
+**页面作用**
+
+- `MarketResearchView.vue` 负责在“市场调研-运营”和“市场调研-选品”之间分流。
+- `MarketOperationsResearchView.vue` 创建多站点运营调研任务并轮询结果。
+- `MarketProductSelectionView.vue` 创建单站点选品分析任务并轮询结果。
+
+**前端 API**
+
+- `src/api/marketResearch.ts`
+
+**对应后端接口**
+
+| HTTP | 后端接口 | 作用 | 后端模块 |
+|---|---|---|---|
+| `POST` | `/api/v1/market-research/uploads` | 上传并校验市场原始数据，返回当前用户可用的 `file_id` | `market_research.py` |
+| `POST` | `/api/v1/market-research/operations/jobs` | 创建运营调研任务 | `market_research.py` |
+| `POST` | `/api/v1/market-research/operations/jobs/{job_id}/continue` | 人工审核后继续运营调研，可提交修改后的文件 | `market_research.py` |
+| `POST` | `/api/v1/market-research/product-selection/jobs` | 创建选品调研任务 | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs/{job_id}` | 查询本人任务状态与结果 | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs` | 查询本人任务历史 | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs/{job_id}/download/cleaned_xlsx` | 等待人工审核阶段下载清洗后的 Excel | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs/{job_id}/download/xlsx` | 下载最终 Excel 调研报告 | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs/{job_id}/download/md` | 下载 Markdown 调研报告 | `market_research.py` |
+| `GET` | `/api/v1/market-research/jobs/{job_id}/download-link/{format}` | 校验任务归属后签发一次性 COS 下载地址 | `market_research.py` |
+
+**调用链路**
+
+```text
+页面聊天区 -> marketResearch.ts -> 上传原始数据（可选）-> market_research endpoint
+  -> 有文件：强制 cleaning_keywords -> Hermes action=clean -> cleaned_xlsx 上传私有 COS
+  -> status=awaiting_review，后端和 Hermes 均停止后续调研
+  -> 用户下载审核；回复继续执行或上传修改文件后调用 continue
+  -> Hermes action=research_after_review -> SellerSprite / Keepa / 商品详情 / 视觉辅助模型
+  -> 无文件：Hermes action=research 直接调研
+  -> 最终中文 xlsx/md 上传到私有 COS
+  -> 后端复核 status_cell_audit（无静默空白、四状态计数一致）
+  -> COS 实物大小与 SHA-256 验证 -> 完成任务 -> 鉴权下载
+```
+
+**备注**
+
+- 接口先返回 `202 Accepted`，耗时调研在后端线程池执行，前端按任务 ID 轮询。
+- 上传文件但缺少 `cleaning_keywords` 时由请求模型直接返回 `422`，不会创建任务或调用 Hermes；`needs_input` 仅表示任务创建后的业务歧义。
+- 每个用户只能读取自己创建的任务。
+- 调研任务单次 Hermes 超时由 `MARKET_RESEARCH_TIMEOUT_SECONDS` 控制。
+- 上传仅接受 `.xlsx/.csv`，单文件不超过 20MB、单任务最多 5 个；后端校验文件头、宏、外链、公式和 SHA-256，前端不接触服务器路径。
+- COS 链路受 `MARKET_RESEARCH_COS_ENABLED` 控制，默认关闭；Hermes Skill 和私有 Bucket 部署完成后才开启。
+- 下载接口先校验任务归属，再签发短期 COS GET URL；数据库不保存签名 URL。
+- 等待审核阶段只允许下载 `cleaned_xlsx`；完成或部分完成阶段支持最终 `.xlsx` 与 `.md` 下载。所有文件只返回通过大小和 SHA-256 校验的 Hermes 原始产物。
+- 运营调研最终响应必须包含 `status_cell_audit`；当前任务预期单元格的无解释空白必须为 0，四种缺失状态与 `summary.status_cell_counts` 必须一致。
 
 ---
 
@@ -172,8 +237,8 @@ View 页面
 
 **后端模块**
 
-- 注意：开发环境下 `/api/v1/reports` 在前端代理中被转发到一个**单独报表服务**，不是当前 FastAPI 主服务直接承接。
-- 代理定义见：`apps/web/vite.config.ts`
+- `/api/v1/reports` 由当前 FastAPI 的 `reports.py` 承接，再代理到独立报表服务。
+- 普通用户的人员参数由后端强制使用账号的 `report_person_name`，不能由浏览器覆盖。
 
 **备注**
 
@@ -398,6 +463,13 @@ View 页面
 | 前端函数 | HTTP | 后端接口 | 后端模块 |
 |---|---|---|---|
 | `uploadReferenceImages` | `POST` | `/api/v1/image/upload` | `image.py` |
+
+新版优先使用两阶段 COS 直传：
+
+- `POST /api/v1/image/uploads/presign`：按当前用户、文件名、类型和大小签发短期上传凭证。
+- 浏览器直接 `PUT` 到 COS；最多两张并发，每张独立进度与失败边界。
+- `POST /api/v1/image/uploads/complete`：校验用户绑定凭证，并由内部 COS 服务核对对象大小和类型后返回公共 URL。
+- `/api/v1/image/upload` 继续作为逐文件兼容兜底，不再把最多五张图合并成一个长连接请求。
 | `generateImagePrompt` | `POST` | `/api/v1/image/generate` | `image.py` |
 | `listReferenceTemplates` | `GET` | `/api/v1/image/templates` | `image.py` |
 | `createReferenceTemplate` | `POST` | `/api/v1/image/templates` | `image.py` |
@@ -441,6 +513,28 @@ View 页面
 
 - 这是全项目中外部依赖最多的一页之一。
 - 任何图片问题都要区分：任务创建、上游生成、轮询、上传持久化、NAS 归档。
+- GPT 图片额度按实际成功返回的图片张数统计，不按请求次数统计；单次默认 1 张、最多 3 张。
+- `hxx`、`ysy`、`lcrzxh` 每月 100 张，其他普通用户每月 50 张，管理员不限制。
+
+---
+
+## 3.10.1 全局反馈与使用统计
+
+**前端组件与页面**
+
+- `components/FeedbackWidget.vue`：所有页面的侧边反馈入口，自动附带页面、模块、浏览器和视口上下文。
+- `AdminAnalyticsView.vue`：管理员查看页面访问、API 请求和反馈处理状态。
+- `src/api/productAnalytics.ts`：页面访问、反馈和管理员统计 API。
+
+| 前端函数 | HTTP | 后端接口 | 作用 |
+|---|---|---|---|
+| `recordPageView` | `POST` | `/api/v1/analytics/usage/page-view` | 记录一次用户页面访问 |
+| `submitFeedback` | `POST` | `/api/v1/analytics/feedback` | 提交问题、建议、吐槽或其他反馈 |
+| `fetchAdminUsage` | `GET` | `/api/v1/analytics/admin/usage` | 按用户和模块汇总使用频率与 API 请求 |
+| `fetchAdminFeedback` | `GET` | `/api/v1/analytics/admin/feedback` | 管理员查看反馈 |
+| `updateFeedbackStatus` | `PATCH` | `/api/v1/analytics/admin/feedback/{id}` | 更新反馈处理状态 |
+
+后端 `UsageTrackingMiddleware` 仅为已登录用户记录业务 API 请求，统计失败不得影响正常业务响应。数据按“用户 + 日期 + 模块”聚合，避免为每次视频轮询写入独立明细行。
 
 ---
 
@@ -546,8 +640,9 @@ View 页面
 **页面作用**
 
 - 管理员查看用户列表
-- 编辑用户名/密码/状态/权限
-- 删除用户
+- 创建新账号
+- 编辑用户名、邮箱、密码、启用状态、管理员权限、十个模块权限、日报人员和图片额度
+- 停用用户
 
 **前端 API**
 
@@ -556,6 +651,7 @@ View 页面
 **调用的函数**
 
 - `fetchAdminUsers()`
+- `createAdminUser(payload)`
 - `updateAdminUser(userId, payload)`
 - `deleteAdminUser(userId)`
 
@@ -564,6 +660,7 @@ View 页面
 | 前端函数 | HTTP | 后端接口 | 后端模块 |
 |---|---|---|---|
 | `fetchAdminUsers` | `GET` | `/api/v1/admin/users` | `admin_users.py` |
+| `createAdminUser` | `POST` | `/api/v1/admin/users` | `admin_users.py` |
 | `updateAdminUser` | `PATCH` | `/api/v1/admin/users/{userId}` | `admin_users.py` |
 | `deleteAdminUser` | `DELETE` | `/api/v1/admin/users/{userId}` | `admin_users.py` |
 
@@ -636,21 +733,22 @@ View 页面
 | `src/api/templateManagement.ts` | `/api/v1/template-management/*` | `template_management.py` |
 | `src/api/adminUsers.ts` | `/api/v1/admin/users*` | `admin_users.py` |
 | `src/api/video.ts` | `/api/v1/video/*` | `video.py` |
+| `src/api/marketResearch.ts` | `/api/v1/market-research/*` | `market_research.py` |
 
 ---
 
 ## 5. 特殊链路说明
 
-## 5.1 报表服务不是主 FastAPI 直接提供
+## 5.1 报表服务通过主 FastAPI 权限代理提供
 
-`DailyReportView.vue` 使用的 `/api/v1/reports` 相关接口，在开发环境中通过 `vite.config.ts` 代理到单独的报表服务：
+`DailyReportView.vue` 使用的 `/api/v1/reports` 相关接口先进入 FastAPI 权限网关，再由后端访问单独的报表服务：
 
-- `/api/v1/reports` -> `http://192.168.10.19:8001`
+- 浏览器 `/api/v1/reports` -> 主 FastAPI -> `REPORTS_SERVICE_BASE_URL`
 
 因此：
 
-- 报表页报错，不一定是 `apps/api` 的问题
-- 改报表页接口时，要先确认目标服务
+- 报表页报错需要同时检查主 API 的用户映射和独立 Reports Service
+- 独立服务端口不应直接暴露给普通员工
 
 ---
 
@@ -709,3 +807,33 @@ View 页面
    - Hermes Agent、Image Agent、Image Upload、ComfyUI、Teable、报表服务的职责与接口边界
 
 这样 Codex 在做改动时，不仅知道“调了哪个接口”，还知道“这个接口后面依赖哪个外部系统”。
+# 管理员 Skill 透明化（第一期，只读）
+
+- `GET /api/v1/admin/skills`：管理员查看市场调研 Skill、运作思路、职责、依赖和项目镜像版本。
+- `GET /api/v1/admin/skills/{skill_name}`：管理员查看单个白名单 Skill 的文件目录。
+- `GET /api/v1/admin/skills/{skill_name}/files/{file_path}`：管理员读取白名单 Skill 下的文本文件内容。
+- 当前只允许 `market-operations-research` 与 `market-product-selection-research`；接口没有写入、发布或回滚能力。
+- 第一阶段展示的是随项目版本发布的只读 Skill 镜像，不声明为 Hermes 主机实时版本。
+
+## Skill 草稿与版本管理（第二期）
+
+- `GET /api/v1/admin/skills/{skill_name}/versions`：创建/返回不可变初始基线及草稿版本历史。
+- `POST /api/v1/admin/skills/{skill_name}/drafts`：基于文件 SHA-256 乐观锁保存新的 Markdown 草稿版本。
+- `GET /api/v1/admin/skills/{skill_name}/drafts/{version_id}`：读取一个不可变草稿。
+- `GET /api/v1/admin/skills/{skill_name}/drafts/{version_id}/diff`：比较草稿与当前项目镜像的统一 Diff。
+- `POST /api/v1/admin/skills/{skill_name}/drafts/{version_id}/validate`：执行不调用 MCP 的离线安全与结构校验。
+- 仅 `SKILL.md` 和 `references/*.md` 可编辑；脚本、YAML、XLSX、资源文件、密钥及 Hermes 配置不可通过网页修改。
+- 草稿和初始基线存入 `SKILL_MANAGEMENT_ROOT`；Docker 默认 `/app/data/skill-management`，由现有 API 数据卷持久化。
+- 第二期没有发布、删除或回滚接口，不修改 Hermes 正式目录，不执行 `/reload-skills`，不影响正在运行的市场调研任务。
+- 离线校验包含：路径白名单、UTF-8/大小、Skill frontmatter 名称、相对引用存在性、疑似密钥扫描、内容哈希和源版本冲突检查。
+
+## Skill 安全发布与回滚（第三期）
+
+- `GET /api/v1/admin/skills/{skill_name}/runtime`：读取独立 Hermes Skill Manager 的活动版本、SHA、reload 和健康状态。
+- `POST /api/v1/admin/skills/{skill_name}/publish`：重新校验草稿、关闭对应任务入口、确认任务排空后执行原子发布。
+- `GET /api/v1/admin/skills/{skill_name}/runtime-versions`：读取不可变运行版本。
+- `POST /api/v1/admin/skills/{skill_name}/rollback`：将指定不可变快照原子恢复为活动版本。
+- `GET /api/v1/admin/skills/{skill_name}/releases`：读取发布/回滚审计记录。
+- `POST /api/v1/admin/skills/{skill_name}/releases/{release_id}/sync-git`：可选地创建独立 `skill-release/*` 分支和面向 `main` 的 GitHub PR，不直接写主分支。
+
+独立 Skill Manager 只管理两个市场调研 Skill，且只允许替换 `SKILL.md` 和 `references/*.md`。切换前后都校验树哈希；Hermes reload 或健康检查失败时自动恢复旧目录。每个市场调研任务记录本次执行实际使用的 Skill 名称、版本与 SHA。
