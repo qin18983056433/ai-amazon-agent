@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     teable_base_url: str = "http://192.168.10.19:3000"
     teable_api_key: str = ""
 
-    hermes_agent_base_url: str = "http://127.0.0.1:8642/v1"
+    hermes_agent_base_url: str = "http://192.168.10.19:8642/v1"
     hermes_agent_api_key: str = ""
     hermes_agent_model: str = "hermes-agent"
     hermes_agent_timeout_seconds: int = 300
