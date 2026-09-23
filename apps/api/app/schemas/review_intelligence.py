@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import re
 from typing import Literal
@@ -10,8 +10,13 @@ class ReviewJobOptions(BaseModel):
     source_mode: Literal['xlsx', 'mcp', 'mixed'] = 'xlsx'
     marketplace: str = 'US'
     product_asin: str
-    competitor_asins: list[str] = Field(default_factory=list, max_length=4)
+    competitor_asins: list[str] = Field(default_factory=list, max_length=100)
     file_asins: list[str] = Field(default_factory=list)
+    # 市场调研接入相关（P0-1）
+    market_job_id: str | None = None
+    market_segment: str | None = None
+    market_analysis_mode: Literal['manual', 'market', 'mixed'] = 'manual'
+    manual_asins: list[str] = Field(default_factory=list, max_length=500)
     analysis_mode: Literal['FULL', 'FAST'] = 'FULL'
     # Legacy V4 values remain parseable so historical jobs can still be opened.
     # New jobs and retries expose only local_qwen and deepseek_v4_1_flash.
@@ -22,6 +27,8 @@ class ReviewJobOptions(BaseModel):
     include_missing_dates: bool = True
     max_reviews_per_asin: Literal[50, 100, 300, 500, 1000] = 500
     # Kept for old job payloads. New jobs use the unified automatic variant flow.
+    # 固定展开子 ASIN，保证运营可以按型号、尺寸、颜色和包装数量筛选。
+    # input_asin 仅用于读取历史任务；新任务唯一模式是固定展开子 ASIN。
     variant_mode: Literal['input_asin', 'separate_children'] = 'separate_children'
     fetch_product_detail: bool = True
     auto_competitors: int = Field(default=0, ge=0, le=10)
@@ -70,14 +77,33 @@ class ReviewJobOptions(BaseModel):
     @classmethod
     def normalize_competitor_asins(cls, values: list[str]) -> list[str]:
         normalized = cls._normalize_asin_values(values)
-        if len(normalized) > 4:
-            raise ValueError('竞品ASIN最多4个')
+        if len(normalized) > 500:
+            raise ValueError('竞品ASIN最多500个')
         return normalized
 
     @field_validator('file_asins')
     @classmethod
     def normalize_file_asins(cls, values: list[str]) -> list[str]:
         return cls._normalize_asin_values(values)
+
+
+class VariantOverridePreviewRequest(BaseModel):
+    text: str = Field(min_length=3, max_length=4000)
+    model_choice: str = 'local_qwen'
+
+
+class VariantOverrideConfirmRequest(BaseModel):
+    asin: str
+    attributes: dict[str, str] = Field(min_length=1, max_length=30)
+    source_text: str = Field(default='', max_length=4000)
+
+    @field_validator('asin')
+    @classmethod
+    def validate_asin(cls, value: str) -> str:
+        token = value.strip().upper()
+        if len(token) != 10 or not token.isalnum():
+            raise ValueError('子ASIN必须是10位字母数字')
+        return token
 
 
 class ReviewJobStatus(BaseModel):

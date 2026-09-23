@@ -128,6 +128,7 @@ Error handling:
 - If `inject-question.py` returns `error: true` with "panel may be closed" → re-run step 1 to open panel, then retry
 - If `extract-response.py` returns `error: true` with "not yet complete" → `wait stable --timeout 15000` + `sleep 3`, then retry up to 3 times total; the status SR element may update slightly after network idle
 - If `extract-response.py` returns `error: true` with "status element not found" → panel may have closed; re-run step 1
+- If the panel is present but the answer remains stale/empty after the retries above → refresh the Amazon page once, wait for `stable`, re-open the Alexa/Rufus panel, and retry the current question once. Do not refresh more than once per question; if it still fails, return a structured failure for that question and continue with the next one.
 
 Batch questions example — **with keyword search context** (bash loop):
 ```bash

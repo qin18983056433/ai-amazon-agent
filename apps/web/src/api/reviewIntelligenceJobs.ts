@@ -1,4 +1,4 @@
-import { getToken } from './auth'
+﻿import { getToken } from './auth'
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || ''
 const ROOT = `${API_BASE.replace(/\/$/, '')}/api/v1/review-intelligence`
@@ -12,6 +12,11 @@ export interface ReviewJobOptions {
   product_asin: string
   competitor_asins: string[]
   file_asins: string[]
+  market_job_id?: string | null
+  market_segment?: string | null
+  market_analysis_mode?: 'manual' | 'market' | 'mixed'
+  market_top_n?: number
+  manual_asins?: string[]
   analysis_mode: 'FULL' | 'FAST'
   model_choice: ReviewModelChoice
   time_window: string
@@ -60,9 +65,30 @@ export interface ReviewJobStatus {
     top_pains: ChartItem[]
     top_scenes: ChartItem[]
     core_differences: ChartItem[]
+    top_selling?: ChartItem[]
+    top_unmet?: ChartItem[]
+    top_personas?: ChartItem[]
     conclusions: string[]
   } | null
   downloads: Record<string, string>
+}
+
+export interface MarketResearchJobSummary {
+  job_id: string
+  id?: string
+  product_name?: string | null
+  name?: string | null
+  research_type?: string | null
+  created_at?: string | null
+  stage?: string | null
+  marketplace?: string | null
+  site?: string | null
+}
+
+export interface MarketSegmentAsin {
+  asin: string
+  role?: string
+  attributes?: Record<string, unknown>
 }
 
 function readableApiValue(value: unknown): string {
@@ -90,6 +116,28 @@ async function parse<T>(response: Response): Promise<T> {
 function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const token = getToken()
   return token ? { ...extra, Authorization: `Bearer ${token}` } : extra
+}
+
+export async function getCompletedMarketResearchJobs(): Promise<MarketResearchJobSummary[]> {
+  const result = await parse<{ jobs?: MarketResearchJobSummary[] }>(await fetch(`${ROOT}/market-research/jobs`, {
+    cache: 'no-store', headers: authHeaders(),
+  }))
+  return Array.isArray(result.jobs) ? result.jobs : []
+}
+
+export async function getMarketResearchSegments(jobId: string): Promise<string[]> {
+  const result = await parse<{ segments?: string[] }>(await fetch(`${ROOT}/market-research/${encodeURIComponent(jobId)}/segments`, {
+    cache: 'no-store', headers: authHeaders(),
+  }))
+  return Array.isArray(result.segments) ? result.segments : []
+}
+
+export async function getMarketSegmentAsins(jobId: string, segment: string): Promise<MarketSegmentAsin[]> {
+  const result = await parse<{ asins?: MarketSegmentAsin[] }>(await fetch(
+    `${ROOT}/market-research/${encodeURIComponent(jobId)}/segments/${encodeURIComponent(segment)}/asins`,
+    { cache: 'no-store', headers: authHeaders() },
+  ))
+  return Array.isArray(result.asins) ? result.asins : []
 }
 
 export async function createReviewJob(options: ReviewJobOptions, files: File[]): Promise<ReviewJobStatus> {
@@ -304,4 +352,18 @@ export async function downloadReviewFile(path: string): Promise<void> {
   anchor.download = filename
   anchor.click()
   URL.revokeObjectURL(objectUrl)
+}
+
+export async function saveVariantOverride(jobId: string, asin: string, attributes: Record<string, string>, sourceText = ''): Promise<{ job_id: string; asin: string; attributes: Record<string, string>; source: string; cache_file: string }> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/variant-overrides`, {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ asin, attributes, source_text: sourceText }),
+  }))
+}
+
+export async function previewVariantOverride(jobId: string, text: string, modelChoice = 'local_qwen'): Promise<{ entries: Array<{ asin: string; fields: Array<Record<string, string>>; raw_input: string }>; requires_confirmation: boolean; message: string }> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/variant-overrides/preview`, {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ text, model_choice: modelChoice }),
+  }))
 }

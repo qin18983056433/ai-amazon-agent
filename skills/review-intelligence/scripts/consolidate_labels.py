@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import difflib
@@ -161,7 +161,8 @@ def _parse_response(response: dict[str, Any]) -> dict[str, Any]:
     )
     raise ProviderJsonSyntaxError(
         "label model returned invalid JSON "
-        f"(response text lengths: {','.join(map(str, lengths)) or 'none'})",
+        f"(response text lengths: {','.join(map(str, lengths)) or 'none'}; "
+        f"response keys: {list(response.keys()) if isinstance(response, dict) else type(response).__name__})",
         raw_text=raw_text,
     )
 
@@ -993,3 +994,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

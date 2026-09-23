@@ -71,17 +71,30 @@ def _is_attribute_key(value: Any) -> bool:
     return bool(tokens & _ATTRIBUTE_KEYS) or any(token in raw for token in _ATTRIBUTE_KEYS_ZH)
 
 
+# 单位词表是跨品类通用词汇（长度/重量/容量/计数…），与具体产品无关。
+# 单一事实来源：解析（_unit）与展示（_display_measure）共用，人工补充变体也复用同一张表。
+UNIT_ALIASES = {
+    '"': "in", "inch": "in", "inches": "in",
+    "feet": "ft", "ounce": "oz", "ounces": "oz",
+    "lbs": "lb", "pound": "lb", "pounds": "lb",
+    "watt": "w", "watts": "w", "volt": "v", "volts": "v",
+    "pack": "count", "packs": "count", "pc": "count", "pcs": "count",
+    "piece": "count", "pieces": "count", "ct": "count",
+}
+UNIT_DISPLAY_LABELS = {
+    "in": "英寸", "ft": "英尺", "cm": "厘米", "mm": "毫米",
+    "count": "件", "oz": "盎司", "lb": "磅", "kg": "千克",
+    "g": "克", "ml": "毫升", "l": "升", "gb": "GB", "tb": "TB",
+    "w": "瓦", "v": "伏",
+    # 中文计数词同样落到 count，运营可以直接写“10个/10只/10条”。
+    "个": "count", "只": "count", "支": "count", "条": "count",
+    "片": "count", "包": "count", "套": "count", "副": "count",
+}
+
+
 def _unit(value: str) -> str:
     token = _norm(value).rstrip(".")
-    aliases = {
-        '"': "in", "inch": "in", "inches": "in",
-        "feet": "ft", "ounce": "oz", "ounces": "oz",
-        "lbs": "lb", "pound": "lb", "pounds": "lb",
-        "watt": "w", "watts": "w", "volt": "v", "volts": "v",
-        "pack": "count", "packs": "count", "pc": "count", "pcs": "count",
-        "piece": "count", "pieces": "count", "ct": "count",
-    }
-    return aliases.get(token, token)
+    return UNIT_ALIASES.get(token, token)
 
 
 def parse_variant_spec(value: Any) -> VariantSpec:
@@ -95,14 +108,8 @@ def parse_variant_spec(value: Any) -> VariantSpec:
 
 def _display_measure(number: str, unit: str) -> str:
     normalized_unit = _unit(unit)
-    unit_labels = {
-        "in": "英寸", "ft": "英尺", "cm": "厘米", "mm": "毫米",
-        "count": "件", "oz": "盎司", "lb": "磅", "kg": "千克",
-        "g": "克", "ml": "毫升", "l": "升", "gb": "GB", "tb": "TB",
-        "w": "瓦", "v": "伏",
-    }
     compact_number = re.sub(r"\s+", "", number)
-    return f"{compact_number}{unit_labels.get(normalized_unit, normalized_unit)}"
+    return f"{compact_number}{UNIT_DISPLAY_LABELS.get(normalized_unit, normalized_unit)}"
 
 
 def _canonical_field(raw_key: str, raw_value: str, *, measure_unit: str = "", ordinal: int = 1, total: int = 1) -> str:
@@ -387,9 +394,15 @@ def normalize_variant_catalog(summary: list[dict[str, Any]], product_payload: An
             row["动态筛选属性"] = normalize_filter_attributes(row["动态筛选属性"])
         else:
             row["动态筛选属性"] = dynamic_filter_attributes(spec.raw, source="MCP变体字段" if spec.attribute_pairs else "商品标题补充")
-        if row.get("商品标题") and not any(item.get("字段") == "形状" for item in row["动态筛选属性"]):
+        # 跨品类通用：从商品标题里提取所有能识别的属性，补充到动态筛选属性里，不写死字段
+        if row.get("商品标题"):
+            existing_fields = {item.get("字段") for item in row["动态筛选属性"] if item.get("字段")}
             title_attributes = dynamic_filter_attributes(row["商品标题"], source="商品标题补充")
-            row["动态筛选属性"].extend(item for item in title_attributes if item.get("字段") == "形状")
+            for attr in title_attributes:
+                # 只补充现有属性里没有的字段，不覆盖 MCP 返回的高置信度属性
+                if attr.get("字段") and attr["字段"] not in existing_fields:
+                    row["动态筛选属性"].append(attr)
+                    existing_fields.add(attr["字段"])
         usable.append((row, spec))
 
     parent_count = max(1, len({str(row.get("父体ASIN") or "") for row, _ in usable}))
@@ -459,8 +472,24 @@ def normalize_variant_catalog(summary: list[dict[str, Any]], product_payload: An
     return {"子体分类概览": summary, "共同型号覆盖": coverage, "可比属性定义": definitions}
 
 
-def route_parent_csvs(parent_files: dict[str, Path], groups: dict[str, list[str]], product_payload: Any, output_dir: Path) -> dict[str, Any]:
+def route_parent_csvs(
+    parent_files: dict[str, Path],
+    groups: dict[str, list[str]],
+    product_payload: Any,
+    output_dir: Path,
+    *,
+    manual_specs: dict[str, VariantSpec] | None = None,
+    manual_attributes: dict[str, list[dict[str, str]]] | None = None,
+) -> dict[str, Any]:
+    """把父体评论唯一归属到子ASIN。
+
+    ``manual_specs`` / ``manual_attributes`` 是运营补充的“人工确认层”（可缺省）。
+    它们只提高该子体的匹配能力与可筛选字段，不覆盖任何供应商原始数据：
+    原始识别规格仍写入 ``原始识别规格``，原始动态筛选属性写入 ``原始动态筛选属性``。
+    """
     descriptors = product_descriptors(product_payload)
+    manual_specs = {str(k).upper(): v for k, v in (manual_specs or {}).items()}
+    manual_attributes = {str(k).upper(): v for k, v in (manual_attributes or {}).items()}
     output_dir.mkdir(parents=True, exist_ok=True)
     child_rows: dict[str, list[dict[str, str]]] = {}
     parent_only: dict[str, list[dict[str, str]]] = {}
@@ -468,7 +497,11 @@ def route_parent_csvs(parent_files: dict[str, Path], groups: dict[str, list[str]
     summary: list[dict[str, Any]] = []
     for parent, input_path in parent_files.items():
         children = [asin.upper() for asin in groups.get(parent, [])]
-        specs = {asin: parse_variant_spec(descriptors.get(asin, {}).get("descriptor", "")) for asin in children}
+        specs = {
+            asin: _merge_specs(manual_specs[asin], parse_variant_spec(descriptors.get(asin, {}).get("descriptor", "")))
+            if manual_specs.get(asin) else parse_variant_spec(descriptors.get(asin, {}).get("descriptor", ""))
+            for asin in children
+        }
         counts: Counter[str] = Counter()
         assigned_variants: dict[str, Counter[str]] = {}
         seen: set[tuple[str, str]] = set()
@@ -507,11 +540,37 @@ def route_parent_csvs(parent_files: dict[str, Path], groups: dict[str, list[str]
             representative = assigned_variants.get(child, Counter()).most_common(1)
             mcp_spec = parse_variant_spec(representative[0][0]) if representative else VariantSpec()
             merged_spec = _merge_specs(mcp_spec, specs[child])
-            summary.append({
+            provider_attributes = dynamic_filter_attributes(mcp_spec.raw, source="MCP变体字段") if mcp_spec.raw else dynamic_filter_attributes(merged_spec.raw, source="商品标题补充")
+            manual = manual_attributes.get(child) or []
+            row = {
                 "父体ASIN": parent, "子ASIN": child, "商品标题": descriptors.get(child, {}).get("title", ""),
                 "识别规格": asdict(merged_spec), "归属评论数": len(routed_rows),
-                "动态筛选属性": dynamic_filter_attributes(mcp_spec.raw, source="MCP变体字段") if mcp_spec.raw else dynamic_filter_attributes(merged_spec.raw, source="商品标题补充"),
-            })
+                "动态筛选属性": provider_attributes,
+            }
+            if manual:
+                # 人工确认层优先级最高：同名字段以人工值为准，其余供应商字段原样保留。
+                manual_fields = {str(item.get("字段") or "") for item in manual}
+                row["原始动态筛选属性"] = provider_attributes
+                row["原始识别规格"] = asdict(mcp_spec) if mcp_spec.known_count() else (
+                    asdict(parse_variant_spec(descriptors.get(child, {}).get("descriptor", "")))
+                )
+                row["人工确认字段"] = [dict(item) for item in manual]
+                row["人工变体补充"] = True
+                row["动态筛选属性"] = [
+                    *[dict(item) for item in manual],
+                    *[dict(item) for item in provider_attributes if str(item.get("字段") or "") not in manual_fields],
+                ]
+            summary.append(row)
+        for child in children:
+            if child in manual_attributes and not any(row.get("子ASIN") == child for row in summary):
+                summary.append({
+                    "父体ASIN": parent, "子ASIN": child,
+                    "商品标题": descriptors.get(child, {}).get("title", ""),
+                    "识别规格": asdict(specs.get(child) or VariantSpec()), "归属评论数": 0,
+                    "动态筛选属性": [dict(item) for item in manual_attributes[child]],
+                    "人工确认字段": [dict(item) for item in manual_attributes[child]],
+                    "人工变体补充": True,
+                })
         kept_rows = parent_only.get(parent, [])
         if kept_rows:
             output = output_dir / f"mcp-{parent}.csv"

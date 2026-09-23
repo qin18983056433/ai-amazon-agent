@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import hashlib
 import json
 import time
 import uuid
@@ -14,6 +15,29 @@ try:  # Windows: cross-process file locking for checkpoint files.
 except ImportError:  # pragma: no cover - non-Windows fallback
     msvcrt = None  # type: ignore[assignment]
 
+# Windows MAX_PATH is 260 characters for the whole path. Deep part-NN split
+# batch ids push auxiliary names (".<name>.lock", ".<name>.<uuid>.tmp") over the
+# limit, and the OS then reports a plain FileNotFoundError; keep every auxiliary
+# name inside this budget and fall back to a short digest when it cannot fit.
+PATH_BUDGET = 240
+
+
+def _short_digest(value: str) -> str:
+    return hashlib.sha1(str(value).encode("utf-8")).hexdigest()[:16]
+
+
+def _bounded_aux_path(path: Path, *, prefix: str, suffix: str, tail: str = "") -> Path:
+    """Auxiliary sibling path that always fits the OS path limit.
+
+    The plain ``<prefix><name><suffix>`` form is used whenever it fits, so
+    ordinary short names keep behaving exactly as before; only names that would
+    overflow are replaced by their digest (still unique per target path).
+    """
+    plain = path.parent / f"{prefix}{path.name}{tail}{suffix}"
+    if len(str(plain)) <= PATH_BUDGET:
+        return plain
+    return path.parent / f"{prefix}{_short_digest(str(path))}{tail}{suffix}"
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -25,7 +49,7 @@ def file_lock(path: Path, timeout: float = 5.0) -> Iterator[None]:
     rewrite (checkpoint.json etc).  On Windows, os.replace fails while another
     process holds a read handle (no FILE_SHARE_DELETE), so readers AND writers
     must take the same lock.  Falls back to a no-op on non-Windows."""
-    lock_path = path.parent / f".{path.name}.lock"
+    lock_path = _bounded_aux_path(path, prefix=".", suffix=".lock")
     if msvcrt is None:
         yield
         return
@@ -56,7 +80,7 @@ def _read_json_text(path: Path) -> Any:
 
 def _write_text_atomic(path: Path, payload: str, write_temp: Callable[[Path], None]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.parent / f".{path.name}.{uuid.uuid4().hex[:12]}.tmp"
+    temp = _bounded_aux_path(path, prefix=".", suffix=".tmp", tail=f".{uuid.uuid4().hex[:12]}")
     try:
         write_temp(temp)
         last_error: OSError | None = None

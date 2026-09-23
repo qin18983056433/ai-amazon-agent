@@ -64,18 +64,83 @@ SKILL_CATALOG: dict[str, dict[str, Any]] = {
             {'name': 'COS Artifact Service', 'kind': '存储服务', 'role': '原始、清洗、审核和最终文件传输'},
         ],
     },
+    'review-intelligence': {
+        'display_name': '评论分析－标签洞察',
+        'module_key': 'review',
+        'path': 'review-intelligence',
+        'description': '评论数据清洗、标签归一、产品竞品对比，生成痛点/爽点/痒点洞察报告。',
+        'operating_principle': '先采集和清洗评论数据，再用本地模型进行标签分类和交叉验证，最后生成结构化 Excel 报表。',
+        'workflow_steps': [
+            '接收 ASIN 和评论数据',
+            '清洗评论并归一化标签',
+            '关联 Rufus/Alex 问答交叉验证',
+            '产品与竞品对比分析',
+            '生成痛点/爽点/痒点洞察 Excel 报告',
+        ],
+        'responsibilities': [
+            '评论数据清洗与标签归一',
+            '痛点/爽点/痒点分类',
+            '产品竞品对比分析',
+            '生成中文业务洞察报告',
+        ],
+        'dependencies': [
+            {'name': 'Local Qwen', 'kind': 'AI 模型', 'role': '标签分类与翻译'},
+            {'name': 'DeepSeek', 'kind': 'AI 模型', 'role': '复杂推理与总结'},
+            {'name': 'SellerSprite MCP', 'kind': 'MCP', 'role': '评论数据采集'},
+        ],
+    },
+    'amazon-alexa-qa': {
+        'display_name': '评论分析－Alex问答采集',
+        'module_key': 'review',
+        'path': 'skills/amazon-alexa-qa',
+        'description': '自动操作浏览器向 Amazon Rufus/Alex 提交问题并采集回答，用于评论交叉验证。',
+        'operating_principle': '在真实浏览器会话中模拟用户提问，等待 SSE 流式回答完成后提取文本；单标签串行执行，多会话并行提高吞吐。',
+        'workflow_steps': [
+            '导航到 Amazon 首页或指定关键词搜索页',
+            '打开 Alexa/Rufus 面板并确认输入就绪',
+            '逐条注入问题并提交',
+            '等待流式回答完成',
+            '提取回答文本并回调后端',
+        ],
+        'responsibilities': [
+            '浏览器自动化操作 Amazon Rufus 面板',
+            '问题提交与回答等待',
+            '回答文本提取与结构化输出',
+            '失败重试与断点续传',
+        ],
+        'dependencies': [
+            {'name': 'Hermes Gateway', 'kind': '智能体', 'role': '浏览器自动化执行'},
+            {'name': 'Amazon Rufus/Alexa', 'kind': '外部服务', 'role': '问答生成'},
+            {'name': 'Review Intelligence API', 'kind': '后端服务', 'role': '回调与结果存储'},
+        ],
+    },
 }
 
 
 def _catalog_root(root: Path | None = None) -> Path:
     configured_value = get_settings().skill_catalog_root.strip()
-    configured = root or (Path(configured_value) if configured_value else Path(__file__).resolve().parents[4] / 'hermes-skills')
+    configured = root or (Path(configured_value) if configured_value else Path(__file__).resolve().parents[4] / 'skills')
     return configured.expanduser().resolve()
 
 
 def _skill_root(skill_name: str, root: Path | None = None) -> Path:
     if skill_name not in SKILL_CATALOG:
         raise KeyError('Skill not found')
+    entry = SKILL_CATALOG[skill_name]
+    # 支持自定义路径（比如 skills/amazon-alexa-qa），否则用默认 catalog_root/skill_name
+    custom_path = entry.get('path')
+    if custom_path:
+        custom = Path(custom_path).expanduser()
+        if not custom.is_absolute():
+            catalog_root = _catalog_root(root)
+            candidates = [catalog_root / custom]
+            if custom.parts and custom.parts[0].lower() == 'skills':
+                candidates.append(catalog_root / Path(*custom.parts[1:]))
+            custom = next((candidate for candidate in candidates if candidate.is_dir()), candidates[0])
+        candidate = custom.resolve()
+        if not candidate.is_dir():
+            raise FileNotFoundError(f'Skill content is unavailable: {candidate}')
+        return candidate
     catalog_root = _catalog_root(root)
     candidate = (catalog_root / skill_name).resolve()
     if candidate.parent != catalog_root or not candidate.is_dir():

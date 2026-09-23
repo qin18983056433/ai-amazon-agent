@@ -18,6 +18,35 @@ class VersionMismatchError(RuntimeError):
     pass
 
 
+def _diagnostic_path(error_dir: Path, batch_id: str, suffix: str) -> Path:
+    """Collision-free, path-length-safe file name for a batch diagnostic dump.
+
+    Deeply nested part-NN splits produce batch ids long enough to exceed the
+    Windows path limit; the previous tail-truncation scheme mapped several
+    sibling batches onto the same file name and silently overwrote them.
+    """
+    digest = hashlib.sha1(batch_id.encode("utf-8")).hexdigest()[:12]
+    candidate = error_dir / f"{digest}-{batch_id[:72]}-{suffix}.json"
+    if len(str(candidate)) > 220:
+        candidate = error_dir / f"{digest}-{suffix}.json"
+    return candidate
+
+
+def _batch_output_path(run_path: Path, batch_id: str) -> Path:
+    """Batch result path, digest-shortened when the plain name would overflow.
+
+    Batch ids are capped at ~100 characters by the split guard, which still
+    leaves the plain ``batches/<id>.json`` path just inside the Windows limit;
+    any longer id would fail to write at all. Short ids (every existing batch)
+    keep the plain name, so completed runs stay byte-for-byte compatible.
+    """
+    plain = run_path / "batches" / f"{batch_id}.json"
+    if len(str(plain)) <= 240:
+        return plain
+    digest = hashlib.sha1(batch_id.encode("utf-8")).hexdigest()[:16]
+    return run_path / "batches" / f"batch-{digest}.json"
+
+
 @dataclass(slots=True)
 class ExecutionResult:
     total_batches: int
@@ -133,7 +162,7 @@ class BatchExecutor:
                 rows.append(review_index[key])
             batch_inputs[batch.batch_id] = rows
             state = checkpoint["batches"].get(batch.batch_id)
-            output_path = run_path / "batches" / f"{batch.batch_id}.json"
+            output_path = _batch_output_path(run_path, batch.batch_id)
             if (
                 isinstance(state, dict)
                 and state.get("status") == "completed"
@@ -251,7 +280,7 @@ class BatchExecutor:
         checkpoint_path: Path,
         checkpoint: dict,
     ) -> tuple[bool, int]:
-        output_path = run_path / "batches" / f"{batch.batch_id}.json"
+        output_path = _batch_output_path(run_path, batch.batch_id)
         for attempt in range(1, self.max_attempts + 1):
             self._update_state(
                 checkpoint_path,
@@ -302,9 +331,7 @@ class BatchExecutor:
             except ProviderProtocolError as exc:
                 error_dir = run_path / "model-errors"
                 error_dir.mkdir(parents=True, exist_ok=True)
-                error_path = error_dir / f"{batch.batch_id}-attempt-{attempt}.json"
-                if len(str(error_path)) > 240:
-                    error_path = error_dir / f"{batch.batch_id[-60:]}-a{attempt}.json"
+                error_path = _diagnostic_path(error_dir, batch.batch_id, f"attempt-{attempt}")
                 write_json(
                     error_path,
                     {
@@ -323,9 +350,9 @@ class BatchExecutor:
                             timeout_seconds=self.timeout_seconds,
                         )
                     except Exception as repair_exc:
-                        repair_error_path = error_dir / f"{batch.batch_id[-60:]}-a{attempt}-repair-failed.json"
-                        if len(str(repair_error_path)) > 240:
-                            repair_error_path = error_dir / f"repair-{hash(batch.batch_id) % 100000}-{attempt}.json"
+                        repair_error_path = _diagnostic_path(
+                            error_dir, batch.batch_id, f"attempt-{attempt}-repair-failed"
+                        )
                         write_json(
                             repair_error_path,
                             {"error": f"{repair_exc.__class__.__name__}: {str(repair_exc)[:500]}"},

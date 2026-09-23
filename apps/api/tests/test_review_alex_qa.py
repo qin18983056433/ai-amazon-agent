@@ -430,13 +430,12 @@ def test_rufus_workbook_exposes_coverage_and_shows_zero_counts(tmp_path):
     _write_rufus_alex_workbook(path, report)
     import openpyxl
     workbook = openpyxl.load_workbook(path, data_only=True)
-    assert "原始材料 1 条｜拆分主题 1 个" in workbook["Rufus与Alex问答证据"]["A3"].value
-    assert "证据覆盖率 0.0%" in workbook["Rufus与Alex问答证据"]["A3"].value
-    insight = workbook["需求三点与改进建议"]
-    assert insight["A5"].value == "需求分类"
-    assert insight["F6"].value == 0
-    assert insight["G6"].value == 0
-    assert insight["H6"].value == 0
+    cross = workbook["Rufus_Alex交叉验证"]
+    assert "原始材料 1 条｜拆分主题 1 个" in cross["A3"].value
+    assert "证据覆盖率 0.0%" in cross["A3"].value
+    summary = workbook["评论分析总结"]
+    assert summary["A4"].value == "分类"
+    assert summary["A6"].value == "改进建议（按卖点类型汇总）"
 
 
 def test_refresh_alex_report_does_not_rewrite_main_report(tmp_path, monkeypatch):

@@ -8,7 +8,8 @@ x-logging: &default-logging
 
 services:
   postgres:
-    image: ${DOCKER_REGISTRY:-docker.m.daocloud.io}/library/postgres:18-alpine
+    # 带 pgvector 扩展，同时支撑主业务库与评论分析 RAG 知识库
+    image: ${DOCKER_REGISTRY:-docker.m.daocloud.io}/pgvector/pgvector:pg17
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-agent}
@@ -62,6 +63,7 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-amazon_agent}
+      REVIEW_RAG_DATABASE_URL: ${REVIEW_RAG_DATABASE_URL:-postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-amazon_agent}}
       CORS_ORIGINS: https://agent.csleping.com,http://127.0.0.1:18080
       REPORTS_SERVICE_BASE_URL: ${REPORTS_SERVICE_BASE_URL:-http://host.docker.internal:8001}
       MARKET_RESEARCH_ARTIFACT_DIR: /app/data/market-research

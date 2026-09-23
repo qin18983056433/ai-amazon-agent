@@ -4,14 +4,44 @@ import asyncio
 import json
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 
-from app.schemas.review_intelligence import AlexQaAnalysisResponse, AlexQaAnalyzeRequest, AlexQaAutoRequest, AlexQaAutoStatus, AlexQaScopePreviewResponse, AlexQaSummary, AlexQaTextImportRequest, ReviewChatRequest, ReviewChatResponse, ReviewExecutionStartedRequest, ReviewJobOptions, ReviewJobStatus, ReviewRetryRequest
-from app.services.review_intelligence_jobs import abandon_job, alex_qa_auto_status, alex_qa_summary, analyze_alex_qa_and_refresh_report, cancel_queued_job, chat_about_job, chat_about_job_stream, claim_agent_job, create_job, delete_alex_qa, get_job, parse_alex_qa_bytes, parse_alex_qa_text, pause_running_job, preview_alex_qa_scope, register_agent_execution, resolve_alex_qa_export, resolve_download, resume_alex_qa_auto, retry_codex_dispatch, start_alex_qa_auto, store_alex_qa
+from app.api.deps import get_current_user
+from app.models.user import User
+from app.schemas.review_intelligence import AlexQaAnalysisResponse, AlexQaAnalyzeRequest, AlexQaAutoRequest, AlexQaAutoStatus, AlexQaScopePreviewResponse, AlexQaSummary, AlexQaTextImportRequest, ReviewChatRequest, ReviewChatResponse, ReviewExecutionStartedRequest, ReviewJobOptions, ReviewJobStatus, ReviewRetryRequest, VariantOverrideConfirmRequest, VariantOverridePreviewRequest
+from app.services.review_intelligence_jobs import abandon_job, alex_qa_auto_status, alex_qa_summary, analyze_alex_qa_and_refresh_report, cancel_queued_job, chat_about_job, chat_about_job_stream, claim_agent_job, create_job, delete_alex_qa, get_job, get_market_segments, get_segment_asins, list_market_research_jobs, parse_alex_qa_bytes, parse_alex_qa_text, pause_running_job, preview_alex_qa_scope, register_agent_execution, resolve_alex_qa_export, resolve_download, resume_alex_qa_auto, retry_codex_dispatch, start_alex_qa_auto, store_alex_qa, refresh_single_asin_cache, save_manual_variant_override
 
 
 router = APIRouter(prefix='/review-intelligence', tags=['review-intelligence'])
+
+
+@router.post('/jobs/{job_id}/variant-overrides')
+def save_variant_override(job_id: str, request: VariantOverrideConfirmRequest) -> dict:
+    _existing_job(job_id)
+    try:
+        return save_manual_variant_override(job_id, request.asin, request.attributes, request.source_text)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post('/jobs/{job_id}/variant-overrides/preview')
+def preview_variant_override(job_id: str, request: VariantOverridePreviewRequest) -> dict:
+    _existing_job(job_id)
+    try:
+        from pathlib import Path
+        import sys
+        # endpoints -> v1 -> api -> app -> api -> apps -> repository root
+        skill_src = Path(__file__).resolve().parents[6] / 'skills' / 'review-intelligence' / 'src'
+        if str(skill_src) not in sys.path:
+            sys.path.insert(0, str(skill_src))
+        from review_intelligence.variant_override import parse_manual_input
+        entries = parse_manual_input(request.text)
+        if not entries:
+            raise ValueError('未识别到子ASIN，请按“子ASIN：属性1，属性2”输入')
+        return {'entries': entries, 'requires_confirmation': True, 'message': '请核对结构化字段，回复“开始分析”后保存'}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post('/jobs', response_model=ReviewJobStatus)
@@ -257,3 +287,62 @@ def alex_auto_callback(job_id: str, request: dict) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail='Alex自动采集回调失败：%s' % exc) from exc
+
+
+# ============================================================
+# 市场调研只读接入接口（P0-1）
+# ============================================================
+
+@router.get('/market-research/jobs')
+@router.get('/market-research/list', include_in_schema=False)
+def list_market_jobs(current_user: User = Depends(get_current_user)) -> dict:
+    """列出已完成的市场调研任务。"""
+    try:
+        jobs = list_market_research_jobs(owner_id=current_user.id)
+        return {'jobs': jobs}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f'读取市场调研任务失败: {exc}') from exc
+
+
+@router.get('/market-research/{market_job_id}/segments')
+def read_market_segments(market_job_id: str, current_user: User = Depends(get_current_user)) -> dict:
+    """读取某个市场调研任务的细分市场列表。"""
+    try:
+        return get_market_segments(market_job_id, owner_id=current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f'读取细分市场失败: {exc}') from exc
+
+
+@router.get('/market-research/{market_job_id}/segments/{segment_name}/asins')
+def read_segment_asins(market_job_id: str, segment_name: str, top_n: int = 0, current_user: User = Depends(get_current_user)) -> dict:
+    """读取某个细分市场的 ASIN 列表，top_n>0 时只取销售额前N个。"""
+    try:
+        asins = get_segment_asins(market_job_id, segment_name, owner_id=current_user.id, top_n=top_n)
+        return {'asins': asins, 'count': len(asins)}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f'读取ASIN列表失败: {exc}') from exc
+
+
+# ============================================================
+# P2-1: 单个 ASIN 手动刷新缓存接口
+# ============================================================
+
+@router.post('/jobs/{job_id}/asins/{asin}/refresh')
+@router.post('/jobs/{job_id}/refresh-asin/{asin}', include_in_schema=False)
+def refresh_asin_cache(job_id: str, asin: str, current_user: User = Depends(get_current_user)) -> dict:
+    """刷新单个 ASIN 的评论缓存（不全量清空）。"""
+    job = _existing_job(job_id)
+    if job.get('owner_id') is not None and job.get('owner_id') != current_user.id:
+        raise HTTPException(status_code=404, detail='任务不存在')
+    from app.services.review_intelligence_jobs import refresh_single_asin_cache
+    try:
+        result = refresh_single_asin_cache(job_id, asin.upper())
+        return {'ok': True, 'result': result}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f'刷新缓存失败: {exc}') from exc

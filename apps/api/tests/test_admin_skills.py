@@ -10,7 +10,7 @@ from unittest.mock import patch
 from app.api.deps import get_current_admin
 from app.api.v1.endpoints.admin_skills import list_skills as list_skills_endpoint
 from app.api.v1.endpoints.admin_skills import router, skill_file as skill_file_endpoint
-from app.services.skill_catalog import get_skill_detail, get_skill_file, list_skill_summaries
+from app.services.skill_catalog import SKILL_CATALOG, get_skill_detail, get_skill_file, list_skill_summaries
 from app.services.skill_drafts import create_draft, diff_draft, get_draft, list_versions, validate_draft
 
 
@@ -18,8 +18,9 @@ class SkillCatalogTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
-        for name in ('market-operations-research', 'market-product-selection-research'):
-            skill_root = self.root / name
+        for name, entry in SKILL_CATALOG.items():
+            relative = Path(entry.get('path', name))
+            skill_root = self.root / relative
             (skill_root / 'references').mkdir(parents=True)
             (skill_root / 'assets').mkdir()
             (skill_root / 'SKILL.md').write_text(f'# {name}\n', encoding='utf-8')
@@ -32,10 +33,7 @@ class SkillCatalogTests(unittest.TestCase):
 
     def test_catalog_returns_only_two_whitelisted_skills(self) -> None:
         items = list_skill_summaries(self.root)
-        self.assertEqual([item['name'] for item in items], [
-            'market-operations-research',
-            'market-product-selection-research',
-        ])
+        self.assertEqual([item['name'] for item in items], list(SKILL_CATALOG))
         self.assertTrue(all(item['version'].startswith('bundle-') for item in items))
         self.assertTrue(all(len(item['sha256']) == 64 for item in items))
 
@@ -68,7 +66,7 @@ class SkillCatalogTests(unittest.TestCase):
     def test_endpoint_functions_return_read_only_content(self) -> None:
         admin = SimpleNamespace(id=1, is_superuser=True)
         with patch('app.services.skill_catalog.get_settings', return_value=SimpleNamespace(skill_catalog_root=str(self.root))):
-            self.assertEqual(len(list_skills_endpoint(admin)), 2)
+            self.assertEqual(len(list_skills_endpoint(admin)), len(SKILL_CATALOG))
             content = skill_file_endpoint('market-operations-research', 'SKILL.md', admin)
             self.assertIn('market-operations-research', content['content'])
 

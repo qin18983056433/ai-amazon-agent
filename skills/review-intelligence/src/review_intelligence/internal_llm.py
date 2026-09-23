@@ -19,6 +19,43 @@ from .structured_json import parse_json_value, unwrap_object
 VOC_TYPES = {"persona", "scenario", "pain_point", "selling_point", "unmet_need"}
 MAX_ITEMS_PER_REVIEW = 6
 
+# Deterministic, evidence-only recovery for the NON_PRODUCT side channel. The
+# model keeps the packaging/logistics/customer-service observation but regularly
+# omits non_product_factor, which used to fail the whole batch; the factor is
+# therefore recovered from the item's own text. No new content is invented and
+# the observation itself is never dropped when a factor can be identified.
+NON_PRODUCT_FACTOR_HINTS: dict[str, tuple[str, ...]] = {
+    "packaging": (
+        "packaging", "packaged", "package", "packing", "carton", "boxed", "box",
+        "包装", "外盒", "纸箱", "打包", "包装盒",
+    ),
+    "logistics": (
+        "logistics", "shipping", "shipment", "delivery", "delivered", "deliver",
+        "carrier", "transit", "arrive", "tracking", "courier",
+        "物流", "配送", "送达", "快递", "发货", "运输", "签收",
+    ),
+    "customer_service": (
+        "customer service", "customer support", "support team", "refund",
+        "return", "returned", "exchange", "seller", "warranty",
+        "客服", "售后", "退款", "退货", "换货", "卖家", "保修",
+    ),
+}
+
+
+def infer_non_product_factor(text: str) -> str:
+    """Return the earliest-evidenced non-product factor, or '' when unclear."""
+    lowered = str(text or "").lower()
+    if not lowered:
+        return ""
+    best_factor = ""
+    best_index: int | None = None
+    for factor, hints in NON_PRODUCT_FACTOR_HINTS.items():
+        for hint in hints:
+            index = lowered.find(hint)
+            if index >= 0 and (best_index is None or index < best_index):
+                best_factor, best_index = factor, index
+    return best_factor
+
 VOC_OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -294,7 +331,10 @@ class InternalLLMProvider(LLMProvider):
             "pain_point=N01-N03, selling_point=V01-V03, unmet_need=U01-U03. A value or price "
             "judgement such as \"expensive\" is a selling_point with dimension_code V03, or omit "
             "the item when it does not fit any product dimension. Never put a V-code on a "
-            "pain_point and never put an N-code on a selling_point."
+            "pain_point and never put an N-code on a selling_point. Packaging, logistics, delivery, "
+            "customer service, returns or after-sales observations are never product dimensions: "
+            "use dimension_code NON_PRODUCT and set non_product_factor to exactly one of "
+            "packaging, logistics or customer_service for that same item."
         )
         messages = list(payload.get("messages") or [])
         if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
@@ -477,6 +517,15 @@ class InternalLLMProvider(LLMProvider):
                     raise ProviderProtocolError("canonical_en and canonical_zh are required for automatic normalization")
                 if require_dimension and not dimension_code:
                     raise ProviderProtocolError("dimension_code is required")
+                if dimension_code == "NON_PRODUCT" and non_product_factor not in NON_PRODUCT_FACTORS:
+                    non_product_factor = infer_non_product_factor(
+                        " ".join((raw_label, canonical_en, canonical_zh, evidence))
+                    )
+                    if not non_product_factor:
+                        # Unrecoverable single item: skip it and count it instead of
+                        # failing every review in the batch.
+                        rejected_evidence_items += 1
+                        continue
                 if dimension_code:
                     try:
                         validate_dimension(item_type, dimension_code, non_product_factor)

@@ -29,9 +29,10 @@ if (sheets.includes("型号与样本概览")) {
   for (const obsolete of ["子体对比", "规格筛选分析", "整体总结-需求卖点", "整体总结-场景人群"]) {
     if (sheets.includes(obsolete)) throw new Error(`自动产品层级报告不应生成重复工作表：${obsolete}`);
   }
-  for (const required of ["产品竞品对比", "整体五维明细", "证据索引"]) {
+  for (const required of ["产品竞品对比", "人群分析", "场景分析", "痛点分析", "卖点分析", "未满足需求分析", "15维需求明细", "证据索引"]) {
     if (!sheets.includes(required)) throw new Error(`自动产品层级报告缺少工作表：${required}`);
   }
+  if (sheets.some(name=>name.startsWith("ASIN分析-"))) throw new Error("不应继续生成单ASIN独立工作表；请使用统一表筛选父/子ASIN");
 }
 const dimensionHeaders = await workbook.inspect({
   kind: "match",
@@ -39,7 +40,7 @@ const dimensionHeaders = await workbook.inspect({
   options: {useRegex: true, maxResults: 100},
   summary: "15维业务分类字段检查",
 });
-if (!dimensionHeaders.ndjson.includes("15维编码") || !dimensionHeaders.ndjson.includes("15维分类")) {
+if (!dimensionHeaders.ndjson.includes("15维分类")) {
   throw new Error("工作簿缺少15维业务分类字段");
 }
 const errors = await workbook.inspect({
@@ -52,7 +53,12 @@ if (errors.ndjson.includes('"kind":"match"')) {
   throw new Error(`工作簿存在公式错误：${errors.ndjson.slice(0, 1000)}`);
 }
 const requiredChartTitles = new Map([
-  ["标签统计", ["筛选后高频标签 TOP 8（母标签聚合）"]],
+  ["人群分析", ["筛选后人群 TOP 8"]],
+  ["场景分析", ["筛选后场景 TOP 8"]],
+  ["痛点分析", ["筛选后痛点 TOP 8"]],
+  ["卖点分析", ["筛选后卖点 TOP 8"]],
+  ["未满足需求分析", ["筛选后未满足需求 TOP 8"]],
+  ["15维需求明细", ["筛选后15维细标签 TOP 8"]],
   ["产品竞品对比", ["所选属性组合：产品/竞品维度提及强度（每100条评论）"]],
   ["ABA趋势数据", ["所选关键词 ABA排名周趋势（越低越好）"]],
   ["ASIN销量分析", ["累计销量最高的 ASIN 月销量趋势 TOP 8"]],
@@ -82,12 +88,6 @@ if (sheets.includes("型号与样本概览")) {
   });
   for (const required of ["多个条件按交集筛选","当前筛选","15项二级分类覆盖评论数","P03 专业程度"]) {
     if (!overviewControls.ndjson.includes(required)) throw new Error(`分析概览缺少：${required}`);
-  }
-  const statsAggregation = await workbook.inspect({
-    kind:"formula", sheetId:"标签统计", range:"N1:P9", maxChars:10000,
-  });
-  if (!statsAggregation.ndjson.includes("UNIQUE") || !statsAggregation.ndjson.includes("SUMIFS")) {
-    throw new Error("标签统计 TOP 8 未按筛选后母标签聚合去重");
   }
 }
 const scenePersona = sheets.includes("整体总结-场景人群")

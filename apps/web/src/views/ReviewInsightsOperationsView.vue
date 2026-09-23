@@ -1,6 +1,7 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { abandonReviewJob, cancelReviewJob, createReviewJob, downloadReviewFile, getReviewJob, pauseReviewJob, retryReviewJob, type ReviewJobOptions, type ReviewJobStatus } from '../api/reviewIntelligenceJobs'
+import { useRoute } from 'vue-router'
+import { abandonReviewJob, cancelReviewJob, createReviewJob, downloadReviewFile, getCompletedMarketResearchJobs, getMarketResearchSegments, getMarketSegmentAsins, getReviewJob, pauseReviewJob, retryReviewJob, type MarketResearchJobSummary, type ReviewJobOptions, type ReviewJobStatus } from '../api/reviewIntelligenceJobs'
 import AiAssistantOrb from '../components/AiAssistantOrb.vue'
 
 const options = reactive<ReviewJobOptions>({
@@ -10,9 +11,11 @@ const options = reactive<ReviewJobOptions>({
   max_batch_tokens: 50000, max_reviews_per_batch: 50, concurrency: 4, timeout_seconds: 300, max_attempts: 2,
   mcp_requests_per_minute: 40,
   cache_mode: 'prefer', cache_ttl_hours: 720, checkpoint_pages: 5, dynamic_scheduling: true, execution_owner: 'hermes', hermes_rescue: true,
+  market_job_id: '', market_segment: '', market_top_n: 20, market_analysis_mode: 'manual'
 })
 const competitorText = ref('')
 const files = ref<File[]>([])
+const route = useRoute()
 
 // 持久化：刷新不丢配置
 const STORAGE_KEY = 'review-config-v2'
@@ -25,7 +28,8 @@ try {
     // 历史页面状态不能让新任务静默强刷 MCP 或恢复已下线模型。
     options.cache_mode = 'prefer'
     options.cache_ttl_hours = 720
-    if (options.source_mode === 'xlsx') options.source_mode = 'mcp'
+    // 子 ASIN 是型号筛选的基础，始终固定展开，不允许旧配置关闭。
+    options.variant_mode = 'separate_children'
     if (['deepseek_v4_flash', 'deepseek_v4_pro'].includes(String(options.model_choice))) {
       options.model_choice = 'deepseek_v4_1_flash'
     }
@@ -45,6 +49,88 @@ const resumeExecutionOwner = ref<ReviewJobOptions['execution_owner']>('hermes')
 const enrichmentDrawer = ref(false)
 const resumeDefaultsJobId = ref('')
 const advanced = ref(false)
+
+// 市场调研选择
+const marketJobs = ref<MarketResearchJobSummary[]>([])
+const marketSegments = ref<string[]>([])
+const marketAsins = ref<string[]>([])
+const lastMarketImportedAsins = ref<string[]>([])
+const marketImportMessage = ref('')
+const activeMarketJob = computed(() => marketJobs.value.find(item => String(item.job_id || item.id) === String(options.market_job_id || '')))
+
+async function loadMarketJobs() {
+  try {
+    marketJobs.value = await getCompletedMarketResearchJobs()
+    const routeJobId = String(route.query.market_job_id || '').trim()
+    const preferred = marketJobs.value.find(item => String(item.job_id || item.id) === routeJobId) || marketJobs.value[0]
+    if (preferred) {
+      options.market_job_id = String(preferred.job_id || preferred.id)
+      await loadMarketSegments()
+    }
+  } catch (e) {
+    console.error('加载市场调研任务失败', e)
+  }
+}
+
+async function loadMarketSegments() {
+  marketSegments.value = []
+  marketAsins.value = []
+  marketImportMessage.value = ''
+  if (!options.market_job_id) return
+  try {
+    marketSegments.value = await getMarketResearchSegments(options.market_job_id)
+    if (options.market_segment && marketSegments.value.includes(options.market_segment)) {
+      await loadMarketAsins()
+    } else {
+      options.market_segment = ''
+    }
+  } catch (e) {
+    console.error('加载细分市场失败', e)
+  }
+}
+
+async function loadMarketAsins() {
+  if (!options.market_job_id || !options.market_segment) return
+  marketImportMessage.value = '正在读取该市场的 ASIN…'
+  try {
+    const items = await getMarketSegmentAsins(options.market_job_id, options.market_segment)
+    marketAsins.value = items
+      .map((item: unknown) => typeof item === 'string' ? item : String((item as { asin?: unknown })?.asin || ''))
+      .map((asin: string) => asin.trim().toUpperCase())
+      .filter((asin: string) => /^[A-Z0-9]{10}$/.test(asin))
+    if (!marketAsins.value.length) {
+      marketImportMessage.value = '该细分市场暂无 ASIN 样本，不会覆盖上方的人工输入。'
+      return
+    }
+    // 市场分析不区分产品/竞品：首个 ASIN 仅用于兼容现有任务入口，其余全部同等纳入分析。
+    options.product_asin = marketAsins.value[0]
+    competitorText.value = marketAsins.value.slice(1).join(', ')
+    lastMarketImportedAsins.value = [...marketAsins.value]
+    options.market_analysis_mode = 'market'
+    marketImportMessage.value = `已导入 ${marketAsins.value.length} 个 ASIN，可直接继续评论分析。`
+  } catch (e) {
+    marketImportMessage.value = '读取该市场 ASIN 失败，请稍后重试。'
+    console.error('加载市场 ASIN 失败', e)
+  }
+}
+
+watch(() => options.market_segment, (segment) => {
+  const imported = new Set(lastMarketImportedAsins.value)
+  if (imported.has(options.product_asin.trim().toUpperCase())) options.product_asin = ''
+  competitorText.value = normalizeAsins(competitorText.value).filter(asin => !imported.has(asin)).join(', ')
+  lastMarketImportedAsins.value = []
+  marketAsins.value = []
+  marketImportMessage.value = ''
+  options.market_analysis_mode = segment ? 'market' : 'manual'
+  if (segment) void loadMarketAsins()
+})
+
+// 自动从市场调研任务同步站点，不用手动选
+watch(activeMarketJob, (job) => {
+  if (job?.marketplace || job?.site) {
+    options.marketplace = String(job.marketplace || job.site).toUpperCase()
+  }
+})
 let pollTimer: number | undefined
 let failedPollCount = 0
 const JOB_STORAGE_KEY = 'review-intelligence:last-job-id'
@@ -52,15 +138,15 @@ const JOB_STORAGE_KEY = 'review-intelligence:last-job-id'
 const needsFiles = computed(() => options.source_mode !== 'mcp')
 const canStart = computed(() => !busy.value)
 const estimatedMcpRequests = computed(() => Math.ceil(options.max_reviews_per_asin / 10) * (1 + normalizeAsins(competitorText.value).length))
-const enrichmentCount = computed(() => [options.fetch_product_detail, options.fetch_keyword_overview, options.fetch_keyword_detail, options.fetch_sales_trend, options.competitor_children].filter(Boolean).length)
+const enrichmentCount = computed(() => [options.fetch_product_detail, options.fetch_keyword_overview, options.fetch_keyword_detail, options.fetch_sales_trend].filter(Boolean).length)
 const hermesStageReviews = computed(() => Array.isArray(job.value?.metrics?.hermes_stage_reviews) ? job.value!.metrics.hermes_stage_reviews.slice(-6) : [])
 const hermesStageLabels: Record<string, string> = {
   data_acquisition: '数据获取', cleaning_and_planning: '清洗与规划', model_analysis: '模型分析',
   aggregation: '标签归并', report_generation: '报告生成', final_quality_gate: '最终质检',
 }
-const sourceLabels = { mcp: 'ASIN 调用 MCP', mixed: 'XLSX + MCP 补充' }
+const sourceLabels = { mcp: 'ASIN 自动抓取', mixed: '评论数据导入（支持MCP补全）' }
 const downloadLabels: Record<string, string> = {
-  report_xlsx: '下载中文业务报告', raw_xlsx: '下载原始数据表', markdown: '下载分析总结 MD', json: '下载结构化 JSON',
+  report_xlsx: '下载中文业务报告', raw_xlsx: '下载原始数据表', markdown: '下载分析总结 MD',
   hermes_diagnostic: '下载 Hermes 故障诊断', hermes_patch_advice: '下载 Hermes 补丁建议',
 }
 const modelLoadAdvice = computed(() => {
@@ -74,7 +160,7 @@ function onFiles(event: Event) {
   files.value = Array.from((event.target as HTMLInputElement).files || [])
 }
 function normalizeAsins(value: string) {
-  return [...new Set(value.split(/[\s,，;；、]+/).map(x => x.trim().toUpperCase()).filter(Boolean))].slice(0, 4)
+  return [...new Set(value.split(/[\s,，;；、]+/).map(x => x.trim().toUpperCase()).filter(Boolean))]
 }
 function syncResumeDefaults(value: ReviewJobStatus) {
   if (!['failed', 'paused'].includes(value.status) || resumeDefaultsJobId.value === value.job_id) return
@@ -210,15 +296,21 @@ async function download(path: string) {
   catch (e) { error.value = e instanceof Error ? e.message : '下载失败' }
 }
 onMounted(async () => {
-  const savedJobId = localStorage.getItem(JOB_STORAGE_KEY)
+  await loadMarketJobs()
+  // 支持用网址直接打开某个任务：/workspace/review-insights/operations?job=<任务编号>
+  // 页面原来只认 localStorage 里那一个 id，新跑完的任务得靠改浏览器存储才能显示。
+  const queryJobId = String(route.query.job || route.query.review_job_id || '').trim()
+  const savedJobId = queryJobId || localStorage.getItem(JOB_STORAGE_KEY)
   if (!savedJobId) return
   try {
     job.value = await getReviewJob(savedJobId)
+    if (queryJobId) localStorage.setItem(JOB_STORAGE_KEY, queryJobId)
     syncResumeDefaults(job.value)
     busy.value = !['completed', 'failed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)
     if (!['completed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)) startPolling()
   } catch {
-    localStorage.removeItem(JOB_STORAGE_KEY)
+    if (queryJobId) error.value = `打不开任务 ${queryJobId}（编号不存在或产物已清理）`
+    else localStorage.removeItem(JOB_STORAGE_KEY)
   }
 })
 onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
@@ -232,34 +324,76 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
     </header>
 
     <section class="panel input-panel">
-      <div class="section-title"><div><span>01</span><h2>选择数据入口</h2></div><small>评论类型暂不筛选</small></div>
+      <div class="section-title"><div><span>01</span><h2>数据来源</h2></div><small>选择分析入口</small></div>
+      
+      <!-- 数据入口切换 -->
       <div class="segmented">
         <button v-for="(_, mode) in sourceLabels" :key="mode" :class="{ active: options.source_mode === mode }" @click="options.source_mode = mode">{{ sourceLabels[mode] }}</button>
       </div>
+      <label v-if="needsFiles" class="drop-zone">
+        <input type="file" multiple accept=".xlsx,.csv" @change="onFiles" />
+        <b>上传 XLSX / CSV 评论文件</b>
+        <span>{{ files.length ? `已选择 ${files.length} 个文件：${files.map(f => f.name).join('、')}` : '第一个文件对应产品，后续文件依次对应竞品；也可以继续在下方补充ASIN自动调用MCP补抓' }}</span>
+      </label>
+
+      <!-- 产品 ASIN 输入 -->
+      <div class="asin-input-section">
+        <label class="full-width">
+          <span>产品 ASIN *</span>
+          <input v-model="options.product_asin" maxlength="10" placeholder="例如 B0XXXXXXXX" class="asin-input" />
+        </label>
+        <label class="full-width">
+          <span>竞品 ASIN / 手动补充</span>
+          <input v-model="competitorText" placeholder="用逗号或空格分隔多个 ASIN" class="asin-input" />
+        </label>
+      </div>
+
+      <!-- 市场调研快捷导入 -->
+      <div class="market-research-card">
+        <div class="market-header">
+          <h3>当前市场（市场调研导入）</h3>
+          <span class="market-badge">可选</span>
+        </div>
+        <p class="market-desc">选择细分市场后，自动读取该市场的 ASIN 列表并进入正常评论分析流程；不选则使用下方手动输入的ASIN。</p>
+        <p v-if="activeMarketJob" class="market-source">数据来源：{{ activeMarketJob.product_name || activeMarketJob.name || '最新已完成的市场调研' }}</p>
+        <div class="market-select-row">
+          <select v-model="options.market_segment" :disabled="!options.market_job_id">
+            <option value="">{{ options.market_job_id ? '选择细分市场' : '暂无可用的市场调研结果' }}</option>
+            <option v-for="seg in marketSegments" :key="seg" :value="seg">{{ seg }}</option>
+          </select>
+          <select v-model="options.market_top_n" :disabled="!options.market_segment">
+            <option :value="0">全部 ASIN</option>
+            <option :value="10">Top 10 ASIN</option>
+            <option :value="20">Top 20 ASIN（推荐）</option>
+            <option :value="30">Top 30 ASIN</option>
+          </select>
+        </div>
+        <p v-if="marketImportMessage" class="market-asin-count">{{ marketImportMessage }}</p>
+      </div>
+
+      <!-- 分析设置两列 -->
       <div class="form-two-col">
         <div class="form-col">
-          <h3>产品信息</h3>
-          <label><span>产品 ASIN *</span><input v-model="options.product_asin" maxlength="10" placeholder="例如 B0XXXXXXXX" /></label>
-          <label><span>竞品 ASIN（最多 4 个）</span><input v-model="competitorText" placeholder="用逗号或空格分隔" /></label>
+          <h3>基础设置</h3>
           <label><span>站点</span><select v-model="options.marketplace"><option>US</option><option>UK</option><option>DE</option><option>JP</option><option>CA</option></select></label>
-          <div class="enrichment-inline">
-            <span>西柚数据补充</span>
-            <button class="enrichment-open" @click="enrichmentDrawer = true">配置</button>
-          </div>
+          <label><span>分析模型</span><select v-model="options.model_choice"><option value="local_qwen">本地 Qwen 27B（默认）</option><option value="deepseek_v4_1_flash">DeepSeek V4.1 Flash</option></select></label>
+          <label><span>每个 ASIN 最大评论量</span><select v-model="options.max_reviews_per_asin"><option :value="50">50（快速测试）</option><option :value="100">100</option><option :value="300">300</option><option :value="500">500（默认）</option><option :value="1000">1000</option></select></label>
         </div>
         <div class="form-col">
-          <h3>分析设置</h3>
-          <label><span>分析模型</span><select v-model="options.model_choice"><option value="local_qwen">本地 Qwen 27B（默认）</option><option value="deepseek_v4_1_flash">DeepSeek V4.1 Flash</option></select></label>
-          <label><span>任务接管</span><select v-model="options.execution_owner"><option value="local_skill_worker">本地 Skill Worker（默认）</option><option value="hermes">Hermes 智能体</option></select><small>两种方式运行同一套本地 Skill；评论数据不会发送给 Hermes。</small></label>
+          <h3>时间与接管</h3>
           <label><span>时间范围</span><select v-model="options.time_window"><option value="30d">近 30 天</option><option value="3m">近 3 个月</option><option value="6m">近 6 个月</option><option value="12m">近 12 个月</option><option value="18m">近 18 个月</option><option value="24m">近 2 年</option><option value="36m">近 3 年</option><option value="custom">自定义日期</option><option value="all">全部</option></select></label>
           <label v-if="options.time_window === 'custom'"><span>开始日期</span><input v-model="options.start_date" type="date" /></label>
           <label v-if="options.time_window === 'custom'"><span>结束日期</span><input v-model="options.end_date" type="date" /></label>
-          <label><span>每个 ASIN 最大评论量</span><select v-model="options.max_reviews_per_asin"><option :value="50">50（快速测试）</option><option :value="100">100</option><option :value="300">300</option><option :value="500">500（默认）</option><option :value="1000">1000</option></select></label>
+          <label><span>任务接管</span><select v-model="options.execution_owner"><option value="local_skill_worker">本地 Skill Worker（默认）</option><option value="hermes">Hermes 智能体</option></select></label>
         </div>
       </div>
-      <div class="auto-variant-note"><b>产品层级自动识别</b><small>系统自动识别父体、子体和共同型号；评论仅在各自父体内归属，再进行同型号产品与竞品对比。</small></div>
-      <label v-if="needsFiles" class="drop-zone"><input type="file" multiple accept=".xlsx,.csv" @change="onFiles" /><b>选择 XLSX / CSV 评论文件</b><span>{{ files.length ? `已选择 ${files.length} 个文件：${files.map(f => f.name).join('、')}` : '第一个文件对应产品，后续文件依次对应竞品' }}</span></label>
       <p v-if="options.source_mode !== 'xlsx'" class="quota-note">按每页10条估算，本次最多约 {{ estimatedMcpRequests }} 次评论 MCP 请求；空页、初始化和限流重试可能额外消耗额度。</p>
+      <div class="auto-variant-note"><b>子 ASIN 已固定展开</b><small>系统会通过西柚读取父体与子体关系，再按子 ASIN 归属评论，运营可继续按型号、尺寸、颜色和包装数量筛选。</small></div>
+      <div class="enrichment-entry">
+        <div><b>西柚数据补充</b><small>{{ enrichmentCount ? `已选择 ${enrichmentCount} 项` : '默认不调用；按需开启商品、关键词或销量补充' }}</small></div>
+        <button type="button" class="secondary-action" @click="enrichmentDrawer = true">配置西柚补充</button>
+      </div>
+
 
 
       <Teleport to="body">
@@ -271,7 +405,6 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
               <label class="check"><input v-model="options.fetch_keyword_overview" type="checkbox" />补充关键词概览</label>
               <label class="check"><input v-model="options.fetch_keyword_detail" type="checkbox" />补充关键词详情与 ABA 趋势</label>
               <label class="check"><input v-model="options.fetch_sales_trend" type="checkbox" />补充销量与市场趋势</label>
-              <label class="check" title="取消勾选：竞品只抓父体，省约 30% 调用，但丢失竞品子类数据"><input v-model="options.competitor_children" type="checkbox" />竞品子体展开</label>
               <label v-if="options.fetch_sales_trend"><span>销量趋势周期</span><select v-model="options.sales_trend_months"><option :value="6">近 6 个月</option><option :value="12">近 12 个月（默认）</option><option :value="14">近 14 个月</option></select><small>卖家精灵该工具最多返回约 14 个月；类目趋势在西柚能解析类目标识时补充</small></label>
               <label v-if="options.fetch_keyword_detail"><span>补全关键词总数</span><select v-model="options.keyword_enrichment_limit"><option :value="10">Top 10</option><option :value="20">Top 20（默认）</option><option :value="30">Top 30</option><option :value="40">Top 40</option></select><small>总量会在产品和竞品 ASIN 之间分配</small></label>
             </div>
@@ -346,10 +479,12 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
         <article><small>核心场景</small><strong>{{ job.summary.kpis.core_scenes }}</strong></article>
         <article><small>高优痛点</small><strong>{{ job.summary.kpis.priority_pains }}</strong></article>
       </div>
-      <div class="chart-grid">
+      <div class="chart-grid five-col">
         <article class="chart"><h3>高频痛点 Top 5</h3><div v-for="item in job.summary.top_pains" :key="item.name" class="bar"><span>{{ item.name }}</span><i :style="{ width: barWidth(item.rate || 0) }"></i><b>{{ item.count }}</b></div><p v-if="!job.summary.top_pains.length">暂无足够数据</p></article>
+        <article class="chart"><h3>核心卖点 Top 5</h3><div v-for="item in job.summary.top_selling || []" :key="item.name" class="bar green"><span>{{ item.name }}</span><i :style="{ width: barWidth(item.rate || 0) }"></i><b>{{ item.count }}</b></div><p v-if="!(job.summary.top_selling || []).length">暂无足够数据</p></article>
+        <article class="chart"><h3>未满足需求 Top 5</h3><div v-for="item in job.summary.top_unmet || []" :key="item.name" class="bar orange"><span>{{ item.name }}</span><i :style="{ width: barWidth(item.rate || 0) }"></i><b>{{ item.count }}</b></div><p v-if="!(job.summary.top_unmet || []).length">暂无足够数据</p></article>
         <article class="chart"><h3>核心场景 Top 5</h3><div v-for="item in job.summary.top_scenes" :key="item.name" class="bar teal"><span>{{ item.name }}</span><i :style="{ width: barWidth(item.rate || 0) }"></i><b>{{ item.count }}</b></div><p v-if="!job.summary.top_scenes.length">暂无足够数据</p></article>
-        <article class="chart"><h3>产品 / 竞品核心差异</h3><div v-for="item in job.summary.core_differences" :key="item.name" class="difference"><span>{{ item.name }}</span><b :class="{ negative: (item.difference || 0) < 0 }">{{ ((item.difference || 0) * 100).toFixed(1) }}%</b></div><p v-if="!job.summary.core_differences.length">未提供竞品或暂无显著差异</p></article>
+        <article class="chart"><h3>核心人群 Top 5</h3><div v-for="item in job.summary.top_personas || []" :key="item.name" class="bar purple"><span>{{ item.name }}</span><i :style="{ width: barWidth(item.rate || 0) }"></i><b>{{ item.count }}</b></div><p v-if="!(job.summary.top_personas || []).length">暂无足够数据</p></article>
       </div>
       <div class="downloads"><button v-for="(path, kind) in job.downloads" :key="kind" type="button" @click="download(path)">{{ downloadLabels[kind] || kind }}</button></div>
     </section>
@@ -358,7 +493,13 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
 </template>
 
 <style scoped>
-.review-page{max-width:1240px;margin:0 auto;padding:34px 28px 70px;color:#17202b}.hero{display:flex;justify-content:space-between;gap:30px;align-items:flex-end;margin-bottom:24px}.eyebrow{font-size:12px;letter-spacing:.18em;color:#0a7b6c;font-weight:800}.hero h1{font-size:38px;margin:8px 0}.hero p{color:#687382;margin:0;max-width:760px;line-height:1.7}.status-dot{background:#e8f6f2;color:#087565;border-radius:99px;padding:9px 14px;font-size:13px;white-space:nowrap}.panel,.results{background:#fff;border:1px solid #e5e9ed;border-radius:18px;padding:26px;box-shadow:0 8px 30px rgba(27,42,56,.05);margin-bottom:20px}.section-title{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px}.section-title>div{display:flex;align-items:center;gap:10px}.section-title span{display:grid;place-items:center;width:28px;height:28px;background:#142d3c;color:#fff;border-radius:8px;font-size:12px}.section-title h2{font-size:20px;margin:0}.section-title small{color:#8a949e}.segmented{display:flex;gap:8px;background:#f4f6f7;padding:5px;border-radius:12px;margin-bottom:22px;width:max-content}.segmented button{border:0;background:transparent;padding:10px 17px;border-radius:9px;color:#63707c;cursor:pointer}.segmented button.active{background:#fff;color:#087565;box-shadow:0 2px 8px #dfe5e7;font-weight:700}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.advanced-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.form-grid label>span,.advanced-grid label>span{display:block;font-size:12px;font-weight:600;margin-bottom:6px;color:#94a3b8;letter-spacing:.02em}input,select{box-sizing:border-box;width:100%;border:1px solid rgba(148,163,184,.25);border-radius:12px;padding:12px 14px;background:rgba(2,6,23,.5);color:#f8fafc;font-size:14px;transition:border-color .2s,box-shadow .2s}.drop-zone{display:flex;flex-direction:column;align-items:center;gap:7px;border:1px dashed #91afa9;background:#f5fbf9;padding:24px;border-radius:13px;margin-top:18px;cursor:pointer}.drop-zone input{display:none}.drop-zone span{font-size:12px;color:#76827e}.advanced-toggle{border:0;background:transparent;color:#087565;font-weight:700;margin:18px 0 10px;cursor:pointer}.advanced-grid{background:#f7f9fa;border-radius:12px;padding:16px}.check{display:flex;align-items:center;gap:8px;font-size:13px}.check input{width:auto}.primary{display:block;margin:22px 0 0 auto;background:#0b7769;color:#fff;border:0;border-radius:11px;padding:12px 28px;font-weight:800;cursor:pointer}.primary:disabled{opacity:.45;cursor:not-allowed}.error{margin-top:14px;background:#fff0f0;color:#a12c2c;padding:11px 13px;border-radius:9px}.progress-track{height:10px;background:#e8edef;border-radius:99px;overflow:hidden}.progress-track i{display:block;height:100%;background:linear-gradient(90deg,#0b7769,#58bca9);transition:width .4s}.progress-panel p{margin-bottom:5px}.progress-panel small{color:#8a949e}.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.kpis article{background:#f7f9f9;border-radius:14px;padding:18px}.kpis small{display:block;color:#71808b}.kpis strong{display:block;font-size:30px;margin-top:8px}.chart-grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;margin-top:18px}.chart{border:1px solid #e7ebed;border-radius:14px;padding:17px;min-height:190px}.chart h3{font-size:15px;margin:0 0 16px}.bar{display:grid;grid-template-columns:95px 1fr 32px;align-items:center;gap:8px;font-size:12px;margin:11px 0}.bar>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bar i{height:8px;background:#ec856a;border-radius:5px}.bar.teal i{background:#3da891}.bar b{text-align:right}.difference{display:flex;justify-content:space-between;border-bottom:1px solid #edf0f1;padding:10px 0;font-size:13px}.difference b{color:#087565}.difference b.negative{color:#c45555}.downloads{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}.downloads button{border:0;text-decoration:none;background:#142d3c;color:#fff;padding:11px 15px;border-radius:9px;font-size:13px;font-weight:700;cursor:pointer}@media(max-width:900px){.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr 1fr}.hero{align-items:flex-start}.kpis{grid-template-columns:1fr 1fr}}@media(max-width:620px){.review-page{padding:20px 14px}.hero{display:block}.status-dot{display:inline-block;margin-top:14px}.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr}.segmented{width:100%;overflow:auto}.kpis{grid-template-columns:1fr 1fr}}
+.review-page{max-width:1240px;margin:0 auto;padding:34px 28px 70px;color:#17202b}.hero{display:flex;justify-content:space-between;gap:30px;align-items:flex-end;margin-bottom:24px}.eyebrow{font-size:12px;letter-spacing:.18em;color:#0a7b6c;font-weight:800}.hero h1{font-size:38px;margin:8px 0}.hero p{color:#687382;margin:0;max-width:760px;line-height:1.7}.status-dot{background:#e8f6f2;color:#087565;border-radius:99px;padding:9px 14px;font-size:13px;white-space:nowrap}.panel,.results{background:#fff;border:1px solid #e5e9ed;border-radius:18px;padding:26px;box-shadow:0 8px 30px rgba(27,42,56,.05);margin-bottom:20px}.section-title{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px}.section-title>div{display:flex;align-items:center;gap:10px}.section-title span{display:grid;place-items:center;width:28px;height:28px;background:#142d3c;color:#fff;border-radius:8px;font-size:12px}.section-title h2{font-size:20px;margin:0}.section-title small{color:#8a949e}.segmented{display:flex;gap:8px;background:#f4f6f7;padding:5px;border-radius:12px;margin-bottom:22px;width:max-content;flex-wrap:nowrap}.segmented button{border:0;background:transparent;padding:10px 17px;border-radius:9px;color:#63707c;cursor:pointer;white-space:nowrap}.segmented button.active{background:#fff;color:#087565;box-shadow:0 2px 8px #dfe5e7;font-weight:700}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.advanced-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.form-grid label>span,.advanced-grid label>span{display:block;font-size:12px;font-weight:600;margin-bottom:6px;color:#94a3b8;letter-spacing:.02em}input,select{box-sizing:border-box;width:100%;border:1px solid rgba(148,163,184,.25);border-radius:12px;padding:12px 14px;background:rgba(2,6,23,.5);color:#f8fafc;font-size:14px;transition:border-color .2s,box-shadow .2s}.drop-zone{display:flex;flex-direction:column;align-items:center;gap:7px;border:1px dashed #91afa9;background:#f5fbf9;padding:24px;border-radius:13px;margin-top:18px;cursor:pointer}.drop-zone input{display:none}.drop-zone span{font-size:12px;color:#76827e}.advanced-toggle{border:0;background:transparent;color:#087565;font-weight:700;margin:18px 0 10px;cursor:pointer}.advanced-grid{background:#f7f9fa;border-radius:12px;padding:16px}.check{display:flex;align-items:center;gap:8px;font-size:13px}.check input{width:auto}.primary{display:block;margin:22px 0 0 auto;background:#0b7769;color:#fff;border:0;border-radius:11px;padding:12px 28px;font-weight:800;cursor:pointer}.primary:disabled{opacity:.45;cursor:not-allowed}.error{margin-top:14px;background:#fff0f0;color:#a12c2c;padding:11px 13px;border-radius:9px}.progress-track{height:10px;background:#e8edef;border-radius:99px;overflow:hidden}.progress-track i{display:block;height:100%;background:linear-gradient(90deg,#0b7769,#58bca9);transition:width .4s}.progress-panel p{margin-bottom:5px}.progress-panel small{color:#8a949e}.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.kpis article{background:#f7f9f9;border-radius:14px;padding:18px}.kpis small{display:block;color:#71808b}.kpis strong{display:block;font-size:30px;margin-top:8px}.chart-grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;margin-top:18px}.chart{border:1px solid #e7ebed;border-radius:14px;padding:17px;min-height:190px}.chart h3{font-size:15px;margin:0 0 16px}.bar{display:grid;grid-template-columns:95px 1fr 32px;align-items:center;gap:8px;font-size:12px;margin:11px 0}.bar>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bar i{height:8px;background:#ec856a;border-radius:5px}
+.bar.green i{background:#3da891}
+.bar.orange i{background:#f59e0b}
+.bar.teal i{background:#0ea5e9}
+.bar.purple i{background:#8b5cf6}
+.chart-grid.five-col{grid-template-columns:repeat(5,1fr)}
+@media(max-width:1200px){.chart-grid.five-col{grid-template-columns:1fr 1fr}}.bar b{text-align:right}.difference{display:flex;justify-content:space-between;border-bottom:1px solid #edf0f1;padding:10px 0;font-size:13px}.difference b{color:#087565}.difference b.negative{color:#c45555}.downloads{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}.downloads button{border:0;text-decoration:none;background:#142d3c;color:#fff;padding:11px 15px;border-radius:9px;font-size:13px;font-weight:700;cursor:pointer}@media(max-width:900px){.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr 1fr}.hero{align-items:flex-start}.kpis{grid-template-columns:1fr 1fr}}@media(max-width:620px){.review-page{padding:20px 14px}.hero{display:block}.status-dot{display:inline-block;margin-top:14px}.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr}.segmented{width:100%;overflow:auto}.kpis{grid-template-columns:1fr 1fr}}
 .review-page{min-height:calc(100vh - 84px);max-width:none;margin:0;padding:40px max(24px,calc((100vw - 1180px)/2)) 70px;color:#f8fafc;background:radial-gradient(circle at 12% 0%,rgba(96,165,250,.16),transparent 30%),linear-gradient(180deg,#070b18 0%,#0f172a 58%,#08111f 100%)}
 .hero h1,.section-title h2,.chart h3,.kpis strong{color:#f8fafc}.hero p,.progress-panel p{color:#cbd5e1}.eyebrow{color:#93c5fd}.status-dot{border:1px solid rgba(52,211,153,.3);background:rgba(6,95,70,.22);color:#6ee7b7}
 .panel,.results{border:1px solid rgba(148,163,184,.15);border-radius:20px;background:linear-gradient(180deg,rgba(15,23,42,.85),rgba(15,23,42,.65));box-shadow:0 20px 60px rgba(0,0,0,.25);padding:28px}
@@ -428,6 +569,25 @@ input:focus,select:focus{outline:none;border-color:#8b5cf6;box-shadow:0 0 0 3px 
 
 
 /* === 高级感表单 === */
+.asin-input-section{margin:20px 0;}
+.asin-input-section .full-width{display:block;margin-bottom:16px;}
+.asin-input-section .full-width span{display:block;margin-bottom:6px;font-size:13px;color:#64748b;font-weight:500;}
+.asin-input{width:100%;padding:14px 16px;border:1px solid #e2e8f0;border-radius:8px;font-size:15px;box-sizing:border-box;transition:all 0.2s;}
+.asin-input:focus{outline:none;border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,0.15);}
+.market-research-card{margin:20px 0;padding:16px;border:1px solid rgba(148,163,184,.18);border-radius:14px;background:rgba(2,6,23,.32);}
+.enrichment-entry{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:18px;padding:16px 18px;border:1px solid rgba(96,165,250,.24);border-radius:14px;background:linear-gradient(135deg,rgba(30,58,138,.25),rgba(15,23,42,.65));}
+.enrichment-entry b{display:block;color:#e2e8f0;font-size:14px;}
+.enrichment-entry small{display:block;margin-top:4px;color:#94a3b8;font-size:12px;}
+.secondary-action{border:1px solid rgba(129,140,248,.5);border-radius:10px;padding:9px 14px;background:rgba(79,70,229,.22);color:#c7d2fe;font-weight:700;cursor:pointer;white-space:nowrap;}
+.secondary-action:hover{background:rgba(99,102,241,.35);border-color:#818cf8;}
+.market-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;}
+.market-header h3{margin:0;font-size:15px;color:#e2e8f0;font-weight:600;}
+.market-badge{padding:3px 10px;background:rgba(30,58,138,.35);color:#bfdbfe;border-radius:12px;font-size:12px;font-weight:500;}
+.market-desc{margin:0 0 16px 0;font-size:13px;color:#94a3b8;}
+.market-select-row{display:flex;gap:12px;margin:12px 0;flex-wrap:nowrap}
+.market-select-row select{width:100%;padding:12px;border:1px solid #e2e8f0;border-radius:8px;font-size:14px;background:#fff;}
+.market-source{margin:8px 0 12px;color:#94a3b8;font-size:13px;}
+.market-asin-count{margin:0;color:#6ee7b7;font-weight:500;font-size:14px;}
 .form-two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:20px;}
 .form-col{padding:24px;background:linear-gradient(145deg,rgba(30,41,59,.5),rgba(15,23,42,.7));border:1px solid rgba(148,163,184,.1);border-radius:18px;box-shadow:0 8px 32px rgba(0,0,0,.15);backdrop-filter:blur(10px);}
 .form-col h3{margin:0 0 18px;font-size:11px;color:#a78bfa;font-weight:700;letter-spacing:.12em;text-transform:uppercase;display:flex;align-items:center;gap:10px;}
@@ -453,4 +613,71 @@ input:focus,select:focus{outline:none;border-color:#8b5cf6;box-shadow:0 0 0 3px 
 .enrichment-inline{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;background:rgba(37,99,235,.06);border:1px solid rgba(37,99,235,.15);border-radius:10px;margin-bottom:0;}
 .enrichment-inline span{color:#c4b5fd;font-size:12px;font-weight:600;}
 .enrichment-inline .enrichment-open{padding:6px 16px;font-size:12px;background:linear-gradient(135deg,#2563eb,#7c3aed);box-shadow:0 3px 10px rgba(37,99,235,.3);}
+
+/* --- 精简商用布局：统一颜色、减少嵌套卡片和视觉噪声 --- */
+.review-page{--ri-bg:#070d1b;--ri-surface:#0d1728;--ri-surface-2:#111e32;--ri-line:rgba(148,163,184,.16);--ri-text:#e6edf7;--ri-muted:#8291a8;--ri-blue:#4f8cff;--ri-teal:#36c2a2;background:var(--ri-bg);padding-top:32px;}
+.hero{max-width:1120px;margin:0 auto 22px;align-items:center;}
+.hero h1{font-size:32px;letter-spacing:-.03em;margin:6px 0 8px;}
+.hero p{font-size:13px;line-height:1.55;color:var(--ri-muted);}
+.eyebrow{font-size:10px;color:#8db5ff;letter-spacing:.16em;}
+.status-dot{padding:7px 11px;font-size:11px;background:rgba(54,194,162,.1);color:#77e0c5;}
+.panel,.results{max-width:1120px;margin:0 auto 16px;padding:22px;border-radius:16px;border:1px solid var(--ri-line);background:var(--ri-surface);box-shadow:0 12px 34px rgba(0,0,0,.16);}
+.section-title{margin-bottom:16px;}
+.section-title h2{font-size:17px;letter-spacing:-.01em;}
+.section-title small{font-size:11px;color:var(--ri-muted);}
+.section-title span{width:24px;height:24px;border-radius:7px;background:rgba(79,140,255,.18);color:#a9c8ff;font-size:10px;}
+.asin-input-section{display:grid;grid-template-columns:1fr 1.35fr;gap:12px;margin:14px 0;}
+.asin-input-section .full-width{margin:0;}
+.asin-input-section .full-width span,.form-col label>span{font-size:11px;color:var(--ri-muted);margin-bottom:6px;}
+input,select,.asin-input,.form-col input,.form-col select{min-height:40px;padding:10px 12px;border-radius:9px;border:1px solid var(--ri-line);background:#091321;color:var(--ri-text);font-size:13px;}
+input:focus,select:focus,.asin-input:focus{border-color:rgba(79,140,255,.75);box-shadow:0 0 0 3px rgba(79,140,255,.12);}
+.segmented{margin-bottom:14px;background:#091321;border:1px solid var(--ri-line);padding:3px;border-radius:9px;}
+.segmented button{padding:8px 13px;font-size:12px;}
+.segmented button.active{background:rgba(79,140,255,.16);color:#b8d1ff;box-shadow:none;}
+.market-research-card{margin:14px 0;padding:16px;background:var(--ri-surface-2);border:1px solid var(--ri-line);border-radius:12px;}
+.market-header h3{color:#c7d8f5;font-size:13px;}
+.market-badge{background:rgba(79,140,255,.13);color:#9ec1ff;padding:3px 8px;}
+.market-desc{color:var(--ri-muted);font-size:11px;margin-bottom:11px;}
+.market-select-row{gap:8px;margin-bottom:10px;}
+.market-select-row select{background:#091321;border-color:var(--ri-line);}
+.market-source{color:var(--ri-muted);}
+.market-asin-count{font-size:12px;color:#6ed8b7;}
+.form-two-col{gap:12px;margin-top:14px;}
+.form-col{padding:16px;background:var(--ri-surface-2);border:1px solid var(--ri-line);border-radius:12px;box-shadow:none;}
+.form-col h3{font-size:10px;color:#a8c5fa;margin-bottom:12px;letter-spacing:.14em;}
+.form-col label{margin-bottom:10px;}
+.auto-variant-note{margin-top:13px;padding:11px 13px;border-radius:10px;border-color:rgba(54,194,162,.2);background:rgba(54,194,162,.07);}
+.auto-variant-note::before{width:22px;height:22px;border-radius:6px;background:rgba(54,194,162,.14);color:#6ee7c6;}
+.auto-variant-note b{font-size:12px;color:#8be5cc;}
+.auto-variant-note small{font-size:11px;color:var(--ri-muted);}
+.enrichment-entry{margin-top:12px;padding:12px 14px;border-radius:10px;border-color:var(--ri-line);background:#0a1525;}
+.enrichment-entry b{font-size:12px;}
+.enrichment-entry small{font-size:11px;color:var(--ri-muted);}
+.secondary-action{padding:8px 11px;border-radius:8px;background:rgba(79,140,255,.12);border-color:rgba(79,140,255,.35);color:#b7d0ff;font-size:12px;}
+.advanced-toggle{margin:14px 0 7px;color:#9dbfff;font-size:12px;}
+.advanced-panel{gap:10px;}
+.parameter-group{padding:14px;border-radius:11px;background:#0a1525;border-color:var(--ri-line);}
+.parameter-group h3{font-size:12px;margin-bottom:10px;}
+.advanced-grid{padding:0;gap:10px;background:transparent;}
+.advanced-grid label>span{font-size:11px;color:var(--ri-muted);}
+.drop-zone{margin-top:13px;padding:18px;border-color:rgba(79,140,255,.36);background:rgba(79,140,255,.05);}
+.quota-note{margin:10px 0 0;padding:8px 10px;font-size:11px;border-color:rgba(245,190,75,.22);background:rgba(120,80,15,.12);color:#e7cb83;}
+.primary{margin-top:16px;padding:11px 22px;border-radius:9px;background:var(--ri-blue);box-shadow:0 5px 16px rgba(79,140,255,.22);font-size:13px;}
+.primary:hover{box-shadow:0 7px 20px rgba(79,140,255,.3);}
+.progress-panel .section-title{margin-bottom:12px;}
+.progress-track{height:7px;}
+.progress-track i{background:linear-gradient(90deg,var(--ri-blue),var(--ri-teal));}
+.kpis{gap:10px;}
+.kpis article{padding:14px;background:#0a1525;border:1px solid var(--ri-line);}
+.kpis strong{font-size:25px;}
+.chart-grid{gap:10px;margin-top:13px;}
+.chart{min-height:160px;padding:14px;background:#0a1525;border-color:var(--ri-line);}
+.chart h3{font-size:13px;margin-bottom:12px;}
+.bar{grid-template-columns:82px 1fr 28px;gap:7px;margin:9px 0;font-size:11px;}
+.bar i{height:6px;background:#e18b73;}
+.bar.teal i{background:var(--ri-teal);}
+.difference{padding:8px 0;font-size:12px;}
+.downloads{gap:7px;margin-top:14px;}
+.downloads button{padding:8px 11px;border-radius:8px;background:rgba(79,140,255,.12);border-color:rgba(79,140,255,.3);font-size:11px;}
+@media(max-width:760px){.hero,.panel,.results{margin-left:14px;margin-right:14px}.asin-input-section,.form-two-col,.chart-grid{grid-template-columns:1fr}.panel,.results{padding:16px}.hero{display:block}.status-dot{display:inline-block;margin-top:12px}.kpis{grid-template-columns:1fr 1fr}}
 </style>

@@ -48,7 +48,25 @@ class Settings(BaseSettings):
     review_intelligence_cloud_job_limit: int = 1
     review_intelligence_total_job_limit: int = 2
     review_intelligence_queue_poll_seconds: float = 1.0
+    # 市场调研artifact配置，默认空，从本地读取
+    market_research_hermes_artifact_dir: str = ""
+    market_research_artifact_mirror_dir: str = ""
     review_intelligence_average_job_minutes: int = 20
+    # ---- 评论分析 RAG 知识库（pgvector 向量检索）----
+    # 独立库 URL：留空则回退主库 database_url。生产可指向带 pgvector 的库。
+    review_rag_database_url: str = ""
+    review_rag_embedding_enabled: bool = True
+    # 向量库优先当评论缓存：库里已有该 ASIN 的评论时，直接用它并跳过 MCP 抓取。
+    # 关闭方式：REVIEW_RAG_PREFER_VECTOR_STORE=false
+    review_rag_prefer_vector_store: bool = True
+    # 向量库缓存下限：没有历史抓取记录时，库里条数低于该值就不当作缓存命中（避免只存了几条就跳过 MCP 导致覆盖偏少）
+    review_rag_cache_min_rows: int = 20
+    review_rag_embedding_endpoint: str = "http://192.168.10.14:11434"
+    review_rag_embedding_model: str = "qwen3-embedding:latest"
+    # qwen3-embedding:latest 实际输出 4096 维；建表脚本据此动态替换 vector(n)
+    review_rag_embedding_dim: int = 4096
+    review_rag_embedding_timeout_seconds: int = 60
+
     review_intelligence_hermes_rescue_enabled: bool = True
     # Normal Skill stages use deterministic checks without spending Hermes tokens.
     # Enable only for diagnostics; production defaults to exception-triggered rescue.
@@ -60,6 +78,12 @@ class Settings(BaseSettings):
     review_intelligence_alex_auto_enabled: bool = True
     review_intelligence_alex_resume_on_startup: bool = False
     review_intelligence_alex_skill_root: str = "skills/amazon-alexa-qa"
+    # Skill 管理相关
+    skill_catalog_root: str = ""
+    skill_management_root: str = ""
+    skill_manager_base_url: str = ""
+    skill_manager_internal_token: str = ""
+    skill_manager_timeout_seconds: int = 10
     sellersprite_mcp_url: str = ""
     xydc_mcp_url: str = ""
     deepseek_api_key: str = ""

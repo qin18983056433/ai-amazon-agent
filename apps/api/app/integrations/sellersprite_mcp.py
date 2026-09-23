@@ -14,9 +14,16 @@ REVIEW_PAGE_SIZE = 10
 
 
 def normalize_review_date(value: Any) -> str:
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         seconds = value / 1000 if value > 10_000_000_000 else value
         return datetime.fromtimestamp(seconds, tz=timezone.utc).date().isoformat()
+    if isinstance(value, str):
+        token = value.strip()
+        # MCP sometimes returns the timestamp as a string ("1740499200000").
+        if token.isdigit() and len(token) in (10, 13):
+            seconds = int(token) / 1000 if len(token) == 13 else int(token)
+            return datetime.fromtimestamp(seconds, tz=timezone.utc).date().isoformat()
+        return token
     return str(value or "")
 
 

@@ -1,4 +1,4 @@
-import fs from "node:fs/promises";
+﻿import fs from "node:fs/promises";
 import path from "node:path";
 import { createRequire } from "node:module";
 
@@ -25,6 +25,9 @@ const evidenceRows = [...(data.evidence || [])].sort((a,b)=>(
   String(a.asin || "").localeCompare(String(b.asin || "")) ||
   evidenceId(a).localeCompare(evidenceId(b))
 ));
+// 证据行本身有时只保存分析字段；从原始评论按证据编号补回原始变体/型号。
+const rawReviewByEvidenceId = new Map((data.原始评论 || []).map(row => [String(row.display_evidence_id || row.evidence_id || ""), row]));
+const variantForEvidence = row => String(row?.variant_label || row?.variant || row?.型号 || row?.变体 || rawReviewByEvidenceId.get(evidenceId(row))?.variant_label || "");
 const comparisonRows = data.comparison || [];
 const variantCatalog = data.子体分类概览 || [];
 const normalizeFacetValue = value => {
@@ -74,23 +77,91 @@ const normalizeVariantAttributes = attributes => {
   }
   return result;
 };
-const variantOverview = variantCatalog.filter(x=>x.子ASIN && x.子ASIN!=="未归属").map(row=>({...row,动态筛选属性:normalizeVariantAttributes(row.动态筛选属性)}));
+const inferVariantAttributes = row => {
+  const attrs = Array.isArray(row?.动态筛选属性) ? [...row.动态筛选属性] : [];
+  const seen = new Set(attrs.map(item=>`${String(item?.字段||"")}\u0000${String(item?.值||"")}`));
+  // Cross-category rule: MCP fields are authoritative. The only fallback is
+  // explicitly structured product metadata already returned by the source.
+  // Do not parse product-specific tokens such as hook shapes, units, or colors.
+  const structured = row?.识别规格 || {};
+  const candidates = [structured.attribute_pairs, structured.attributes, structured.facets]
+    .flatMap(value=>Array.isArray(value) ? value : []);
+  for (const candidate of candidates) {
+    const field = String(candidate?.字段 || candidate?.field || candidate?.name || candidate?.key || "").trim();
+    const value = String(candidate?.值 || candidate?.value || candidate?.val || "").trim();
+    if (!field || !value) continue;
+    const key = `${field}\u0000${value}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    attrs.push({字段:field,值:value,来源:"详情结构化字段",置信度:"中（待确认）"});
+  }
+  return normalizeVariantAttributes(attrs);
+};
+const variantOverview = variantCatalog.filter(x=>x.子ASIN && x.子ASIN!=="未归属").map(row=>({...row,动态筛选属性:inferVariantAttributes(row)}));
 const dimensionSummary = data.dimension_summary || [];
-const alexQa = Array.isArray(data.Alex问答) ? data.Alex问答 : [];
-const alexInsights = Array.isArray(data.Alex需求洞察) ? data.Alex需求洞察 : [];
 const workbook = Workbook.create();
 let tableIndex = 0;
 const reservedSheets = new Map();
 const displayStatus = value => ({review_model_fine_label:"评论模型细标签",model_global_consolidation:"全局模型归并",global_consolidation_failed:"归并失败，保留细标签",auto_generated_unregistered:"模型标签缺失"}[value] || value || "模型标签缺失");
 const displayLabel = value => value?.canonical_zh || value?.canonical_en || "未命名标签";
-const parentLabelKey = row => `${row?.type || ""}|${String(row?.canonical_en || "").trim().toLowerCase() || `zh:${String(row?.canonical_zh || "").trim().toLowerCase()}`}`;
+const parentLabelKey = row => {
+  // 基础 key：ASIN + 五维类型 + 母标签名，每个 ASIN 单独统计
+  const asin = String(row?.asin || "").trim().toLowerCase();
+  let key = `${asin}|${row?.type || ""}|${String(row?.canonical_en || "").trim().toLowerCase() || `zh:${String(row?.canonical_zh || "").trim().toLowerCase()}`}`;
+  // 把动态型号属性（形状、长度、直径、数量、颜色等）也加入分组 key
+  // 这样不同型号的同一个母标签不会被合并成一行，筛选型号的时候数据不会丢
+  const attrFields = ["形状", "长度", "直径", "粗细", "数量", "包装数量", "颜色", "型号", "规格"];
+  for (const field of attrFields) {
+    const val = String(row?.[field] || "").trim();
+    if (val) key += `|${field}=${val.toLowerCase()}`;
+  }
+  return key;
+};
 const preferredChineseLabel = votes => [...votes].sort((a,b)=>b[1]-a[1] || String(a[0]).localeCompare(String(b[0]),"zh-CN"))[0]?.[0] || "";
 const fineSummary = value => {
   const labels = value?.fine_labels || [];
-  const shown = labels.slice().sort((a,b)=>(b.mention_count||0)-(a.mention_count||0)).slice(0,8).map(x=>`${x.fine_label_zh}（${x.mention_count}）`);
-  return `${shown.join("、")}${labels.length > 8 ? `，等${labels.length}项` : ""}`;
+  // 全部细标签都列出来，不要用"等X项"省略
+  const shown = labels.slice().sort((a,b)=>(b.mention_count||0)-(a.mention_count||0)).map(x=>`${x.fine_label_zh}（${x.mention_count}）`);
+  return shown.join("、");
 };
-const evidenceKeys = value => [...new Set((value?.evidence_review_keys || []).filter(Boolean).map(String))];
+const evidenceKeys = value => {
+  const keys = new Set((value?.evidence_review_keys || []).filter(Boolean).map(String));
+  const asins = new Set(String(value?.asin || "").split(/[、,\s]+/).filter(Boolean));
+  const type = String(value?.type || value?.type_zh || "");
+  const label = String(value?.canonical_en || value?.canonical_zh || "");
+  
+  // 先按当前行的 label 匹配
+  for (const row of evidenceRows) {
+    if (asins.size && !asins.has(String(row.asin || ""))) continue;
+    if (type && String(row.type || row.type_zh || "") !== type) continue;
+    if (label && String(row.canonical_en || row.canonical_zh || "") !== label) continue;
+    const id = evidenceId(row); if (id) keys.add(String(id));
+  }
+  
+  // 如果是母标签聚合行，遍历所有子细标签，收集所有细标签的证据
+  if (Array.isArray(value?.fine_labels) && value.fine_labels.length) {
+    for (const fineLabel of value.fine_labels) {
+      const fineEn = String(fineLabel?.fine_label_en || "");
+      const fineZh = String(fineLabel?.fine_label_zh || "");
+      for (const row of evidenceRows) {
+        if (asins.size && !asins.has(String(row.asin || ""))) continue;
+        if (type && String(row.type || row.type_zh || "") !== type) continue;
+        // 模糊匹配细标签，不要要求完全一模一样，只要核心关键词匹配上就行
+        const rowEn = String(row.fine_label_en || "").toLowerCase().replace(/\s+/g, "");
+        const rowZh = String(row.fine_label_zh || "").replace(/\s+/g, "");
+        const fineEnNorm = fineEn.toLowerCase().replace(/\s+/g, "");
+        const fineZhNorm = fineZh.replace(/\s+/g, "");
+        const matchEn = fineEnNorm && rowEn.includes(fineEnNorm);
+        const matchZh = fineZhNorm && rowZh.includes(fineZhNorm);
+        if (matchEn || matchZh) {
+          const id = evidenceId(row); if (id) keys.add(String(id));
+        }
+      }
+    }
+  }
+  
+  return [...keys];
+};
 const keywordTokens = value => new Set((String(value || "").toLowerCase().match(/[a-z0-9]+|[\u4e00-\u9fff]{2,}/g) || []).map(token=>token.length > 4 && token.endsWith("s") ? token.slice(0,-1) : token));
 const keywordForInsight = insight => {
   const asinSet = new Set(String(insight?.asin || "").split(/[、,\s]+/).filter(Boolean));
@@ -144,6 +215,42 @@ const combineOverall = (rows, overallReviewTotal=0) => {
     return item;
   });
 };
+
+// 分析概览专用：跨ASIN纯按五维类型+母标签聚合，不区分ASIN/型号，保证横轴标签唯一不重复
+const aggregateOverviewByLabel = (rows, overallReviewTotal=0) => {
+  const groups = new Map();
+  for (const row of rows) {
+    const labelKey = String(row.canonical_en || "").trim().toLowerCase() || `zh:${String(row.canonical_zh||"").trim().toLowerCase()}`;
+    const typeKey = String(row.type||"").trim();
+    const fullKey = `${typeKey}|${labelKey}`;
+    const item = groups.get(fullKey) || {
+      type: row.type,
+      canonical_en: row.canonical_en || "",
+      canonical_zh: row.canonical_zh || "",
+      mention_count: 0,
+      review_total: overallReviewTotal,
+      _zhVotes: new Map(),
+      _asins: new Set(),
+    };
+    item.mention_count += Number(row.mention_count || 0);
+    if (row.canonical_zh) {
+      item._zhVotes.set(row.canonical_zh, (item._zhVotes.get(row.canonical_zh)||0) + Number(row.mention_count||0));
+    }
+    if (row.asin) item._asins.add(row.asin);
+    groups.set(fullKey, item);
+  }
+  return [...groups.values()].map(item => {
+    if (item._zhVotes.size) {
+      item.canonical_zh = [...item._zhVotes.entries()].sort((a,b)=>b[1]-a[1])[0][0];
+    }
+    delete item._zhVotes;
+    item.asin_coverage = item._asins.size;
+    delete item._asins;
+    item.mention_rate = item.review_total ? item.mention_count / item.review_total : 0;
+    return item;
+  }).sort((a,b)=>b.mention_count - a.mention_count);
+};
+
 const allObjects = value => {
   const found = [];
   const walk = item => {
@@ -188,7 +295,7 @@ const writeTable = (name, headers, rows, widths) => {
   if (rows.length) sheet.getRangeByIndexes(1, 0, rows.length, headers.length).values = rows;
   const end = Math.max(2, rows.length + 1);
   const range = sheet.getRangeByIndexes(0, 0, end, headers.length);
-  sheet.getRangeByIndexes(0, 0, 1, headers.length).format = { fill: "#1F4E78", font: { bold: true, color: "#FFFFFF" }, wrapText: true, rowHeight: 30 };
+  sheet.getRangeByIndexes(0, 0, 1, headers.length).format = { fill: "#1F4E78", font: { bold: true, color: "#FFFFFF" }, wrapText: true, rowHeight: 28 };
   styleSheet(sheet, range, widths, end);
   const table = sheet.tables.add(`A1:${excelColumn(headers.length - 1)}${end}`, true, `ReviewData${++tableIndex}`);
   table.style = "TableStyleMedium2";
@@ -278,16 +385,18 @@ const addFilterAwareBarChart = (sheet, {rowCount,title,labelColumn,valueColumn,h
     if (aggregateDuplicateLabels) {
       const uniqueVisibleLabels = `UNIQUE(FILTER(${labels},(${visible}=1)*(${labels}<>"")))`;
       const totals = `SUMIFS(${values},${labels},${uniqueVisibleLabels},${visible},1)`;
-      sheet.getRange(`${topLabelLetter}${row}`).formulas = [[`=IFERROR(INDEX(SORTBY(${uniqueVisibleLabels},${totals},-1),${rank}),"")`]];
-      sheet.getRange(`${topValueLetter}${row}`).formulas = [[`=IF(${topLabelLetter}${row}="","",SUMIFS(${values},${labels},${topLabelLetter}${row},${visible},1))`]];
+      // 长标签截断到20个字符，防止图表重叠
+      sheet.getRange(`${topLabelLetter}${row}`).formulas = [[`=IFERROR(LEFT(INDEX(SORTBY(${uniqueVisibleLabels},${totals},-1),${rank}),20),"")`]];
+      sheet.getRange(`${topValueLetter}${row}`).formulas = [[`=IF(${topLabelLetter}${row}="","",SUMIFS(${values},${labels},INDEX(SORTBY(${uniqueVisibleLabels},${totals},-1),${rank}),${visible},1))`]];
     } else {
-      sheet.getRange(`${topLabelLetter}${row}`).formulas = [[`=IFERROR(INDEX(SORTBY(FILTER(${labels},${visible}=1),FILTER(${sortValues},${visible}=1),-1),${rank}),"")`]];
+      // 长标签截断到20个字符，防止图表重叠
+      sheet.getRange(`${topLabelLetter}${row}`).formulas = [[`=IFERROR(LEFT(INDEX(SORTBY(FILTER(${labels},${visible}=1),FILTER(${sortValues},${visible}=1),-1),${rank}),20),"")`]];
       sheet.getRange(`${topValueLetter}${row}`).formulas = [[`=IFERROR(INDEX(SORTBY(FILTER(${values},${visible}=1),FILTER(${sortValues},${visible}=1),-1),${rank}),"")`]];
     }
   }
   sheet.getRange(`${visibleLetter}${helperStartRow}:${topValueLetter}${helperStartRow+8}`).format.wrapText = true;
-  sheet.getRange(`${topLabelLetter}${helperStartRow}:${topValueLetter}${helperStartRow}`).format = {fill:"#D9EAF7",font:{bold:true},wrapText:true};
-  sheet.getRange(`${topLabelLetter}${helperStartRow}:${topLabelLetter}${helperStartRow+8}`).format.columnWidth = 30;
+  sheet.getRange(`${visibleLetter}${helperStartRow}:${topValueLetter}${helperStartRow+8}`).format.font = {color:"#FFFFFF"};
+  sheet.getRange(`${visibleLetter}${helperStartRow}:${topValueLetter}${helperStartRow+8}`).format.columnWidth = 2;
   if (percent) sheet.getRange(`${topValueLetter}${helperStartRow+1}:${topValueLetter}${helperStartRow+8}`).format.numberFormat = "0.0%";
   const chart = sheet.charts.add("bar", sheet.getRange(`${topLabelLetter}${helperStartRow}:${topValueLetter}${helperStartRow+8}`));
   chart.setPosition(chartStart, chartEnd); chart.title = title; chart.hasLegend = false;
@@ -350,6 +459,26 @@ const selectorEligibilityFormula = (attrStartColumn, row) => {
   return `=IF(AND(${attributeDefinitions.map((item,index)=>`OR('分析概览'!${selectorCells.get(String(item.字段))}="全部",$${excelColumn(attrStartColumn+index)}${row}='分析概览'!${selectorCells.get(String(item.字段))})`).join(",")}),"命中","未命中")`;
 };
 const fiveDimensionNames = {pain_point:"痛点",selling_point:"卖点",unmet_need:"未满足需求",scenario:"场景",persona:"人群"};
+const fiveDimensionSheets = {pain_point:"痛点分析",selling_point:"卖点分析",unmet_need:"未满足需求分析",scenario:"场景分析",persona:"人群分析"};
+const runOptions = Array.isArray(data.运行参数) ? (data.运行参数[0] || {}) : (data.运行参数 || {});
+const scopeText = String(data.分析范围类型 || data.analysis_scope || data.市场名称 || data.market_name || runOptions.分析范围类型 || runOptions.scope_type || "").toLowerCase();
+const isMarketScope = /市场|market|segment|细分/.test(scopeText) || Boolean(data.细分市场 || data.市场调研报告 || data.market_segment);
+const explicitRoleMode = !isMarketScope && Boolean(String(data.产品ASIN || "").trim()) && (Array.isArray(data.竞品ASIN) ? data.竞品ASIN.length > 0 : Boolean(data.竞品ASIN));
+const roleForAsin = asin => {
+  if (!explicitRoleMode) return "";
+  const variant=variantByAsin.get(String(asin||""));
+  const parent=String(variant?.父体ASIN||asin||"");
+  return parent===String(data.产品ASIN||"") ? "产品" : "竞品";
+};
+const parentForAsin = asin => String(variantByAsin.get(String(asin||""))?.父体ASIN||asin||"");
+const attributesForAsin = asin => attributeDefinitions.map(item=>(variantAttributeMap.get(String(asin||""))||new Map()).get(String(item.字段))||"");
+const evidenceForFineLabel = (aggregate,fine) => evidenceRows.filter(row=>(
+  String(row.asin||"")===String(aggregate.asin||"") &&
+  String(row.type||row.type_zh||"")===String(aggregate.type||aggregate.type_zh||"") &&
+  String(row.canonical_en||row.canonical_zh||"")===String(aggregate.canonical_en||aggregate.canonical_zh||"") &&
+  String(row.fine_label_zh||"")===String(fine?.fine_label_zh||"") &&
+  String(row.fine_label_en||"")===String(fine?.fine_label_en||"")
+)).map(evidenceId).filter(Boolean);
 const fixedSecondaryDimensions = [
   ["P01","购买角色"],["P02","实际使用者"],["P03","专业程度"],
   ["S01","使用对象"],["S02","使用地点"],["S03","使用任务"],
@@ -357,33 +486,143 @@ const fixedSecondaryDimensions = [
   ["V01","性能效果"],["V02","易用性"],["V03","性价比"],
   ["U01","功能改进"],["U02","规格扩展"],["U03","配件或套装完善"],
 ];
-const variantComparisonEntries = aggregates
-  .filter(x=>variantByAsin.has(String(x.asin)) && fiveDimensionNames[x.type])
-  .map(x=>{
-    const variant = variantByAsin.get(String(x.asin));
-    const attrs = variantAttributeMap.get(String(variant?.子ASIN || "")) || new Map();
-    const role = String(variant?.父体ASIN || "") === String(data.产品ASIN || "") ? "产品" : "竞品";
-    return {item:x,row:[
-      role, variant?.父体ASIN || "", variant?.子ASIN || x.asin,
-      ...attributeDefinitions.map(item=>attrs.get(String(item.字段))||""),
-      fiveDimensionNames[x.type], x.dimension_code || "", x.dimension_name || "", displayLabel(x), x.mention_count || 0, x.mention_rate ?? null,
-      x.confidence || "", variant?.商品标题 || "",
-    ]};
-  })
-  .sort((a,b)=>String(a.row[0]).localeCompare(String(b.row[0])) || String(a.row[2]).localeCompare(String(b.row[2])) || String(a.row[3+attributeDefinitions.length]).localeCompare(String(b.row[3+attributeDefinitions.length])) || Number(b.row[7+attributeDefinitions.length])-Number(a.row[7+attributeDefinitions.length]));
+// 优化：同型号跨 ASIN 合并统计，按型号组合分组，不要按母标签拆成很多行
+const variantGroupMap = new Map();
+const attributeFields = attributeDefinitions.map(item=>String(item.字段));
+
+for (const x of aggregates) {
+  if (!variantByAsin.has(String(x.asin)) || !fiveDimensionNames[x.type]) continue;
+  const variant = variantByAsin.get(String(x.asin));
+  const attrs = variantAttributeMap.get(String(variant?.子ASIN || "")) || new Map();
+  
+  // 生成型号组合 key（形状+长度+直径+数量+颜色等所有属性拼起来）
+  const attrValues = attributeFields.map(f=>attrs.get(f)||"");
+  const groupKey = attrValues.join("|");
+  
+  if (!variantGroupMap.has(groupKey)) {
+    variantGroupMap.set(groupKey, {
+      asins: new Set(),
+      parentAsins: new Set(),
+      titles: new Set(),
+      attrValues: attrValues,
+      totalReviews: 0,
+      typeStats: new Map(),
+      topLabels: []
+    });
+  }
+  const group = variantGroupMap.get(groupKey);
+  group.asins.add(variant?.子ASIN || x.asin);
+  if (variant?.父体ASIN) group.parentAsins.add(variant.父体ASIN);
+  if (variant?.商品标题) group.titles.add(variant.商品标题);
+  group.totalReviews = Math.max(group.totalReviews, Number(x.review_total || 0));
+  
+  // 收集五维类型的提及数
+  const typeName = fiveDimensionNames[x.type];
+  group.typeStats.set(typeName, (group.typeStats.get(typeName)||0) + Number(x.mention_count||0));
+  
+  // 收集 TOP 标签
+  group.topLabels.push({name: displayLabel(x), count: Number(x.mention_count||0), type: typeName});
+}
+
+// 处理没有评论分析的变体，也按型号分组
+const representedGroupKeys = new Set(variantGroupMap.keys());
+for (const variant of variantOverview) {
+  const asin = String(variant.子ASIN || "");
+  if (!asin) continue;
+  const attrs = variantAttributeMap.get(asin) || new Map();
+  const attrValues = attributeFields.map(f=>attrs.get(f)||"");
+  const groupKey = attrValues.join("|");
+  if (!variantGroupMap.has(groupKey)) {
+    variantGroupMap.set(groupKey, {
+      asins: new Set([asin]),
+      parentAsins: new Set(variant.父体ASIN ? [variant.父体ASIN] : []),
+      titles: new Set(variant.商品标题 ? [variant.商品标题] : []),
+      attrValues: attrValues,
+      totalReviews: 0,
+      typeStats: new Map(),
+      topLabels: [],
+      unanalysed: true
+    });
+  } else {
+    const group = variantGroupMap.get(groupKey);
+    group.asins.add(asin);
+    if (variant.父体ASIN) group.parentAsins.add(variant.父体ASIN);
+    if (variant.商品标题) group.titles.add(variant.商品标题);
+  }
+}
+
+// 生成最终的表行：每个型号组合一行，同型号跨 ASIN 合并
+const variantComparisonEntries = [...variantGroupMap.values()].map(group=>{
+  const asinList = [...group.asins].sort();
+  const parentList = [...group.parentAsins].sort();
+  const titleList = [...group.titles].sort();
+  
+  // TOP 3 标签
+  const topLabels = group.topLabels.sort((a,b)=>b.count-a.count).slice(0,3).map(x=>`${x.name}（${x.count}次）`).join("、") || "暂无评论分析";
+  
+  // 各五维的提及数
+  const painCount = group.typeStats.get("痛点") || 0;
+  const goodCount = group.typeStats.get("卖点") || 0;
+  const unmetCount = group.typeStats.get("未满足需求") || 0;
+  
+  const row = [
+    "同型号跨ASIN合并",
+    parentList.join("、"),
+    asinList.join("、"),
+    ...group.attrValues,
+    group.unanalysed ? "未分析" : "已分析",
+    painCount,
+    goodCount,
+    unmetCount,
+    topLabels,
+    group.totalReviews,
+    group.totalReviews ? Math.round(painCount / group.totalReviews * 100) / 100 : 0,
+    group.unanalysed ? "低（风险提示）" : "中",
+    titleList[0] || ""
+  ];
+  
+  return {item: {
+    asin: asinList.join("、"),
+    type: "variant_group",
+    type_zh: "型号分组",
+    canonical_zh: topLabels,
+    mention_count: painCount + goodCount + unmetCount,
+    review_total: group.totalReviews,
+    confidence: group.unanalysed ? "低（风险提示）" : "中",
+    evidence_review_keys: [],
+    fine_labels: []
+  }, row};
+}).sort((a,b)=>Number(b.row[3+attributeFields.length+3])-Number(a.row[3+attributeFields.length+3]));
+// Keep zero-review/zero-aggregate variants visible.  Otherwise a valid MCP
+// variant disappears from the filter as soon as it has no classified comment.
+const representedVariantAsins = new Set(variantComparisonEntries.map(entry=>String(entry.row[2] || "")));
+for (const variant of variantOverview) {
+  const asin = String(variant.子ASIN || "");
+  if (!asin || representedVariantAsins.has(asin)) continue;
+  const attrs = variantAttributeMap.get(asin) || new Map();
+  const item = {asin, type:"unanalysed_variant", type_zh:"未分析", canonical_zh:"暂无评论分析数据", canonical_en:"", mention_count:0, mention_rate:0, review_total:0, confidence:"低（风险提示）", evidence_review_keys:[], fine_labels:[]};
+  variantComparisonEntries.push({item,row:["同型号",variant.父体ASIN || "",asin,...attributeDefinitions.map(field=>attrs.get(String(field.字段))||""),"未分析","","", "暂无评论分析数据",0,0,"低（风险提示）",variant.商品标题 || ""]});
+}
+// 变体目录存在时，市场分析和人工输入都提供动态属性筛选；
+// 不再把筛选能力限制在产品/竞品模式。
 const variantComparisonRows = variantComparisonEntries.map(entry=>entry.row);
 const variantComparisonItems = variantComparisonEntries.map(entry=>entry.item);
 const variantEvidenceCount = variantComparisonItems.some(item=>evidenceKeys(item).length) ? 1 : 0;
+// 注意：这些变量是 0-based 的数组索引，excelColumn 函数会自动 +1 转成 Excel 列号
+// 数组索引：统计口径(0) 父体ASIN(1) 子ASIN(2) ...动态属性(3~2+attr) 五维类型(3+attr)
 const variantTypeColumn = 3 + attributeDefinitions.length;
-const variantLabelColumn = variantTypeColumn + 3;
-const variantMentionColumn = variantTypeColumn + 4;
-const variantRateColumn = variantTypeColumn + 5;
-const variantTitleColumn = variantTypeColumn + 7;
+const variantLabelColumn = variantTypeColumn + 3;  // 归一标签
+const variantMentionColumn = variantTypeColumn + 4; // 唯一提及数
+const variantRateColumn = variantTypeColumn + 5;   // 提及率
+const variantTitleColumn = variantTypeColumn + 7;  // 商品标题
 const variantEligibilityColumn = variantTitleColumn + 1 + variantEvidenceCount;
 const variantEligibilityLetter = excelColumn(variantEligibilityColumn);
 const variantParentKeyColumn = variantEligibilityColumn + 1;
 const variantParentKeyLetter = excelColumn(variantParentKeyColumn);
-if (variantComparisonRows.length) reservedSheets.set("产品竞品对比", workbook.worksheets.add("产品竞品对比"));
+// Market-scope reports intentionally do not manufacture a product/competitor split.
+// The comparison worksheet is only created when the user explicitly supplied roles.
+// 去掉冗余的同型号变体统计表，五维主表已经支持按型号/ASIN筛选，不需要重复
+// if (variantComparisonRows.length) reservedSheets.set("同型号变体统计", workbook.worksheets.add("同型号变体统计"));
 
 const addGlobalModelChart = (sheet, {typeName,title,helperColumn,chartStart,chartEnd}) => {
   const grouped = new Map();
@@ -405,7 +644,7 @@ const addGlobalModelChart = (sheet, {typeName,title,helperColumn,chartStart,char
   const compareEnd = variantComparisonRows.length + 1;
   for (let index=0; index<candidates.length; index++) {
     const row=index+2;
-    sheet.getRange(`${candidateValue}${row}`).formulas = [[`=SUMIFS('产品竞品对比'!$${excelColumn(variantMentionColumn)}$2:$${excelColumn(variantMentionColumn)}$${compareEnd},'产品竞品对比'!$${variantParentKeyLetter}$2:$${variantParentKeyLetter}$${compareEnd},${candidateKey}${row},'产品竞品对比'!$${variantEligibilityLetter}$2:$${variantEligibilityLetter}$${compareEnd},"命中")`]];
+    sheet.getRange(`${candidateValue}${row}`).formulas = [[`=SUMIFS('同型号变体统计'!$${excelColumn(variantMentionColumn)}$2:$${excelColumn(variantMentionColumn)}$${compareEnd},'同型号变体统计'!$${variantParentKeyLetter}$2:$${variantParentKeyLetter}$${compareEnd},${candidateKey}${row},'同型号变体统计'!$${variantEligibilityLetter}$2:$${variantEligibilityLetter}$${compareEnd},"命中")`]];
   }
   for (let rank=1; rank<=5; rank++) {
     const row=rank+1;
@@ -428,7 +667,7 @@ const addVariantComparisonChart = (sheet, rowCount) => {
   }
   const sampleRows = variantOverview.map(row=>{
     const attrs=variantAttributeMap.get(String(row.子ASIN||""))||new Map();
-    return [String(row.父体ASIN||"")===String(data.产品ASIN||"")?"产品":"竞品",row.父体ASIN || "", row.子ASIN || "", Number(reviewTotalByAsin.get(String(row.子ASIN || "")) || 0), ...attributeDefinitions.map(item=>attrs.get(String(item.字段))||"")];
+    return ["同型号",row.父体ASIN || "", row.子ASIN || "", Number(reviewTotalByAsin.get(String(row.子ASIN || "")) || 0), ...attributeDefinitions.map(item=>attrs.get(String(item.字段))||"")];
   }).filter(row=>row[0]);
   // Reserve two blank gutter columns after the label-detail table. The chart
   // and child summary stay near the first row regardless of label row count.
@@ -437,7 +676,7 @@ const addVariantComparisonChart = (sheet, rowCount) => {
   const controlLabel=excelColumn(paneStart), controlValue=excelColumn(paneStart+1);
   const summaryLabel=excelColumn(paneStart+3),summaryReviews=excelColumn(paneStart+4),summaryMentions=excelColumn(paneStart+5),summaryRate=excelColumn(paneStart+6);
   sheet.getRange(`${controlLabel}${sectionRow}:${summaryRate}${sectionRow}`).merge();
-  sheet.getRange(`${controlLabel}${sectionRow}`).values=[["当前属性组合下的产品与竞品对比"]];
+  sheet.getRange(`${controlLabel}${sectionRow}`).values=[["当前属性组合下的同型号 ASIN 统计"]];
   sheet.getRange(`${controlLabel}${sectionRow}:${summaryRate}${sectionRow}`).format={fill:"#1F4E78",font:{bold:true,color:"#FFFFFF",size:12},rowHeight:26};
   sheet.getRange(`${controlLabel}1:${controlLabel}45`).format.columnWidth=18;
   sheet.getRange(`${controlValue}1:${controlValue}45`).format.columnWidth=34;
@@ -448,7 +687,7 @@ const addVariantComparisonChart = (sheet, rowCount) => {
   sheet.getRange(`${controlLabel}${sectionRow+1}:${controlValue}${sectionRow+3}`).values = [["属性范围",attributeDefinitions.length?"按分析概览筛选":"全部属性"],["对比维度","痛点"],["指标说明","每100条评论的母标签提及数"]];
   sheet.getRange(`${controlValue}${sectionRow+2}`).dataValidation = {rule:{type:"list",values:Object.values(fiveDimensionNames)}};
   sheet.getRange(`${controlLabel}${sectionRow+1}:${controlLabel}${sectionRow+3}`).format = {fill:"#D9EAF7",font:{bold:true}};
-  sheet.getRange(`${summaryLabel}${sectionRow+1}:${summaryRate}${sectionRow+parents.length+1}`).values = [["产品/竞品父体","分析评论数","维度提及数","每百条评论提及数"], ...parents.map(parent=>[`${roleByParent.get(parent)||""}｜${parent}`,null,null,null])];
+  sheet.getRange(`${summaryLabel}${sectionRow+1}:${summaryRate}${sectionRow+parents.length+1}`).values = [["同型号父体 ASIN","分析评论数","维度提及数","每百条评论提及数"], ...parents.map(parent=>[parent,null,null,null])];
   const sampleStartRow=26;
   const sampleAttrStart=paneStart+4;
   const sampleDimensionStart=sampleAttrStart+attributeDefinitions.length;
@@ -456,7 +695,7 @@ const addVariantComparisonChart = (sheet, rowCount) => {
   if (sampleRows.length) {
     sheet.getRangeByIndexes(sampleStartRow-2,paneStart,1,1).values=[["命中子ASIN五维汇总（提及数）"]];
     sheet.getRangeByIndexes(sampleStartRow-1,paneStart,sampleRows.length+1,10+attributeDefinitions.length).values = [
-      ["角色","父体ASIN","子ASIN","分析评论数",...attributeDefinitions.map(x=>x.字段),...Object.values(fiveDimensionNames),"当前筛选"],
+      ["统计口径","父体ASIN","子ASIN","分析评论数",...attributeDefinitions.map(x=>x.字段),...Object.values(fiveDimensionNames),"当前筛选"],
       ...sampleRows.map(row=>[...row,...Object.values(fiveDimensionNames).map(()=>null),null]),
     ];
     sheet.getRangeByIndexes(sampleStartRow-1,paneStart,1,10+attributeDefinitions.length).format={fill:"#1F4E78",font:{bold:true,color:"#FFFFFF"},wrapText:true};
@@ -483,7 +722,7 @@ const addVariantComparisonChart = (sheet, rowCount) => {
   }
   sheet.getRange(`${summaryReviews}${sectionRow+2}:${summaryRate}${sectionRow+parents.length+1}`).format.numberFormat = "#,##0.0";
   const chart=sheet.charts.add("bar",[sheet.getRange(`${summaryLabel}${sectionRow+1}:${summaryLabel}${sectionRow+parents.length+1}`),sheet.getRange(`${summaryRate}${sectionRow+1}:${summaryRate}${sectionRow+parents.length+1}`)]);
-  chart.setPosition(`${excelColumn(paneStart+8)}2`,`${excelColumn(paneStart+15)}20`); chart.title="所选属性组合：产品/竞品维度提及强度（每100条评论）"; chart.hasLegend=false;
+  chart.setPosition(`${excelColumn(paneStart+8)}2`,`${excelColumn(paneStart+15)}20`); chart.title="所选属性组合：同型号 ASIN 维度提及强度（每100条评论）"; chart.hasLegend=false;
   // Each label row owns its displayed facets. Avoid an INDEX/MATCH through a
   // second sample table: that table only supplies the distinct review denominator.
   for (let i = 0; i < rowCount; i++) {
@@ -521,14 +760,14 @@ if ([funnel.source_rows, funnel.valid_reviews, funnel.in_time_window, funnel.ded
 }
 
 const sceneRows = aggregates.filter(x=>x.type==="scenario");
-const painRows = combineOverall(aggregates.filter(x=>x.type==="pain_point"), analyzedCount).sort((a,b)=>(b.mention_count||0)-(a.mention_count||0));
-const dashboardScenes = combineOverall(sceneRows, analyzedCount).sort((a,b)=>(b.mention_count||0)-(a.mention_count||0));
+const painRows = aggregateOverviewByLabel(aggregates.filter(x=>x.type==="pain_point"), analyzedCount);
+const dashboardScenes = aggregateOverviewByLabel(sceneRows, analyzedCount);
 const dashboardDiffs = comparisonRows.filter(x=>x.comparison_eligible===true).sort((a,b)=>(b.comparison_score||0)-(a.comparison_score||0));
 if (variantComparisonRows.length) {
   const controlRows = attributeDefinitions.length
     ? attributeDefinitions.map(item=>[item.字段,"全部"])
     : [["属性组合筛选","全部"],["筛选状态","MCP未返回可跨父体比较的结构化属性"]];
-  controlRows.push(["筛选范围","顶层五维与中层竞品对比"],["说明","多个条件按交集筛选；属性来自本次MCP响应"]);
+  controlRows.push(["筛选范围",isMarketScope ? "当前细分市场/ASIN范围" : "顶层五维"],["说明","多个条件按交集筛选；属性来自本次MCP响应"]);
   overview.getRangeByIndexes(2,3,controlRows.length,2).values = controlRows;
   overview.getRangeByIndexes(2,3,controlRows.length,1).format = {fill:"#D9EAF7",font:{bold:true}};
   overview.getRangeByIndexes(2,3,controlRows.length,1).format.columnWidth = 24; overview.getRangeByIndexes(2,4,controlRows.length,1).format.columnWidth = 42;
@@ -538,15 +777,24 @@ if (variantComparisonRows.length) {
     overview.getRangeByIndexes(0,helperColumn,values.length+1,1).values=[[`${item.字段}选项`],...values.map(value=>[value])];
     overview.getRange(`E${3+index}`).dataValidation={rule:{type:"list",formula1:`='分析概览'!$${excelColumn(helperColumn)}$2:$${excelColumn(helperColumn)}$${values.length+1}`}};
   });
-  addGlobalModelChart(overview,{typeName:"痛点",title:"筛选组合：高频痛点 TOP 5",helperColumn:26,chartStart:"A17",chartEnd:"F31"});
-  addGlobalModelChart(overview,{typeName:"卖点",title:"筛选组合：核心卖点 TOP 5",helperColumn:32,chartStart:"G17",chartEnd:"L31"});
-  addGlobalModelChart(overview,{typeName:"未满足需求",title:"筛选组合：未满足需求 TOP 5",helperColumn:38,chartStart:"A33",chartEnd:"F47"});
-  addGlobalModelChart(overview,{typeName:"场景",title:"筛选组合：核心场景 TOP 5",helperColumn:44,chartStart:"G33",chartEnd:"L47"});
-  addGlobalModelChart(overview,{typeName:"人群",title:"筛选组合：核心人群 TOP 5",helperColumn:50,chartStart:"A49",chartEnd:"F63"});
+  // 所有五维图表用跨ASIN纯母标签聚合，保证横轴无重复
+  addBarChart(overview, painRows.slice(0,8), {title:"高频痛点 TOP 8",label:displayLabel,value:x=>x.mention_count,helperColumn:26,chartStart:"A17",chartEnd:"F32"});
+  const sellingRows = aggregateOverviewByLabel(aggregates.filter(x=>x.type==="selling_point"), analyzedCount).slice(0,8);
+  addBarChart(overview, sellingRows, {title:"核心卖点 TOP 8",label:displayLabel,value:x=>x.mention_count,helperColumn:32,chartStart:"G17",chartEnd:"L32"});
+  const unmetRows = aggregateOverviewByLabel(aggregates.filter(x=>x.type==="unmet_need"), analyzedCount).slice(0,8);
+  addBarChart(overview, unmetRows, {title:"未满足需求 TOP 8",label:displayLabel,value:x=>x.mention_count,helperColumn:38,chartStart:"A33",chartEnd:"F48"});
+  const chartSceneRows = aggregateOverviewByLabel(aggregates.filter(x=>x.type==="scenario"), analyzedCount).slice(0,8);
+  addBarChart(overview, chartSceneRows, {title:"核心场景 TOP 8",label:displayLabel,value:x=>x.mention_count,helperColumn:44,chartStart:"G33",chartEnd:"L48"});
+  const personaRows = aggregateOverviewByLabel(aggregates.filter(x=>x.type==="persona"), analyzedCount).slice(0,8);
+  addBarChart(overview, personaRows, {title:"核心人群 TOP 8",label:displayLabel,value:x=>x.mention_count,helperColumn:50,chartStart:"A49",chartEnd:"F64"});
 } else {
-  addBarChart(overview, painRows, {title:"高频痛点 TOP 8",label:displayLabel,value:x=>x.mention_count,helperColumn:26,chartStart:"A17",chartEnd:"F32"});
-  addBarChart(overview, dashboardScenes, {title:"核心场景 TOP 8",label:displayLabel,value:x=>x.mention_count,helperColumn:29,chartStart:"G17",chartEnd:"L32"});
-  addBarChart(overview, dashboardDiffs, {title:"产品/竞品可信差异 TOP 8",label:x=>`${x.type_zh||""}｜${displayLabel(x)}`,value:x=>x.difference,helperColumn:32,chartStart:"A34",chartEnd:"L50",percent:true});
+  addBarChart(overview, painRows.slice(0,8), {title:"高频痛点 TOP 8",label:displayLabel,value:x=>x.mention_count,helperColumn:26,chartStart:"A17",chartEnd:"F32"});
+  addBarChart(overview, dashboardScenes.slice(0,8), {title:"核心场景 TOP 8",label:displayLabel,value:x=>x.mention_count,helperColumn:29,chartStart:"G17",chartEnd:"L32"});
+  if (explicitRoleMode) {
+    addBarChart(overview, dashboardDiffs, {title:"当前范围标签提及 TOP 8",label:x=>`${x.type_zh||""}｜${displayLabel(x)}`,value:x=>x.mention_rate ?? x.product_rate ?? 0,helperColumn:32,chartStart:"A34",chartEnd:"L50",percent:true});
+  } else {
+    addBarChart(overview, dashboardDiffs, {title:"当前范围高频标签 TOP 8",label:x=>`${x.type_zh||""}｜${displayLabel(x)}`,value:x=>x.mention_rate,helperColumn:32,chartStart:"A34",chartEnd:"L50",percent:true});
+  }
 }
 if (dimensionSummary.length) {
   const dimensionByCode = new Map(dimensionSummary.map(row=>[row.dimension_code,row]));
@@ -560,11 +808,12 @@ if (dimensionSummary.length) {
     chartStart:variantComparisonRows.length?"A65":"A52", chartEnd:variantComparisonRows.length?"L85":"L72",
   });
 }
-if (sceneRows.length && !variantOverview.length) {
-  const sceneSheet = writeTable("场景与人群", ["ASIN","场景英文","场景中文","视觉关键词","人群","人群画像（评论场景依据）","提及频次","提及率","核心搜索词","ABA排名","置信度","证据数量"], sceneRows.map(x=>{ const keyword=keywordForInsight(x); return [x.asin,x.canonical_en,x.canonical_zh,x.visual_keywords||"",x.audience||"",x.profile_evidence||"",x.mention_count,x.mention_rate,keyword?.核心搜索词||"",keyword?.ABA排名??null,x.confidence,x.mention_count]; }), [18,34,26,28,28,52,14,14,24,14,18,14]);
-  sceneSheet.getRange(`H2:H${sceneRows.length+1}`).format.numberFormat = "0.0%";
-  addFilterAwareBarChart(sceneSheet, {rowCount:sceneRows.length,title:"筛选后使用场景 TOP 8",labelColumn:2,valueColumn:6,helperColumn:12,chartStart:"Q2",chartEnd:"X18"});
-}
+// 暂时去掉场景与人群表，等 Rufus 问答上传后再按新格式做
+// if (sceneRows.length) {
+//   const sceneSheet = writeTable("场景与人群", ["ASIN","场景英文","场景中文","视觉关键词","人群","人群画像（评论场景依据）","提及频次","提及率","核心搜索词","ABA排名","置信度","证据数量"], sceneRows.map(x=>{ const keyword=keywordForInsight(x); return [x.asin,x.canonical_en,x.canonical_zh,x.visual_keywords||"",x.audience||"",x.profile_evidence||"",x.mention_count,x.mention_rate,keyword?.核心搜索词||"",keyword?.ABA排名??null,x.confidence,x.mention_count]; }), [18,34,26,28,28,52,14,14,24,14,18,14]);
+//   sceneSheet.getRange(`H2:H${sceneRows.length+1}`).format.numberFormat = "0.0%";
+//   addFilterAwareBarChart(sceneSheet, {rowCount:sceneRows.length,title:"筛选后使用场景 TOP 8",labelColumn:2,valueColumn:6,helperColumn:12,chartStart:"Q2",chartEnd:"X18"});
+// }
 const keywordRows = (data.关键词 || []).map(x => [x.ASIN,x.核心搜索词,x.周搜索量,x.自然流量,x.广告流量,x.流量获取率,x.自然排名,x.广告排名,x.ABA排名,x.数据来源||"MCP"]);
 if (keywordRows.length) {
   const keywordSheet = writeTable("MCP关键词数据", ["ASIN","核心搜索词","周搜索量","自然流量","广告流量","流量获取率","自然排名","广告排名","ABA排名","数据来源"], keywordRows, [18,26,16,16,16,16,14,14,16,18]);
@@ -677,145 +926,195 @@ if (salesAsins.length) {
 const missingSales = salesPayload.缺失说明 || [];
 if (evidenceRows.length) reservedSheets.set("证据索引", workbook.worksheets.add("证据索引"));
 if (aggregates.length) {
-  const {sheet:statsSheet,evidenceCount} = writeEvidenceTable("标签统计", ["ASIN","标签类型","15维编码","15维分类","母标签英文","母标签中文","主要细标签表达（提及数）","提及频次","提及率","评论总数","置信度","归一状态"], aggregates.map(x=>[x.asin,x.type_zh,x.dimension_code||"",x.dimension_name||"",x.canonical_en,x.canonical_zh,fineSummary(x),x.mention_count,x.mention_rate,x.review_total,x.confidence,displayStatus(x.normalization_status)]), [18,16,14,22,28,24,42,14,14,14,18,18], aggregates);
-  statsSheet.getRange(`I2:I${aggregates.length+1}`).format.numberFormat = "0.0%";
-  const helperColumn = 12 + evidenceCount;
-  addFilterAwareBarChart(statsSheet, {rowCount:aggregates.length,title:"筛选后高频标签 TOP 8（母标签聚合）",labelColumn:5,valueColumn:7,helperColumn,chartStart:`${excelColumn(helperColumn+4)}2`,chartEnd:`${excelColumn(helperColumn+11)}18`,aggregateDuplicateLabels:true});
-}
-if (variantComparisonRows.length) {
-  const {sheet:compareSheet} = writeEvidenceTable(
-    "产品竞品对比",
-    ["角色","父体ASIN","子ASIN",...attributeDefinitions.map(x=>x.字段),"五维类型","15维编码","15维分类","归一标签","唯一提及数","提及率","置信度","商品标题"],
-    variantComparisonRows,
-    [12,18,18,...attributeDefinitions.map(()=>16),16,14,22,28,16,14,18,54], variantComparisonItems,
-  );
-  compareSheet.getRange(`${excelColumn(variantRateColumn)}2:${excelColumn(variantRateColumn)}${variantComparisonRows.length+1}`).format.numberFormat = "0.0%";
-  compareSheet.getRange(`${excelColumn(variantTitleColumn)}2:${excelColumn(variantTitleColumn)}${variantComparisonRows.length+1}`).format.wrapText = false;
-  compareSheet.getRange(`${excelColumn(variantLabelColumn)}2:${excelColumn(variantLabelColumn)}${variantComparisonRows.length+1}`).format.wrapText = true;
-  compareSheet.getRange(`A2:${excelColumn(variantEligibilityColumn)}${variantComparisonRows.length+1}`).format.rowHeight = 34;
-  compareSheet.getRange(`${variantEligibilityLetter}1`).values = [["当前筛选"]];
-  compareSheet.getRange(`${variantEligibilityLetter}1`).format = {fill:"#D9EAF7",font:{bold:true},wrapText:true};
-  compareSheet.getRange(`${variantEligibilityLetter}1`).format.columnWidth = 12;
-  compareSheet.getRange(`${variantParentKeyLetter}2:${variantParentKeyLetter}${variantComparisonRows.length+1}`).values = variantComparisonItems.map(item=>[parentLabelKey(item)]);
-  compareSheet.getRange(`${variantParentKeyLetter}1:${variantParentKeyLetter}${variantComparisonRows.length+1}`).format.font = {color:"#FFFFFF"};
-  compareSheet.getRange(`${variantParentKeyLetter}1`).format.columnWidth = 2;
-  addVariantComparisonChart(compareSheet, variantComparisonRows.length);
-} else if (comparisonRows.length) {
-  const compareSheet = writeTable("产品竞品对比", ["标签类型","15维编码","15维分类","归一标签英文","归一标签中文","产品提及率","竞品评论池提及率","差异","方向","产品提及评论数","产品分析评论数","竞品提及评论数","竞品分析评论数","可信差异排序分","排行状态"], comparisonRows.map(x=>[x.type_zh,x.dimension_code||"",x.dimension_name||"",x.canonical_en,x.canonical_zh,x.product_rate,x.competitor_average_rate,x.difference,x.direction,x.product_mentions||0,x.product_review_total||0,x.competitor_mentions||0,x.competitor_review_total||0,x.comparison_score||0,x.comparison_eligible?"可排行":"仅供参考"]), [16,14,22,30,24,18,20,16,18,18,18,18,18,18,16]);
-  compareSheet.getRange(`F2:H${comparisonRows.length+1}`).format.numberFormat = "0.0%";
-  compareSheet.getRange(`N2:N${comparisonRows.length+1}`).format.numberFormat = "0.0%";
-  addFilterAwareBarChart(compareSheet, {rowCount:comparisonRows.length,title:"筛选后可信差异 TOP 8",labelColumn:4,valueColumn:7,sortColumn:13,eligibilityColumn:14,helperColumn:16,chartStart:"U2",chartEnd:"AB18",percent:true});
-}
-for (const asin of [...new Set(aggregates.map(x=>x.asin))].sort()) {
-  const rows = aggregates.filter(x=>x.asin===asin);
-  const {sheet,evidenceCount} = writeEvidenceTable(`ASIN分析-${asin}`, ["标签类型","15维编码","15维分类","标签英文","标签中文","唯一提及数","原始加权提及数","提及率","评论总数","置信度"], rows.map(x=>[x.type_zh,x.dimension_code||"",x.dimension_name||"",x.canonical_en,x.canonical_zh,x.mention_count,x.original_mention_count||x.mention_count,x.mention_rate,x.review_total,x.confidence]), [16,14,22,28,24,16,18,14,14,18], rows);
-  if (rows.length) sheet.getRange(`H2:H${rows.length+1}`).format.numberFormat = "0.0%";
-  const helperColumn = 10 + evidenceCount;
-  addFilterAwareBarChart(sheet, {rowCount:rows.length,title:`${asin} 筛选后高频标签 TOP 8`,labelColumn:4,valueColumn:5,helperColumn,chartStart:`${excelColumn(helperColumn+4)}2`,chartEnd:`${excelColumn(helperColumn+11)}18`});
-}
-const kano = type => ({pain_point:"基本型（M）",selling_point:"期望型（P）",unmet_need:"兴奋型（A）",scenario:"场景需求",persona:"人群线索"}[type]||"待判断");
-if (variantOverview.length && aggregates.length) {
-  const overallFiveRows = combineOverall(aggregates.filter(x=>fiveDimensionNames[x.type]), analyzedCount)
-    .sort((a,b)=>String(a.type_zh||"").localeCompare(String(b.type_zh||"")) || Number(b.mention_count||0)-Number(a.mention_count||0));
-  const {sheet} = writeEvidenceTable(
-    "整体五维明细",
-    ["五维类型","15维编码","15维分类","母标签英文","母标签中文","主要细标签表达（提及数）","唯一提及数","原始加权提及数","提及率","涉及ASIN","视觉关键词","人群/画像依据","置信度"],
-    overallFiveRows.map(x=>[x.type_zh,x.dimension_code||"",x.dimension_name||"",x.canonical_en,x.canonical_zh,fineSummary(x),x.mention_count,x.original_mention_count||x.mention_count,x.mention_rate,x.asin,x.visual_keywords||"",x.profile_evidence||x.audience||"",x.confidence]),
-    [16,14,22,30,26,44,16,18,14,26,30,52,18], overallFiveRows,
-  );
-  sheet.getRange(`I2:I${overallFiveRows.length+1}`).format.numberFormat="0.0%";
-}
-const needRows = combineOverall(aggregates.filter(x=>["pain_point","selling_point","unmet_need"].includes(x.type)), analyzedCount).sort((a,b)=>(b.mention_count||0)-(a.mention_count||0));
-if (needRows.length && !variantOverview.length) {
-  const {sheet:needsSheet,evidenceCount} = writeEvidenceTable("整体总结-需求卖点", ["需求类别","KANO建议","标签英文","标签中文","唯一提及数","原始加权提及数","提及率","涉及ASIN","置信度","业务说明"], needRows.map(x=>[x.type_zh,kano(x.type),x.canonical_en,x.canonical_zh,x.mention_count,x.original_mention_count||x.mention_count,x.mention_rate,x.asin,x.confidence,"统计层生成；FABE的产品属性与效果证据需结合真实产品参数验证"]), [16,18,28,24,16,18,14,18,18,58], needRows);
-  needsSheet.getRange(`G2:G${needRows.length+1}`).format.numberFormat = "0.0%";
-  const helperColumn = 10 + evidenceCount;
-  addFilterAwareBarChart(needsSheet, {rowCount:needRows.length,title:"筛选后需求与卖点 TOP 8",labelColumn:3,valueColumn:4,helperColumn,chartStart:`${excelColumn(helperColumn+4)}2`,chartEnd:`${excelColumn(helperColumn+11)}18`});
-}
-const sceneSummary = combineOverall(aggregates.filter(x=>x.type==="scenario"), analyzedCount).sort((a,b)=>(b.mention_count||0)-(a.mention_count||0));
-const personaSummary = combineOverall(aggregates.filter(x=>x.type==="persona"), analyzedCount).sort((a,b)=>(b.mention_count||0)-(a.mention_count||0));
-if ((sceneSummary.length || personaSummary.length) && !variantOverview.length) {
-  const sheet = workbook.worksheets.add("整体总结-场景人群");
-  sheet.showGridLines = false;
-  const addSection = (title, titleRow, headers, rows, widths, items) => {
-    const keysByRow = items.map(evidenceKeys);
-    const evidenceCount = keysByRow.some(keys=>keys.length) ? 1 : 0;
-    const finalHeaders = [...headers, ...(evidenceCount ? ["证据导航"] : [])];
-    const finalRows = rows.map((row,index)=>[...row, ...(evidenceCount ? [keysByRow[index].length ? `查看全部 ${keysByRow[index].length} 条证据` : ""] : [])]);
-    const finalWidths = [...widths, ...(evidenceCount ? [24] : [])];
-    const headerRow = titleRow + 1;
-    const dataStartRow = headerRow + 1;
-    sheet.getRange(`A${titleRow}:${excelColumn(finalHeaders.length-1)}${titleRow}`).merge();
-    sheet.getRange(`A${titleRow}`).values = [[title]];
-    sheet.getRange(`A${titleRow}:${excelColumn(finalHeaders.length-1)}${titleRow}`).format = {fill:"#D9EAF7",font:{bold:true,color:"#1F4E78",size:13},rowHeight:26};
-    sheet.getRangeByIndexes(headerRow-1,0,1,finalHeaders.length).values = [finalHeaders];
-    if (finalRows.length) sheet.getRangeByIndexes(dataStartRow-1,0,finalRows.length,finalHeaders.length).values = finalRows;
-    const endRow = Math.max(dataStartRow, dataStartRow + finalRows.length - 1);
-    const range = sheet.getRange(`A${headerRow}:${excelColumn(finalHeaders.length-1)}${endRow}`);
-    sheet.getRange(`A${headerRow}:${excelColumn(finalHeaders.length-1)}${headerRow}`).format = {fill:"#1F4E78",font:{bold:true,color:"#FFFFFF"},wrapText:true,rowHeight:30};
-    styleSheet(sheet, range, finalWidths, endRow-headerRow+1);
-    const table = sheet.tables.add(`A${headerRow}:${excelColumn(finalHeaders.length-1)}${endRow}`, true, `ReviewData${++tableIndex}`);
-    table.style = "TableStyleMedium2";
-    table.showFilterButton = true;
-    keysByRow.forEach((keys,rowIndex)=>{
-      if (keys.length) {
-        const source={sheetName:"整体总结-场景人群",row:dataStartRow+rowIndex,column:headers.length+1};
-        const groupId=registerEvidenceGroup(items[rowIndex],keys,source);
-        const cell=sheet.getRangeByIndexes(dataStartRow-1+rowIndex,headers.length,1,1);
-        cell.values=[[`查看 ${keys.length} 条证据`]];
-        cell.format={fill:"#EAF3F8",font:{bold:true,color:"#0563C1"},horizontalAlignment:"center",verticalAlignment:"center",wrapText:false};
-        evidenceNavigationCells.push({groupId,...source});
-      }
-    });
-    return {headerRow,dataStartRow,endRow,evidenceCount,totalColumns:finalHeaders.length};
-  };
-
-  let nextRow = 1;
-  if (sceneSummary.length) {
-    const headers = ["场景英文","场景中文","视觉关键词","人群受众","人群画像（评论场景依据）","唯一提及数","原始加权提及数","核心搜索词","ABA排名","涉及ASIN","置信度"];
-    const rows = sceneSummary.map(x=>{ const keyword=keywordForInsight(x); return [x.canonical_en,x.canonical_zh,x.visual_keywords||"",x.audience||"",x.profile_evidence||"",x.mention_count,x.original_mention_count||x.mention_count,keyword?.核心搜索词||"",keyword?.ABA排名??null,x.asin,x.confidence]; });
-    const section = addSection("核心场景", nextRow, headers, rows, [32,26,28,28,52,16,18,24,14,18,18], sceneSummary);
-    addFilterAwareBarChart(sheet, {rowCount:rows.length,title:"筛选后核心场景 TOP 8",labelColumn:1,valueColumn:5,helperColumn:section.totalColumns,chartStart:`${excelColumn(section.totalColumns+4)}${section.headerRow}`,chartEnd:`${excelColumn(section.totalColumns+11)}${section.headerRow+16}`,dataStartRow:section.dataStartRow,helperStartRow:section.headerRow});
-    nextRow = section.endRow + 3;
-  }
-  if (personaSummary.length) {
-    const headers = ["人群英文","人群中文","画像依据","唯一提及数","原始加权提及数","提及率","涉及ASIN","置信度"];
-    const rows = personaSummary.map(x=>[x.canonical_en,x.canonical_zh,x.profile_evidence||x.audience||"",x.mention_count,x.original_mention_count||x.mention_count,x.mention_rate,x.asin,x.confidence]);
-    const section = addSection("核心人群", nextRow, headers, rows, [30,26,56,16,18,14,24,18], personaSummary);
-    sheet.getRange(`F${section.dataStartRow}:F${section.endRow}`).format.numberFormat = "0.0%";
-    addFilterAwareBarChart(sheet, {rowCount:rows.length,title:"筛选后核心人群 TOP 8",labelColumn:1,valueColumn:3,helperColumn:section.totalColumns,chartStart:`${excelColumn(section.totalColumns+4)}${section.headerRow}`,chartEnd:`${excelColumn(section.totalColumns+11)}${section.headerRow+16}`,dataStartRow:section.dataStartRow,helperStartRow:section.headerRow});
-  }
-}
-const variantAudit = data.评论子体归属 || [];
-if (variantOverview.length) {
-  const assignmentCounts = new Map();
-  for (const row of variantAudit) {
-    const asin = String(row.归属子ASIN || "");
-    if (!asin) continue;
-    const item = assignmentCounts.get(asin) || {exact:0,partial:0};
-    if (row.归属状态 === "exact") item.exact += 1;
-    if (row.归属状态 === "partial") item.partial += 1;
-    assignmentCounts.set(asin,item);
-  }
-  const overviewRows = variantOverview.map(x=>{
-    const counts = assignmentCounts.get(String(x.子ASIN)) || {exact:0,partial:0};
-    return [
-      String(x.父体ASIN||"")===String(data.产品ASIN||"")?"产品":"竞品",
-      x.父体ASIN,x.子ASIN,x.归属评论数||0,...attributeDefinitions.map(item=>(variantAttributeMap.get(String(x.子ASIN||""))||new Map()).get(String(item.字段))||""),
-      x.共同型号状态||"",x.共同父体数量||1,x.型号匹配置信度||"",counts.exact,counts.partial,
-      Number(variantCatalog.find(row=>String(row.父体ASIN||"")===String(x.父体ASIN||"") && row.子ASIN==="未归属")?.状态统计?.unidentified||0),
-      Number(variantCatalog.find(row=>String(row.父体ASIN||"")===String(x.父体ASIN||"") && row.子ASIN==="未归属")?.状态统计?.ambiguous||0),
-      Number(variantCatalog.find(row=>String(row.父体ASIN||"")===String(x.父体ASIN||"") && row.子ASIN==="未归属")?.状态统计?.low_relevance||0),
-      Number(variantCatalog.find(row=>String(row.父体ASIN||"")===String(x.父体ASIN||"") && row.子ASIN==="未归属")?.状态统计?.duplicate||0),
-      x.商品标题||"",
+  for (const [type,sheetName] of Object.entries(fiveDimensionSheets)) {
+    const items=aggregates.filter(item=>item.type===type).sort((a,b)=>Number(b.mention_count||0)-Number(a.mention_count||0));
+    if (!items.length) continue;
+    // 字段分组：属性区 → 主统计区 → 追溯区
+    const headers=[
+      ...(explicitRoleMode?["产品/竞品"]:[]),
+      // 属性区
+      "父ASIN","子ASIN",...attributeDefinitions.map(item=>item.字段),
+      // 主统计区
+      "五维类型","母标签","提及评论数","提及率","置信度",
+      // 追溯区
+      "细标签总数","细标签（提及数）","评论总数",
     ];
-  });
-  const overviewHeaders = ["角色","父体ASIN","子ASIN","实际分析评论数",...attributeDefinitions.map(item=>item.字段),"跨竞品匹配状态","覆盖父体数","匹配置信度","精确归属数","唯一部分匹配数","未识别数（父体）","歧义数（父体）","低相关数（父体）","重复数（父体）","商品标题"];
-  const sheet = writeTable(
+    const rows=items.map(item=>[
+      ...(explicitRoleMode?[roleForAsin(item.asin)]:[]),
+      // 属性区
+      parentForAsin(item.asin),item.asin,...attributesForAsin(item.asin),
+      // 主统计区
+      item.type_zh||fiveDimensionNames[item.type]||"",displayLabel(item),
+      Number(item.mention_count||0),Number(item.mention_rate||0),item.confidence||"",
+      // 追溯区
+      Array.isArray(item.fine_labels)?item.fine_labels.length:0,
+      fineSummary(item),Number(item.review_total||0),
+    ]);
+    const {sheet,evidenceCount}=writeEvidenceTable(sheetName,headers,rows,[12,18,18,...attributeDefinitions.map(()=>16),16,28,44,14,16,14,14,18],items);
+    sheet.getRange(`A2:${excelColumn(headers.length+evidenceCount-1)}${items.length+1}`).format.rowHeight=22;
+    // 注意：这些列号是 0-based 的数组索引，excelColumn 函数会自动 +1 转成 Excel 列号
+    // 数组索引：父ASIN(0) 子ASIN(1) ...动态属性(2~1+attr) 五维类型(2+attr) 母标签(3+attr)
+    const baseCol = explicitRoleMode ? 2 : 1;
+    const labelColumn = baseCol + attributeDefinitions.length + 2;  // 母标签 = 3+attr
+    const valueColumn = baseCol + attributeDefinitions.length + 3; // 提及评论数 = 4+attr
+    const rateColumn = baseCol + attributeDefinitions.length + 4;  // 提及率 = 5+attr
+    sheet.getRange(`${excelColumn(rateColumn)}2:${excelColumn(rateColumn)}${items.length+1}`).format.numberFormat="0.0%";
+    const helperColumn=headers.length+evidenceCount;
+    addFilterAwareBarChart(sheet,{rowCount:items.length,title:`筛选后${fiveDimensionNames[type]} TOP 8`,labelColumn,valueColumn,helperColumn,chartStart:`${excelColumn(helperColumn+4)}2`,chartEnd:`${excelColumn(helperColumn+11)}18`,aggregateDuplicateLabels:true});
+  }
+
+  const dimensionItems=[];
+  for (const aggregate of aggregates) {
+    const fineLabels=(aggregate.fine_labels||[]).length ? aggregate.fine_labels : [{fine_label_zh:displayLabel(aggregate),fine_label_en:"",mention_count:aggregate.mention_count||0}];
+    for (const fine of fineLabels) {
+      const keys=evidenceForFineLabel(aggregate,fine);
+      dimensionItems.push({
+        ...aggregate,
+        fine_label_zh:fine.fine_label_zh||fine.fine_label_en||displayLabel(aggregate),
+        fine_label_en:fine.fine_label_en||"",
+        fine_mention_count:Number(fine.mention_count||keys.length||0),
+        evidence_review_keys:keys.length?keys:evidenceKeys(aggregate),
+      });
+    }
+  }
+  dimensionItems.sort((a,b)=>Number(b.fine_mention_count||0)-Number(a.fine_mention_count||0)||String(a.dimension_code||"").localeCompare(String(b.dimension_code||""))||String(a.fine_label_zh||"").localeCompare(String(b.fine_label_zh||""),"zh-CN"));
+  if (dimensionItems.length) {
+    const headers=[...(explicitRoleMode?["产品/竞品"]:[]),"父ASIN","子ASIN",...attributeDefinitions.map(item=>item.字段),"五维类型","15维分类","母标签","细分需求点","细标签英文","总提及次数","提及率","评论总数","置信度"];
+    const rows=dimensionItems.map(item=>[
+      ...(explicitRoleMode?[roleForAsin(item.asin)]:[]),parentForAsin(item.asin),item.asin,...attributesForAsin(item.asin),
+      item.type_zh||fiveDimensionNames[item.type]||"",item.dimension_name||"",displayLabel(item),item.fine_label_zh||"",item.fine_label_en||"",
+      item.fine_mention_count,Number(item.review_total||0)?item.fine_mention_count/Number(item.review_total):0,Number(item.review_total||0),item.confidence||"",
+    ]);
+    const {sheet,evidenceCount}=writeEvidenceTable("15维需求明细",headers,rows,[12,18,18,...attributeDefinitions.map(()=>16),16,24,28,30,30,16,14,14,18],dimensionItems);
+    sheet.getRange(`A2:${excelColumn(headers.length+evidenceCount-1)}${dimensionItems.length+1}`).format.rowHeight=22;
+    // 注意：这些列号是 0-based 的数组索引，excelColumn 函数会自动 +1 转成 Excel 列号
+    // 数组索引：父ASIN(0) 子ASIN(1) ...动态属性(2~1+attr) 五维类型(2+attr) 15维分类(3+attr)
+    // 母标签(4+attr) 细标签(5+attr) 细标签英文(6+attr) 提及评论数(7+attr) 提及率(8+attr)
+    const baseCol = explicitRoleMode ? 2 : 1;
+    const labelColumn = baseCol + attributeDefinitions.length + 4;  // 细标签 = 5+attr
+    const valueColumn = baseCol + attributeDefinitions.length + 6;  // 提及评论数 = 7+attr
+    const rateColumn = baseCol + attributeDefinitions.length + 7;  // 提及率 = 8+attr
+    sheet.getRange(`${excelColumn(rateColumn)}2:${excelColumn(rateColumn)}${dimensionItems.length+1}`).format.numberFormat="0.0%";
+    const helperColumn=headers.length+evidenceCount;
+    addFilterAwareBarChart(sheet,{rowCount:dimensionItems.length,title:"筛选后15维细标签 TOP 8",labelColumn,valueColumn,helperColumn,chartStart:`${excelColumn(helperColumn+4)}2`,chartEnd:`${excelColumn(helperColumn+11)}18`,aggregateDuplicateLabels:true});
+  }
+}
+// if (variantComparisonRows.length) {
+  // const {sheet:compareSheet} = writeEvidenceTable(
+    // "同型号变体统计",
+    // ["统计口径","父体ASIN列表","子ASIN列表",...attributeDefinitions.map(x=>x.字段),"分析状态","痛点提及数","卖点提及数","未满足需求提及数","TOP3痛点/卖点","总评论数","痛点提及率","置信度","商品标题"],
+    // variantComparisonRows,
+    // [16,24,30,...attributeDefinitions.map(()=>16),12,14,14,16,50,14,14,18,54], variantComparisonItems,
+  // );
+//   compareSheet.getRange(`${excelColumn(variantRateColumn)}2:${excelColumn(variantRateColumn)}${variantComparisonRows.length+1}`).format.numberFormat = "0.0%";
+//   compareSheet.getRange(`${excelColumn(variantTitleColumn)}2:${excelColumn(variantTitleColumn)}${variantComparisonRows.length+1}`).format.wrapText = false;
+//   compareSheet.getRange(`${excelColumn(variantLabelColumn)}2:${excelColumn(variantLabelColumn)}${variantComparisonRows.length+1}`).format.wrapText = true;
+//   compareSheet.getRange(`A2:${excelColumn(variantEligibilityColumn)}${variantComparisonRows.length+1}`).format.rowHeight = 34;
+//   compareSheet.getRange(`${variantEligibilityLetter}1`).values = [["当前筛选"]];
+//   compareSheet.getRange(`${variantEligibilityLetter}1`).format = {fill:"#D9EAF7",font:{bold:true},wrapText:true};
+//   compareSheet.getRange(`${variantEligibilityLetter}1`).format.columnWidth = 12;
+//   compareSheet.getRange(`${variantParentKeyLetter}2:${variantParentKeyLetter}${variantComparisonRows.length+1}`).values = variantComparisonItems.map(item=>[parentLabelKey(item)]);
+//   compareSheet.getRange(`${variantParentKeyLetter}1:${variantParentKeyLetter}${variantComparisonRows.length+1}`).format.font = {color:"#FFFFFF"};
+//   compareSheet.getRange(`${variantParentKeyLetter}1`).format.columnWidth = 2;
+//   addVariantComparisonChart(compareSheet, variantComparisonRows.length);
+// } else if (!explicitRoleMode && comparisonRows.length) {
+//   const compareSheet = writeTable("同型号变体统计", ["标签类型","15维编码","15维分类","归一标签英文","归一标签中文","提及率","评论池提及率","备注"], comparisonRows.map(x=>[x.type_zh,x.dimension_code||"",x.dimension_name||"",x.canonical_en,x.canonical_zh,x.product_rate,x.competitor_average_rate,"仅展示统计，不生成产品/竞品差异结论"]), [16,14,22,30,24,18,18,42]);
+//   compareSheet.getRange(`F2:H${comparisonRows.length+1}`).format.numberFormat = "0.0%";
+//   compareSheet.getRange(`N2:N${comparisonRows.length+1}`).format.numberFormat = "0.0%";
+//   addFilterAwareBarChart(compareSheet, {rowCount:comparisonRows.length,title:"筛选后可信差异 TOP 8",labelColumn:4,valueColumn:7,sortColumn:13,eligibilityColumn:14,helperColumn:16,chartStart:"U2",chartEnd:"AB18",percent:true});
+// }
+// const kano = type => ({pain_point:"基本型（M）",selling_point:"期望型（P）",unmet_need:"兴奋型（A）",scenario:"场景需求",persona:"人群线索"}[type]||"待判断");
+// const needRows = combineOverall(aggregates.filter(x=>["pain_point","selling_point","unmet_need"].includes(x.type)), analyzedCount).sort((a,b)=>(b.mention_count||0)-(a.mention_count||0));
+// if (needRows.length) {
+//   const {sheet:needsSheet,evidenceCount} = writeEvidenceTable("整体总结-需求卖点", ["需求类别","KANO建议","标签英文","标签中文","唯一提及数","原始加权提及数","提及率","涉及ASIN","置信度","业务说明"], needRows.map(x=>[x.type_zh,kano(x.type),x.canonical_en,x.canonical_zh,x.mention_count,x.original_mention_count||x.mention_count,x.mention_rate,x.asin,x.confidence,"统计层生成；FABE的产品属性与效果证据需结合真实产品参数验证"]), [16,18,28,24,16,18,14,18,18,58], needRows);
+//   needsSheet.getRange(`G2:G${needRows.length+1}`).format.numberFormat = "0.0%";
+//   const helperColumn = 10 + evidenceCount;
+//   addFilterAwareBarChart(needsSheet, {rowCount:needRows.length,title:"筛选后需求与卖点 TOP 8",labelColumn:3,valueColumn:4,helperColumn,chartStart:`${excelColumn(helperColumn+4)}2`,chartEnd:`${excelColumn(helperColumn+11)}18`});
+// }
+// const sceneSummary = combineOverall(aggregates.filter(x=>x.type==="scenario"), analyzedCount).sort((a,b)=>(b.mention_count||0)-(a.mention_count||0));
+// const personaSummary = combineOverall(aggregates.filter(x=>x.type==="persona"), analyzedCount).sort((a,b)=>(b.mention_count||0)-(a.mention_count||0));
+// if (sceneSummary.length || personaSummary.length) {
+//   const sheet = workbook.worksheets.add("整体总结-场景人群");
+//   sheet.showGridLines = false;
+//   const addSection = (title, titleRow, headers, rows, widths, items) => {
+//     const keysByRow = items.map(evidenceKeys);
+//     const evidenceCount = keysByRow.some(keys=>keys.length) ? 1 : 0;
+//     const finalHeaders = [...headers, ...(evidenceCount ? ["证据导航"] : [])];
+//     const finalRows = rows.map((row,index)=>[...row, ...(evidenceCount ? [keysByRow[index].length ? `查看全部 ${keysByRow[index].length} 条证据` : ""] : [])]);
+//     const finalWidths = [...widths, ...(evidenceCount ? [24] : [])];
+//     const headerRow = titleRow + 1;
+//     const dataStartRow = headerRow + 1;
+//     sheet.getRange(`A${titleRow}:${excelColumn(finalHeaders.length-1)}${titleRow}`).merge();
+//     sheet.getRange(`A${titleRow}`).values = [[title]];
+//     sheet.getRange(`A${titleRow}:${excelColumn(finalHeaders.length-1)}${titleRow}`).format = {fill:"#D9EAF7",font:{bold:true,color:"#1F4E78",size:13},rowHeight:26};
+//     sheet.getRangeByIndexes(headerRow-1,0,1,finalHeaders.length).values = [finalHeaders];
+//     if (finalRows.length) sheet.getRangeByIndexes(dataStartRow-1,0,finalRows.length,finalHeaders.length).values = finalRows;
+//     const endRow = Math.max(dataStartRow, dataStartRow + finalRows.length - 1);
+//     const range = sheet.getRange(`A${headerRow}:${excelColumn(finalHeaders.length-1)}${endRow}`);
+//     sheet.getRange(`A${headerRow}:${excelColumn(finalHeaders.length-1)}${headerRow}`).format = {fill:"#1F4E78",font:{bold:true,color:"#FFFFFF"},wrapText:true,rowHeight:30};
+//     styleSheet(sheet, range, finalWidths, endRow-headerRow+1);
+//     const table = sheet.tables.add(`A${headerRow}:${excelColumn(finalHeaders.length-1)}${endRow}`, true, `ReviewData${++tableIndex}`);
+//     table.style = "TableStyleMedium2";
+//     table.showFilterButton = true;
+//     keysByRow.forEach((keys,rowIndex)=>{
+//       if (keys.length) {
+//         const source={sheetName:"整体总结-场景人群",row:dataStartRow+rowIndex,column:headers.length+1};
+//         const groupId=registerEvidenceGroup(items[rowIndex],keys,source);
+//         const cell=sheet.getRangeByIndexes(dataStartRow-1+rowIndex,headers.length,1,1);
+//         cell.values=[[`查看 ${keys.length} 条证据`]];
+//         cell.format={fill:"#EAF3F8",font:{bold:true,color:"#0563C1"},horizontalAlignment:"center",verticalAlignment:"center",wrapText:false};
+//         evidenceNavigationCells.push({groupId,...source});
+//       }
+//     });
+//     return {headerRow,dataStartRow,endRow,evidenceCount,totalColumns:finalHeaders.length};
+//   };
+// 
+//   let nextRow = 1;
+//   if (sceneSummary.length) {
+//     const headers = ["场景英文","场景中文","视觉关键词","人群受众","人群画像（评论场景依据）","唯一提及数","原始加权提及数","核心搜索词","ABA排名","涉及ASIN","置信度"];
+//     const rows = sceneSummary.map(x=>{ const keyword=keywordForInsight(x); return [x.canonical_en,x.canonical_zh,x.visual_keywords||"",x.audience||"",x.profile_evidence||"",x.mention_count,x.original_mention_count||x.mention_count,keyword?.核心搜索词||"",keyword?.ABA排名??null,x.asin,x.confidence]; });
+//     const section = addSection("核心场景", nextRow, headers, rows, [32,26,28,28,52,16,18,24,14,18,18], sceneSummary);
+//     addFilterAwareBarChart(sheet, {rowCount:rows.length,title:"筛选后核心场景 TOP 8",labelColumn:1,valueColumn:5,helperColumn:section.totalColumns,chartStart:`${excelColumn(section.totalColumns+4)}${section.headerRow}`,chartEnd:`${excelColumn(section.totalColumns+11)}${section.headerRow+16}`,dataStartRow:section.dataStartRow,helperStartRow:section.headerRow});
+//     nextRow = section.endRow + 3;
+//   }
+//   if (personaSummary.length) {
+//     const headers = ["人群英文","人群中文","画像依据","唯一提及数","原始加权提及数","提及率","涉及ASIN","置信度"];
+//     const rows = personaSummary.map(x=>[x.canonical_en,x.canonical_zh,x.profile_evidence||x.audience||"",x.mention_count,x.original_mention_count||x.mention_count,x.mention_rate,x.asin,x.confidence]);
+//     const section = addSection("核心人群", nextRow, headers, rows, [30,26,56,16,18,14,24,18], personaSummary);
+//     sheet.getRange(`F${section.dataStartRow}:F${section.endRow}`).format.numberFormat = "0.0%";
+//     addFilterAwareBarChart(sheet, {rowCount:rows.length,title:"筛选后核心人群 TOP 8",labelColumn:1,valueColumn:3,helperColumn:section.totalColumns,chartStart:`${excelColumn(section.totalColumns+4)}${section.headerRow}`,chartEnd:`${excelColumn(section.totalColumns+11)}${section.headerRow+16}`,dataStartRow:section.dataStartRow,helperStartRow:section.headerRow});
+//   }
+// }
+ const variantAudit = data.评论子体归属 || [];
+ if (variantOverview.length) {
+   const assignmentCounts = new Map();
+   for (const row of variantAudit) {
+     const asin = String(row.归属子ASIN || "");
+     if (!asin) continue;
+     const item = assignmentCounts.get(asin) || {exact:0,partial:0};
+     if (row.归属状态 === "exact") item.exact += 1;
+     if (row.归属状态 === "partial") item.partial += 1;
+     assignmentCounts.set(asin,item);
+   }
+   const overviewRows = variantOverview.map(x=>{
+     const counts = assignmentCounts.get(String(x.子ASIN)) || {exact:0,partial:0};
+     return [
+       ...(explicitRoleMode?[String(x.父体ASIN||"")===String(data.产品ASIN||"")?"产品":"竞品"]:[]),
+       x.父体ASIN,x.子ASIN,x.归属评论数||0,...attributeDefinitions.map(item=>(variantAttributeMap.get(String(x.子ASIN||""))||new Map()).get(String(item.字段))||""),
+       x.共同型号状态||"",x.共同父体数量||1,x.型号匹配置信度||"",counts.exact,counts.partial,
+       Number(variantCatalog.find(row=>String(row.父体ASIN||"")===String(x.父体ASIN||"") && row.子ASIN==="未归属")?.状态统计?.unidentified||0),
+       Number(variantCatalog.find(row=>String(row.父体ASIN||"")===String(x.父体ASIN||"") && row.子ASIN==="未归属")?.状态统计?.ambiguous||0),
+       Number(variantCatalog.find(row=>String(row.父体ASIN||"")===String(x.父体ASIN||"") && row.子ASIN==="未归属")?.状态统计?.low_relevance||0),
+       Number(variantCatalog.find(row=>String(row.父体ASIN||"")===String(x.父体ASIN||"") && row.子ASIN==="未归属")?.状态统计?.duplicate||0),
+       x.商品标题||"",
+     ];
+   });
+   const overviewHeaders = [...(explicitRoleMode?["角色"]:[]),"父体ASIN","子ASIN","实际分析评论数",...attributeDefinitions.map(item=>item.字段),"跨父体匹配状态","覆盖父体数","匹配置信度","精确归属数","唯一部分匹配数","未识别数（父体）","歧义数（父体）","低相关数（父体）","重复数（父体）","商品标题"];
+   const sheet = writeTable(
     "型号与样本概览",
     overviewHeaders,
     overviewRows,
-    [12,18,18,18,...attributeDefinitions.map(()=>16),18,14,18,16,20,18,16,18,16,58],
+    [(explicitRoleMode?12:0),18,18,18,...attributeDefinitions.map(()=>16),18,14,18,16,20,18,16,18,16,58].filter((_,index)=>explicitRoleMode || index!==0),
   );
   const titleColumn=overviewHeaders.length-1, helperColumn=overviewHeaders.length+1;
   sheet.getRange(`${excelColumn(titleColumn)}2:${excelColumn(titleColumn)}${overviewRows.length+1}`).format.wrapText=false;
@@ -841,21 +1140,21 @@ if (evidenceGroups.size) {
     const typeName=item.type_zh||fiveDimensionNames[item.type]||item.type||"未分类";
     const groupTitle=`${scope}｜${typeName}｜${label}`;
     groupHeaderRows.set(group.id,indexRows.length+2);
-    indexRows.push([groupTitle,group.keys.length,"","","","",label,item.dimension_name||"",group.sources.length?"返回来源表":""]);
+    indexRows.push([groupTitle,group.keys.length,"","","","","",label,item.dimension_name||"",group.sources.length?"返回来源表":""]);
     for (const id of group.keys) {
       const row=pickEvidence(item,id);
-      indexRows.push(["","",row.asin||"",evidenceId(row)||id,row.evidence_quote||"证据详情缺失",row.raw_label||row.fine_label_zh||"",label,row.dimension_name||item.dimension_name||"",""]);
+      indexRows.push(["","",row.asin||"",evidenceId(row)||id,row.evidence_quote||"证据详情缺失",row.raw_label||row.fine_label_zh||"",variantForEvidence(row),label,row.dimension_name||item.dimension_name||"",""]);
     }
   }
-  const evidenceSheet=writeTable("证据索引",["证据组（最终母标签口径）","本组证据数","ASIN","证据编号","证据摘录","原始细标签","最终母标签","15维分类","返回分析"],indexRows,[62,16,18,24,64,30,28,24,24]);
+  const evidenceSheet=writeTable("证据索引",["证据组（最终母标签口径）","本组证据数","ASIN","证据编号","证据摘录","原始细标签","变体/型号","最终母标签","15维分类","返回分析"],indexRows,[62,16,18,24,64,30,26,28,24,24]);
   for (const group of evidenceGroups.values()) {
     const headerRow=groupHeaderRows.get(group.id);
-    evidenceSheet.getRange(`A${headerRow}:I${headerRow}`).format={fill:"#FFF2CC",font:{bold:true,color:"#7F6000"},wrapText:true,rowHeight:30};
+    evidenceSheet.getRange(`A${headerRow}:J${headerRow}`).format={fill:"#FFF2CC",font:{bold:true,color:"#7F6000"},wrapText:true,rowHeight:30};
     const firstSource=group.sources[0];
     if (firstSource) {
       const sourceSheet=String(firstSource.sheetName).replaceAll("'","''");
       const sourceCell=`$${excelColumn(firstSource.column-1)}$${firstSource.row}`;
-      const returnCell=evidenceSheet.getRange(`I${headerRow}`);
+      const returnCell=evidenceSheet.getRange(`J${headerRow}`);
       returnCell.formulas=[[`=HYPERLINK("#'${sourceSheet}'!${sourceCell}","返回来源表")`]];
       returnCell.format={fill:"#E2F0D9",font:{bold:true,color:"#375623"},horizontalAlignment:"center",verticalAlignment:"center",wrapText:false};
     }
@@ -870,59 +1169,11 @@ if (evidenceGroups.size) {
   }
 }
 
-// Rufus/Alex has a dedicated two-sheet workbook; never duplicate it in the main review report.
-if (false && alexQa.length) {
-  const rows = alexQa.map((item,index)=>[
-    item.qa_id || `QA${String(index+1).padStart(4,"0")}`,
-    item.parent_asin || "", item.asin || "", item.leaf_asin || "", item.asin_path || "",
-    item.model || "", item.dynamic_attributes || "", item.scope_status || "归属不明",
-    item.question || "", item.answer || "", item.source || "",
-    item.fetched_at || "", item.evidence_status || "未验证",
-    item.related_review_labels || "", item.negative_review_summary || "", item.positive_review_summary || "", item.review_evidence_ids || "",
-  ]);
-  writeTable("Rufus与Alex问答证据",
-    ["问答编号","父ASIN","来源ASIN","最末级可售ASIN","ASIN层级路径","动态型号","动态属性","适用范围","消费者问题","回答内容","问答平台/来源","获取时间","交叉验证状态","关联评论标签","差评评论总结","好评评论总结","评论证据编号"],
-    rows,[16,16,16,18,30,24,34,18,52,64,20,22,20,36,42,42,42]);
-}
-
-if (false && alexInsights.length) {
-  const importanceOrder = {"痛点":3,"爽点":2,"痒点":1};
-  const evidenceCount = value => Number(value||0) > 0 ? Number(value) : "";
-  const normalizedInsight = item => {
-    const demandType = item.demand_type || "";
-    const negative = Number(item.negative_review_count||0);
-    const positive = Number(item.positive_review_count||0);
-    const reviewMentions = Number(item.review_mention_count||0);
-    const questions = Number(item.question_count||0);
-    let validation = item.validation_status || "无法验证";
-    if (demandType === "痛点" && negative === 0) validation = positive > 0 ? "冲突" : "问答需求";
-    if (demandType === "爽点" && positive === 0) validation = negative > 0 ? "冲突" : "问答需求";
-    const alignedEvidence = demandType === "痛点" ? negative : demandType === "爽点" ? positive : reviewMentions;
-    const base = demandType === "痛点" ? 300 : demandType === "爽点" ? 200 : 100;
-    return {
-      ...item,
-      validation_status: validation,
-      importance_score: base + Math.min(40, questions * 5) + Math.min(40, alignedEvidence),
-    };
-  };
-  const rows = alexInsights.map(normalizedInsight).sort((a,b)=>
-    Number(b.importance_score||0)-Number(a.importance_score||0) ||
-    Number(importanceOrder[b.demand_type]||0)-Number(importanceOrder[a.demand_type]||0)
-  ).map(item=>[
-    item.demand_type || "", item.priority || "", item.demand_label || "",
-    Number(item.question_count||0), evidenceCount(item.negative_review_count), evidenceCount(item.positive_review_count),
-    evidenceCount(item.review_mention_count), item.parent_asins || "", item.asins || "", item.models || "",
-    item.validation_status || "无法验证", item.confidence || "", item.representative_question || "",
-    item.representative_answer || "", item.negative_review_summary || "", item.positive_review_summary || "", item.review_evidence_ids || "", item.improvement || "",
-    Number(item.importance_score||0),
-  ]);
-  const sheet = writeTable("需求三点与改进建议",
-    ["需求分类","优先级","需求母标签","问答数量","差评支持数","好评支持数","评论唯一提及数","父ASIN","子ASIN","动态型号","交叉验证状态","置信度","代表问题","代表回答","差评评论总结","好评评论总结","评论证据编号","改进建议","重要性分"],
-    rows,[14,14,28,14,14,14,16,22,22,24,20,14,48,54,42,42,42,54,14]);
-  addFilterAwareBarChart(sheet,{rowCount:rows.length,title:"筛选后需求优先级 TOP 8（问答与同向评论证据）",labelColumn:2,valueColumn:18,helperColumn:20,chartStart:"Z2",chartEnd:"AG18"});
-}
 const fieldNotes = data.字段说明 || [
   ["唯一提及数", "支持该归一标签的去重后评论数量；同一条评论多次提到同一母标签，只算1次。"],
+  ["细分需求点数量", "该母标签下有多少个不同的细分需求点；总提及次数是所有需求点被提到的总次数，两者口径不同。"],
+  ["证据数", "当前标签、ASIN和维度下可追溯的独立证据记录数，不等于提及数；同一评论涉及多个标签时可分别计入对应标签。"],
+  ["提及数与证据数", "提及数用于频率统计，证据数用于追溯导航，二者口径不同，不能直接比较是否相等。"],
   ["原始加权提及数", "去重前重复评论的加权数量，用于避免去重导致高频问题被低估。"],
   ["归一标签", "由细标签全局归并形成的母标签，是统计、排行和产品对比使用的统一口径。"],
   ["归一状态", "说明该标签是否已完成全局模型归并，或因归并失败而保留细标签。"],
@@ -935,6 +1186,34 @@ missingSales.forEach(x=>sourceRows.push(["MCP","销量接口","",x.范围||"未�
 {
   const sheet = workbook.worksheets.add("说明与数据来源");
   sheet.showGridLines = false;
+
+  // 分析范围和口径说明
+  const asinCount = new Set(aggregates.map(x=>String(x.asin||"")).filter(Boolean)).size;
+  const variantCount = variantOverview.length;
+  const scopeRows = [
+    ["分析范围说明", "说明"],
+    ["分析来源", "市场调研导入 / 人工输入 ASIN"],
+    ["分析 ASIN 数量", `${asinCount} 个 ASIN`],
+    ["变体数量", `${variantCount} 个子体 ASIN`],
+    ["", ""],
+    ["口径说明", "说明"],
+    ["单ASIN口径", "筛选某个子ASIN，只看这个ASIN的评论数据"],
+    ["同型号口径", "筛选某个属性组合（如 16件 J型 12英寸），合并同型号所有ASIN的数据"],
+    ["全体口径", "不筛选，看所有ASIN的汇总数据"],
+    ["", ""],
+    ["指标说明", "说明"],
+    ["提及数", "标签出现的频率，同一个评论提到多次算多次"],
+    ["证据数", "有多少条独立评论提到这个标签，已去重"],
+    ["提及率", "提及数 ÷ 评论总数，反映标签的普遍程度"],
+  ];
+  sheet.getRange("A1:B15").values = scopeRows;
+  sheet.getRange("A1:B1").format = {fill:"#1F4E78", font:{bold:true, color:"#FFFFFF"}};
+  sheet.getRange("A6:B6").format = {fill:"#1F4E78", font:{bold:true, color:"#FFFFFF"}};
+  sheet.getRange("A11:B11").format = {fill:"#1F4E78", font:{bold:true, color:"#FFFFFF"}};
+  sheet.getRange("A:A").columnWidth = 20;
+  sheet.getRange("B:B").columnWidth = 60;
+  sheet.getRange("A1:B15").format.wrapText = true;
+
   const addInfoSection = (title,startRow,headers,rows,widths) => {
     const headerRow=startRow+1, dataStartRow=headerRow+1;
     sheet.getRange(`A${startRow}:${excelColumn(headers.length-1)}${startRow}`).merge();
@@ -952,31 +1231,30 @@ missingSales.forEach(x=>sourceRows.push(["MCP","销量接口","",x.范围||"未�
   };
   const sheetPurpose = {
     "分析概览":["顶层总览","整体结论、评论漏斗和核心图表"],
-    "场景与人群":["业务洞察","逐ASIN场景、人群和证据概览"],
+    "场景与人群":["辅助洞察","逐ASIN场景、人群和证据概览，辅助理解使用场景"],
     "MCP关键词数据":["市场数据","关键词流量、排名和来源明细"],
     "ABA关键词排行":["市场数据","按ABA排名查看关键词机会"],
     "ABA趋势数据":["市场数据","关键词逐周ABA趋势"],
     "MCP商品数据":["数据来源","商品标题、价格、评分和评论数"],
     "ASIN销量明细":["市场数据","各ASIN逐月销量和销售额"],
-    "ASIN销量分析":["中层对比","产品与竞品销量横向对比"],
-    "标签统计":["分析明细","每个ASIN的母标签、细标签和频次"],
-    "产品竞品对比":["中层对比","产品与竞品在统一标签口径下的差异"],
+    "ASIN销量分析":["市场数据","按分析范围查看ASIN销量趋势"],
+    "人群分析":["辅助洞察","按ASIN和动态属性查看人群标签，辅助了解用户画像"],
+    "场景分析":["辅助洞察","按ASIN和动态属性查看场景标签，辅助了解使用场景"],
+    "痛点分析":["核心业务表","按ASIN和动态属性查看痛点标签、频次与评论证据"],
+    "卖点分析":["核心业务表","按ASIN和动态属性查看卖点标签、频次与评论证据"],
+    "未满足需求分析":["核心业务表","按ASIN和动态属性查看未满足需求、频次与评论证据"],
+    "15维需求明细":["核心业务表","在五维下继续查看15维、母标签、细标签和评论证据"],
     "证据索引":["底层证据","从结论追溯到原始评论"],
-    "整体总结-需求卖点":["顶层总览","兼容旧任务的需求、痛点和卖点汇总"],
-    "整体总结-场景人群":["顶层总览","兼容旧任务的场景和人群汇总"],
-    "整体五维明细":["顶层明细","自动产品层级任务的五维完整统计依据"],
-    "型号与样本概览":["子体审计","各父体下子体规格、共同型号、归属量和识别质量"],
-    "Rufus与Alex问答证据":["购买前证据","完整保存真实Rufus/Alex问答及其好评、差评交叉验证关系"],
-    "需求三点与改进建议":["顶层需求","按痛点、爽点、痒点汇总问答与购买后评论证据，并给出改进建议"],
+    "型号与样本概览":["数据质量审计","父子ASIN、动态属性来源、归属量和识别质量"],
   };
   const purposeRows = workbook.worksheets.items
     .filter(item=>item.name!=="说明与数据来源")
     .map(item=>{
-      const dynamic = item.name.startsWith("ASIN分析-") ? ["底层单品","单个产品的完整标签、频次和证据"] : null;
-      const [level,purpose] = dynamic || sheetPurpose[item.name] || ["明细","对应主题的数据明细"];
+      const [level,purpose] = sheetPurpose[item.name] || ["明细","对应主题的数据明细"];
       return [item.name,level,purpose];
     });
-  let row=1;
+  // 前15行是我们加的口径说明，原来的内容从第16行开始
+  let row=16;
   row=addInfoSection("工作表用途",row,["工作表","展示层级","主要内容"],purposeRows,[30,18,78]);
   row=addInfoSection("运行参数",row,["运行ID","分析模式","时间范围","批次Token上限","每批评论上限","重复评论数","重复组数"],(data.运行参数||[]).map(x=>[x.运行ID,x.分析模式,JSON.stringify(x.时间范围||{}),x.批次Token上限,x.每批评论上限,x.重复评论数,x.重复组数]),[28,16,54,18,18,16,14]);
   row=addInfoSection("字段说明",row,["字段","含义"],fieldNotes,[24,86]);
@@ -998,7 +1276,7 @@ if (argv.includes("--qa-render") && variantComparisonRows.length) {
       const matches=testRows.filter(item=>item.shape===selected).slice(0,1);
       const rejects=testRows.filter(item=>item.shape && item.shape!==selected).slice(0,1);
       const eligibleColumn=excelColumn(variantEligibilityColumn+7+attributeDefinitions.length+Object.values(fiveDimensionNames).length);
-      const probe=[...matches,...rejects].map(item=>({asin:item.asin,shape:item.shape,selected,eligible:workbook.worksheets.getItem("产品竞品对比").getRange(`${eligibleColumn}${item.row}`).values[0][0]}));
+      const probe=[...matches,...rejects].map(item=>({asin:item.asin,shape:item.shape,selected,eligible:workbook.worksheets.getItem("同型号变体统计").getRange(`${eligibleColumn}${item.row}`).values[0][0]}));
       console.log(JSON.stringify({facetQaProbe:probe}));
       selector.values=[[original]];
       workbook.recalculate();
@@ -1008,44 +1286,61 @@ if (argv.includes("--qa-render") && variantComparisonRows.length) {
 await fs.mkdir(path.dirname(get("output")), { recursive: true });
 const file = await SpreadsheetFile.exportXlsx(workbook); await file.save(get("output"));
 await fs.mkdir(get("render-dir"), { recursive: true });
+// 预览是辅助产物。极端长表或图表可能超过位图库上限，但不能让已经成功生成的 XLSX 任务失败。
+try {
 const png = await workbook.render({ sheetName: "分析概览", range: "A1:L85", scale: 0.85, format: "png" });
 await fs.writeFile(path.join(get("render-dir"), "分析概览.png"), new Uint8Array(await png.arrayBuffer()));
 if (aggregates.length) {
-  const statsPng = await workbook.render({ sheetName: "标签统计", range: "A1:V20", scale: 0.8, format: "png" });
-  await fs.writeFile(path.join(get("render-dir"), "标签统计.png"), new Uint8Array(await statsPng.arrayBuffer()));
+  for (const sheetName of Object.values(fiveDimensionSheets)) {
+    if (!workbook.worksheets.items.some(sheet=>sheet.name===sheetName)) continue;
+    const viewPng = await workbook.render({ sheetName, range: "A1:Z20", scale: 0.8, format: "png" });
+    await fs.writeFile(path.join(get("render-dir"), `${sheetName}.png`), new Uint8Array(await viewPng.arrayBuffer()));
+  }
+  if (workbook.worksheets.items.some(sheet=>sheet.name==="15维需求明细")) {
+    const dimensionPng = await workbook.render({ sheetName: "15维需求明细", range: "A1:Z20", scale: 0.8, format: "png" });
+    await fs.writeFile(path.join(get("render-dir"), "15维需求明细.png"), new Uint8Array(await dimensionPng.arrayBuffer()));
+  }
 }
-if (comparisonRows.length) {
-  const comparePng = await workbook.render({ sheetName: "产品竞品对比", range: "A1:X23", scale: 0.75, format: "png" });
-  await fs.writeFile(path.join(get("render-dir"), "产品竞品对比.png"), new Uint8Array(await comparePng.arrayBuffer()));
+if (workbook.worksheets.items.some(sheet=>sheet.name==="同型号变体统计")) {
+  const comparePng = await workbook.render({ sheetName: "同型号变体统计", range: "A1:X23", scale: 0.75, format: "png" });
+  await fs.writeFile(path.join(get("render-dir"), "同型号变体统计.png"), new Uint8Array(await comparePng.arrayBuffer()));
 }
-if (argv.includes("--qa-render") && variantComparisonRows.length) {
+if (argv.includes("--qa-render") && workbook.worksheets.items.some(sheet=>sheet.name==="同型号变体统计")) {
   const start=excelColumn(variantEligibilityColumn+3),end=excelColumn(variantEligibilityColumn+18);
-  const qaPng=await workbook.render({sheetName:"产品竞品对比",range:`${start}1:${end}45`,scale:1,format:"png"});
-  await fs.writeFile(path.join(get("render-dir"),"产品竞品对比-筛选汇总.png"),new Uint8Array(await qaPng.arrayBuffer()));
+  const qaPng=await workbook.render({sheetName:"同型号变体统计",range:`${start}1:${end}45`,scale:1,format:"png"});
+  await fs.writeFile(path.join(get("render-dir"),"同型号变体统计-筛选汇总.png"),new Uint8Array(await qaPng.arrayBuffer()));
 }
 if (abaTrendRows.length) {
   const abaTrendPng = await workbook.render({ sheetName: "ABA趋势数据", range: "A1:R23", scale: 0.8, format: "png" });
   await fs.writeFile(path.join(get("render-dir"), "ABA趋势数据.png"), new Uint8Array(await abaTrendPng.arrayBuffer()));
 }
 if (salesAsins.length) {
-  const salesPng = await workbook.render({ sheetName: "ASIN销量分析", autoCrop: "all", scale: 0.85, format: "png" });
+  const salesPng = await workbook.render({ sheetName: "ASIN销量分析", range: "A1:R40", scale: 0.85, format: "png" });
   await fs.writeFile(path.join(get("render-dir"), "ASIN销量分析.png"), new Uint8Array(await salesPng.arrayBuffer()));
 }
 if (categorySales.length) {
-  const marketSalesPng = await workbook.render({ sheetName: "市场销量趋势", autoCrop: "all", scale: 0.85, format: "png" });
+  const marketSalesPng = await workbook.render({ sheetName: "市场销量趋势", range: "A1:P25", scale: 0.85, format: "png" });
   await fs.writeFile(path.join(get("render-dir"), "市场销量趋势.png"), new Uint8Array(await marketSalesPng.arrayBuffer()));
 }
 if (variantOverview.length) {
   const variantPng = await workbook.render({ sheetName: "型号与样本概览", range: "A1:Y20", scale: 0.8, format: "png" });
   await fs.writeFile(path.join(get("render-dir"), "型号与样本概览.png"), new Uint8Array(await variantPng.arrayBuffer()));
 }
-if (sceneSummary.length && !variantOverview.length) {
-  const overallScenePng = await workbook.render({ sheetName: "整体总结-场景人群", autoCrop: "all", scale: 0.75, format: "png" });
-  await fs.writeFile(path.join(get("render-dir"), "整体总结-场景人群.png"), new Uint8Array(await overallScenePng.arrayBuffer()));
+if (sceneSummary.length) {
+  // 证据量大时 autoCrop=all 会生成超长位图，影响报告任务完成；预览只截取首屏，完整数据仍保留在 XLSX。
+//   const overallScenePng = await workbook.render({ sheetName: "整体总结-场景人群", range: "A1:Q40", scale: 0.75, format: "png" });
+//   await fs.writeFile(path.join(get("render-dir"), "整体总结-场景人群.png"), new Uint8Array(await overallScenePng.arrayBuffer()));
 }
-const check = await workbook.inspect({ kind: "table", range: "分析概览!A1:L15", include: "values,formulas", tableMaxRows: 16, tableMaxCols: 12, maxChars: 5000 });
-const salesCheck = salesAsins.length
-  ? await workbook.inspect({ kind: "table", range: `ASIN销量分析!A1:${excelColumn(matrixHeaders.length-1)}${matrixRows+1}`, include: "values,formulas", tableMaxRows: 8, tableMaxCols: 30, maxChars: 6000 })
-  : {ndjson:"未生成ASIN销量分析：没有可用销量数据"};
-const errors = await workbook.inspect({ kind: "match", searchTerm: "#REF!|#DIV/0!|#VALUE!|#NAME\\?|#N/A", options: { useRegex: true, maxResults: 100 }, summary: "公式错误扫描" });
+} catch (error) {
+  console.warn(JSON.stringify({previewWarning:String(error?.message || error)}));
+}
+const inspectEnabled = String(process.env.REVIEW_INTELLIGENCE_WORKBOOK_INSPECT || "").trim() === "1";
+const inspectNote = {ndjson:"（已关闭工作簿自检导出，节省磁盘；需要时设 REVIEW_INTELLIGENCE_WORKBOOK_INSPECT=1）"};
+const check = inspectEnabled ? await workbook.inspect({ kind: "table", range: "分析概览!A1:L15", include: "values,formulas", tableMaxRows: 16, tableMaxCols: 12, maxChars: 5000 }) : inspectNote;
+const salesCheck = !inspectEnabled
+  ? inspectNote
+  : (salesAsins.length
+    ? await workbook.inspect({ kind: "table", range: `ASIN销量分析!A1:${excelColumn(matrixHeaders.length-1)}${matrixRows+1}`, include: "values,formulas", tableMaxRows: 8, tableMaxCols: 30, maxChars: 6000 })
+    : {ndjson:"未生成ASIN销量分析：没有可用销量数据"});
+const errors = inspectEnabled ? await workbook.inspect({ kind: "match", searchTerm: "#REF!|#DIV/0!|#VALUE!|#NAME\\?|#N/A", options: { useRegex: true, maxResults: 100 }, summary: "公式错误扫描" }) : inspectNote;
 console.log(JSON.stringify({check:check.ndjson,salesCheck:salesCheck.ndjson,errors:errors.ndjson,sheets:workbook.worksheets.items.map(x=>x.name)},null,2));

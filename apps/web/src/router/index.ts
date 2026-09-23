@@ -6,7 +6,8 @@ import ListingHistoryView from '../views/ListingHistoryView.vue'
 import LoginView from '../views/LoginView.vue'
 import WorkspaceView from '../views/WorkspaceView.vue'
 import DailyReportView from '../views/DailyReportView.vue'
-import ReviewInsightsView from '../views/ReviewInsightsView.vue'
+import ReviewInsightsHomeView from '../views/ReviewInsightsHomeView.vue'
+import ReviewInsightsOperationsView from '../views/ReviewInsightsOperationsView.vue'
 import TextToImageView from '../views/TextToImageView.vue'
 import TextToImageGalleryView from '../views/TextToImageGalleryView.vue'
 import AdminHistoryView from '../views/AdminHistoryView.vue'
@@ -27,7 +28,8 @@ const router = createRouter({
     { path: '/workspace/account', name: 'workspace-account', component: AccountSettingsView, meta: { requiresAuth: true } },
     { path: '/workspace/visual', name: 'workspace-visual', component: VisualWorkspaceView, meta: { requiresAuth: true, moduleKey: 'visual' } },
     { path: '/workspace/daily-report', name: 'workspace-daily-report', component: DailyReportView, meta: { requiresAuth: true, moduleKey: 'reports' } },
-    { path: '/workspace/review-insights', name: 'workspace-review-insights', component: ReviewInsightsView, meta: { requiresAuth: true, moduleKey: 'review_demand' } },
+    { path: '/workspace/review-insights', name: 'workspace-review-insights', component: ReviewInsightsHomeView, meta: { requiresAuth: true, moduleKey: 'review_demand' } },
+    { path: '/workspace/review-insights/operations', name: 'workspace-review-insights-operations', component: ReviewInsightsOperationsView, meta: { requiresAuth: true, moduleKey: 'review_demand' } },
     { path: '/workspace/text-to-image', name: 'workspace-text-to-image', component: TextToImageView, meta: { requiresAuth: true, moduleKey: 'visual' } },
     { path: '/workspace/text-to-image/gallery', name: 'workspace-text-to-image-gallery', component: TextToImageGalleryView, meta: { requiresAuth: true, moduleKey: 'visual' } },
     { path: '/workspace/admin-history', name: 'workspace-admin-history', component: AdminHistoryView, meta: { requiresAuth: true, adminOnly: true } },

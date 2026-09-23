@@ -1,6 +1,6 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { analyzeAlexQa, clearAlexQa, getAlexQa, getAlexAuto, importAlexQaText, previewAlexQaScope, resumeAlexAuto, streamReviewJob, uploadAlexQaFile, startAlexAuto, type AlexQaAutoStatus, type AlexQaScopeMode, type AlexQaScopePreview, type AlexQaSummary, type ReviewModelChoice } from '../api/reviewIntelligenceJobs'
+import { analyzeAlexQa, clearAlexQa, getAlexQa, getAlexAuto, importAlexQaText, previewAlexQaScope, resumeAlexAuto, streamReviewJob, uploadAlexQaFile, startAlexAuto, previewVariantOverride, saveVariantOverride, type AlexQaAutoStatus, type AlexQaScopeMode, type AlexQaScopePreview, type AlexQaSummary, type ReviewModelChoice } from '../api/reviewIntelligenceJobs'
 
 const props = defineProps<{ jobId: string }>()
 const emit = defineEmits<{ reportRefreshed: [] }>()
@@ -8,6 +8,7 @@ const emit = defineEmits<{ reportRefreshed: [] }>()
 interface Msg {
   role: 'user' | 'assistant'
   content: string
+  time?: string
   loading?: boolean
   error?: boolean
   system?: boolean
@@ -18,8 +19,8 @@ const STORAGE_KEY = 'review-ai-orb-pos'
 const SUGGESTIONS = [
   '这个产品最大的痛点是什么？给出数据',
   '哪些卖点最受欢迎？',
-  '产品与竞品最大的差异在哪里？',
   '哪个 15 维维度的问题最突出？',
+  '子ASIN变体补充',
   '生成最终 Rufus 问答文件',
 ]
 
@@ -29,9 +30,12 @@ const sending = ref(false)
 const reasoning = ref(false)
 const modelChoice = ref<ReviewModelChoice>('local_qwen')
 const inputMode = ref<'chat' | 'material'>('chat')
-const alexScope = ref<AlexQaScopeMode>('product')
+const alexScope = ref<'current' | 'custom'>('current')
 const pendingAlexScope = ref<AlexQaScopePreview | null>(null)
 const pendingAlexFilter = ref('')
+const customVariantFilter = ref('')
+const variantOverrideMode = ref(false)
+const pendingVariantOverride = ref<Array<{ asin: string; fields: Array<Record<string, string>>; raw_input: string }> | null>(null)
 const alex = ref<AlexQaSummary | null>(null)
 const importing = ref(false)
 const analyzingAlex = ref(false)
@@ -368,10 +372,15 @@ async function importQa(q: string) {
   try {
     const s = await importAlexQaText(props.jobId, q)
     alex.value = s
-    if (s.added > 0) pushSystem(`已导入 Rufus/Alex 问答 ${s.added} 条（当前共 ${s.total} 条，来源：${sourceText(s)}）。现在可以生成交叉验证报告。`)
-    else pushSystem(`文本已解析但全部与已有问答重复（当前共 ${s.total} 条），未新增。`)
+    if (s.added > 0) {
+      pushSystem(`✅ 已导入 Rufus/Alex 问答 ${s.added} 条（当前共 ${s.total} 条）。现在可以生成交叉验证报告，或输入型号做自定义筛选。`)
+    } else if (s.total > 0) {
+      pushSystem(`⚠️ 本次解析出的内容与已有问答重复（当前共 ${s.total} 条），未新增。`)
+    } else {
+      pushSystem(`❌ 未识别到有效问答内容。请粘贴完整的问答文本，需要包含「问题」和「回答/结论」两部分，支持聊天记录、表格、Markdown格式。`)
+    }
   } catch (e) {
-    pushSystem(`导入失败：${e instanceof Error ? e.message : '未知错误'}。请确认首行为表头且含「问题」列。`)
+    pushSystem(`❌ 导入失败：${e instanceof Error ? e.message : '未知错误'}。请粘贴完整的问答内容后重试。`)
   } finally {
     importing.value = false
   }
@@ -428,9 +437,11 @@ async function analyzeAlexData(filterQuery = pendingAlexFilter.value) {
       ? `正在按已确认条件“${pendingAlexScope.value?.criteria.join(' + ') || filterQuery}”生成 Rufus/Alex 文件。只使用匹配子ASIN的评论证据。`
       : `正在全量分析 ${alex.value.total} 条 Rufus/Alex 问答，并分别与好评、差评证据交叉验证。处理中不会只截取 TOP 问题。`)
   try {
-    const result = await analyzeAlexQa(props.jobId, alexScope.value, filterQuery, modelChoice.value)
+    const backendScope = alexScope.value === 'custom' ? 'product' : 'product_and_competitors'
+    const finalFilter = alexScope.value === 'custom' ? customVariantFilter.value : filterQuery
+    const result = await analyzeAlexQa(props.jobId, backendScope, finalFilter, modelChoice.value)
     const links = [
-      result.downloads.qa_xlsx ? `[下载最终 Rufus/Alex 问答文件（仅2张表）](${result.downloads.qa_xlsx})` : '',
+      result.downloads.qa_xlsx ? `[下载最终 Rufus/Alex 问答文件（含交叉验证/总结/场景画像/证据索引）](${result.downloads.qa_xlsx})` : '',
     ].filter(Boolean).join('　')
     messages.value.push({
       role: 'assistant',
@@ -451,6 +462,57 @@ async function send(text?: string) {
   const q = (text ?? input.value).trim()
   if (!q || !props.jobId || busy.value) return
   input.value = ''
+  if (q === '子ASIN变体补充') {
+    messages.value.push({ role: 'user', content: q })
+    messages.value.push({
+      role: 'assistant',
+      content: '请输入需要补充的子 ASIN 和真实变体信息。我会先识别为结构化字段并让你确认，不会直接覆盖 MCP 原始数据。\n\n示例：\nB0XXXXXXXX：容量 750ml，材质不锈钢，颜色黑色，包装数量2件\n\n也可以一次输入多个 ASIN，每行一个。',
+    })
+    variantOverrideMode.value = true
+    pendingVariantOverride.value = null
+    scrollBottom()
+    return
+  }
+  if (variantOverrideMode.value) {
+    messages.value.push({ role: 'user', content: q })
+    if (pendingVariantOverride.value && /^(开始分析|确认|保存)$/i.test(q.replace(/\s+/g, ''))) {
+      try {
+        for (const entry of pendingVariantOverride.value) {
+          const attributes = Object.fromEntries(entry.fields.filter(field => field.字段 && field.值).map(field => [field.字段, field.值]))
+          await saveVariantOverride(props.jobId, entry.asin, attributes, entry.raw_input)
+        }
+        pushSystem('人工变体已写入任务缓存。请重新生成评论分析报告后下载新版文件；原 MCP 字段未被覆盖。')
+        pendingVariantOverride.value = null
+        variantOverrideMode.value = false
+      } catch (e) { pushSystem(`保存人工变体失败：${e instanceof Error ? e.message : '未知错误'}`) }
+      return
+    }
+    try {
+      const preview = await previewVariantOverride(props.jobId, q, modelChoice.value)
+      pendingVariantOverride.value = preview.entries
+      pushSystem(`${preview.message}\n\n${preview.entries.map(entry => `${entry.asin}：${entry.fields.map(field => `${field.字段 || '待命名属性'}=${field.值}`).join('；')}`).join('\n')}\n\n请回复“开始分析”确认保存。`)
+    } catch (e) { pushSystem(`变体解析失败：${e instanceof Error ? e.message : '未知错误'}`) }
+    return
+  }
+  // 自定义筛选模式下，用户发的内容自动识别为变体筛选条件，优先级最高，不会走正常聊天
+  if (alexScope.value === 'custom' && q) {
+    messages.value.push({ role: 'user', content: q })
+    scrollBottom()
+    customVariantFilter.value = q
+    if (!alex.value?.total) {
+      pushSystem('❌ 尚未导入问答数据。请先点击「导入问答」按钮，粘贴完整的Rufus/Alex问答内容后，再输入型号做自定义筛选。')
+      return
+    }
+    try {
+      const preview = await previewAlexQaScope(props.jobId, 'product', q)
+      pendingAlexScope.value = preview
+      pendingAlexFilter.value = q
+      pushSystem(`✅ 已自动识别筛选条件：${preview.criteria.join(' + ')}。匹配 ${preview.matched_variants}/${preview.total_variants} 个子体，匹配评论 ${preview.matched_reviews} 条。请点击上方「生成最终问答」按钮生成。`)
+    } catch (e) {
+      pushSystem(`未识别到匹配的变体：${e instanceof Error ? e.message : '未知错误'}，请重新描述型号。`)
+    }
+    return
+  }
   // 输入模式由用户明确选择；内容识别只作辅助，避免普通聊天被误导入。
   if (inputMode.value === 'material') {
     await importQa(q)
@@ -466,7 +528,7 @@ async function send(text?: string) {
     const filterQuery = qaReportFilter(q)
     if (filterQuery) {
       try {
-        const preview = await previewAlexQaScope(props.jobId, alexScope.value, filterQuery)
+        const preview = await previewAlexQaScope(props.jobId, 'product_and_competitors', filterQuery)
         pendingAlexScope.value = preview
         pendingAlexFilter.value = filterQuery
         pushSystem(`已识别筛选条件：${preview.criteria.join(' + ')}。匹配 ${preview.matched_variants}/${preview.total_variants} 个子体，排除 ${preview.excluded_variants} 个；匹配子ASIN：${preview.matched_asins.join('、')}；匹配评论 ${preview.matched_reviews} 条。${preview.low_sample_warning ? '风险提示：样本少于30条，结论仅供参考。' : ''}请回复“确认生成”或点击“确认并生成”。`)
@@ -550,6 +612,13 @@ watch(() => props.jobId, () => {
 watch(alexScope, () => {
   pendingAlexScope.value = null
   pendingAlexFilter.value = ''
+  if (alexScope.value === 'custom') {
+    messages.value.push({
+      role: 'assistant',
+      content: '请说明你要筛选的变体型号信息，例如：12英寸J型黑色16件装，我会自动识别匹配ASIN。',
+      time: new Date().toLocaleTimeString()
+    })
+  }
 })
 
 onMounted(() => {
@@ -645,14 +714,13 @@ onBeforeUnmount(() => {
 
       <!-- Alex 问答状态条 -->
       <div v-if="alex && alex.total > 0" class="alex-bar">
-        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9" /><path d="M21 3l-9 9" /></svg>
-        <span>Rufus/Alex 问答 {{ alex.total }} 条（{{ sourceText(alex) }}）</span>
-        <select v-model="alexScope" class="scope-select" title="选择问答材料与评论交叉验证的范围">
-          <option value="product">仅产品（默认）</option>
-          <option value="product_and_competitors">产品与竞品</option>
+        <span>Rufus/Alex 问答 {{ alex.total }} 条</span>
+        <select v-model="alexScope" class="scope-select">
+          <option value="current">当前市场（全量）</option>
+          <option value="custom">自定义筛选</option>
         </select>
-        <button type="button" class="alex-analyze" :disabled="analyzingAlex" @click="analyzeAlexData()">{{ analyzingAlex ? '分析中' : pendingAlexScope ? '确认并生成' : '生成最终问答文件' }}</button>
-        <button type="button" class="alex-clear" :disabled="['queued', 'running'].includes(alexAutoState?.status || '')" :title="['queued', 'running'].includes(alexAutoState?.status || '') ? '自动采集中不可清空' : '清空当前任务的 Rufus/Alex 问答'" @click="clearAlexData">清空</button>
+        <button type="button" class="alex-analyze" :disabled="analyzingAlex" @click="analyzeAlexData()">{{ analyzingAlex ? '生成中' : '生成最终问答' }}</button>
+        <button type="button" class="alex-clear" :disabled="['queued', 'running'].includes(alexAutoState?.status || '')" @click="clearAlexData">清空</button>
       </div>
       <div v-if="alexAutoProgressText" class="alex-auto-progress" :class="`is-${alexAutoState?.status || 'idle'}`">
         <span class="alex-auto-dot"></span>
@@ -886,7 +954,7 @@ onBeforeUnmount(() => {
 }
 .head-title { flex: 1; min-width: 0; }
 .head-title b { display: block; font-size: 14px; color: #f8fafc; }
-.head-title small { display: block; font-size: 11px; color: #7dd3fc; margin-top: 1px; }
+.head-title small { display: block; font-size: 10px; color: #7dd3fc; margin-top: 1px; }
 .head-actions { display: flex; align-items: center; gap: 6px; }
 .reason-toggle {
   display: flex;
@@ -939,7 +1007,7 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 8px;
+  border-radius: 6px;
   background: rgba(148, 163, 184, 0.12);
   color: #94a3b8;
   cursor: pointer;
@@ -999,7 +1067,7 @@ onBeforeUnmount(() => {
   width: 24px;
   height: 24px;
   margin-top: 2px;
-  border-radius: 8px;
+  border-radius: 6px;
   display: grid;
   place-items: center;
   color: #c7d2fe;
@@ -1045,7 +1113,7 @@ onBeforeUnmount(() => {
 }
 .bubble :deep(.h3) { font-size: 13.5px; font-weight: 700; color: #f1f5f9; margin: 6px 0 4px; }
 .bubble :deep(.tbl) {
-  overflow-x: auto;
+  overflow-x: hidden;
   margin: 8px 0;
   border: 1px solid rgba(148, 163, 184, 0.22);
   border-radius: 9px;
@@ -1095,15 +1163,50 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid rgba(148, 163, 184, 0.12);
   color: #a5b4fc;
   font-size: 11.5px;
+  flex-wrap: wrap;
 }
 .alex-bar svg { flex: 0 0 auto; }
-.alex-bar span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alex-bar > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scope-select {
+  padding: 3px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.8);
+  color: #cbd5e1;
+  font-size: 11px;
+  cursor: pointer;
+}
+.custom-hint {
+  font-size: 10.5px;
+  color: #93c5fd;
+  flex: 0 0 auto;
+}
+.alex-analyze {
+  padding: 3px 10px;
+  border: none;
+  border-radius: 6px;
+  background: rgba(96, 165, 250, 0.85);
+  color: #fff;
+  font-size: 11px;
+  cursor: pointer;
+}
+.alex-analyze:disabled { opacity: 0.5; cursor: not-allowed; }
+.alex-clear {
+  padding: 3px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 6px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 11px;
+  cursor: pointer;
+}
+.alex-clear:disabled { opacity: 0.4; cursor: not-allowed; }
 .alex-exports {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 5px 15px 7px;
-  overflow-x: auto;
+  overflow-x: hidden;
   border-bottom: 1px solid rgba(148, 163, 184, 0.12);
   background: rgba(15, 23, 42, 0.38);
   font-size: 10.5px;
@@ -1112,14 +1215,23 @@ onBeforeUnmount(() => {
 .alex-exports span { color: #94a3b8; white-space: nowrap; }
 .alex-exports a { color: #93c5fd; white-space: nowrap; text-decoration: none; }
 .alex-exports a:hover { color: #dbeafe; text-decoration: underline; }
-.scope-select {
-  max-width: 155px;
-  border: 1px solid rgba(129, 140, 248, 0.35);
-  border-radius: 8px;
+.custom-filter-input {
+  max-width: 180px;
+  border: 1px solid rgba(129,140,248,0.35);
+  border-radius: 6px;
   background: #111a31;
   color: #dbeafe;
-  padding: 5px 7px;
-  font-size: 11px;
+  padding: 3px 5px;
+  font-size: 10px;
+}
+.scope-select {
+  max-width: 120px;
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  border-radius: 6px;
+  background: #111a31;
+  color: #dbeafe;
+  padding: 3px 5px;
+  font-size: 10px;
 }
 .alex-clear {
   flex: 0 0 auto;
@@ -1128,7 +1240,7 @@ onBeforeUnmount(() => {
   color: #fca5a5;
   border-radius: 6px;
   padding: 3px 8px;
-  font-size: 11px;
+  font-size: 10px;
   cursor: pointer;
 }
 .alex-analyze {
@@ -1146,7 +1258,7 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid rgba(96, 165, 250, .16);
   background: rgba(30, 64, 175, .12);
   color: #bfdbfe;
-  font-size: 11px;
+  font-size: 10px;
   line-height: 1.45;
 }
 
@@ -1204,14 +1316,14 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 .divider { width: 1px; height: 16px; background: rgba(148,163,184,.25); margin: 0 4px; }
-.model-switch { border: 1px solid rgba(100,116,139,.42); border-radius: 999px; background: rgba(15,23,42,.72); color: #93c5fd; padding: 5px 10px; font-size: 11px; cursor: pointer; font-weight: 600; }
+.model-switch { border: 1px solid rgba(100,116,139,.42); border-radius: 999px; background: rgba(15,23,42,.72); color: #93c5fd; padding: 5px 10px; font-size: 10px; cursor: pointer; font-weight: 600; }
 .input-mode button {
   border: 1px solid rgba(100, 116, 139, 0.42);
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.72);
   color: #94a3b8;
   padding: 5px 10px;
-  font-size: 11px;
+  font-size: 10px;
   cursor: pointer;
 }
 .input-mode button:hover { color: #cbd5e1; border-color: rgba(129, 140, 248, 0.55); }
