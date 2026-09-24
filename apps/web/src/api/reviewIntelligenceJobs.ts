@@ -354,7 +354,7 @@ export async function downloadReviewFile(path: string): Promise<void> {
   URL.revokeObjectURL(objectUrl)
 }
 
-export async function saveVariantOverride(jobId: string, asin: string, attributes: Record<string, string>, sourceText = ''): Promise<{ job_id: string; asin: string; attributes: Record<string, string>; source: string; cache_file: string }> {
+export async function saveVariantOverride(jobId: string, asin: string, attributes: Record<string, string>, sourceText = ''): Promise<{ job_id: string; asin: string; attributes: Record<string, string>; source: string; cache_file: string; report_stale?: boolean; downloads?: Record<string, string>; message?: string }> {
   return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/variant-overrides`, {
     method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ asin, attributes, source_text: sourceText }),

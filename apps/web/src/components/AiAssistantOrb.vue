@@ -490,9 +490,10 @@ async function send(text?: string) {
             pushSystem(`ASIN ${entry.asin} 没有识别到有效变体值，请补充“属性：值”后再确认。`)
             continue
           }
-          await saveVariantOverride(props.jobId, entry.asin, attributes, entry.raw_input)
+          const saved = await saveVariantOverride(props.jobId, entry.asin, attributes, entry.raw_input)
         }
-        pushSystem('人工变体已写入任务缓存。请重新生成评论分析报告后下载新版文件；原 MCP 字段未被覆盖。')
+        emit('reportRefreshed')
+        pushSystem('人工变体已保存，并已复用缓存刷新评论分析报告。评论分析报告与 Rufus/Alex 最终文件已同步更新，请在任务结果区下载；原 MCP 字段未被覆盖。')
         pendingVariantOverride.value = null
         variantOverrideMode.value = false
       } catch (e) { pushSystem(`保存人工变体失败：${e instanceof Error ? e.message : '未知错误'}`) }

@@ -5292,12 +5292,16 @@ def save_manual_variant_override(job_id: str, asin: str, attributes: dict[str, s
     _write_json(result_path, payload)
     try:
         refreshed = _refresh_report_from_cached_run(job_id, directory, payload)
+        # 人工变体确认后，Rufus/Alex 文件也必须与新版结构化报告同步，
+        # 否则两个下载入口会分别指向不同版本的数据。
+        refreshed_payload = json.loads(result_path.read_text(encoding="utf-8-sig"))
+        _refresh_alex_reports(job_id, refreshed_payload)
     except Exception as exc:
         _update(job_id, metrics={**(get_job(job_id) or {}).get("metrics", {}), "variant_override_report_stale": True}, message="人工变体已保存，但缓存报告刷新失败；请重试刷新", error=_safe_error_message(exc, 500))
         return {"job_id": job_id, "asin": token, "attributes": clean_attributes, "source": "人工确认", "cache_file": str(overrides_path), "report_stale": True, "message": "人工变体已保存；报告刷新失败，旧报告不可作为最终结果"}
     status = get_job(job_id) or {}
     downloads = dict(status.get("downloads", {}))
-    downloads.update({"report_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/report_xlsx", "raw_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/raw_xlsx"})
+    downloads.update({"report_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/report_xlsx", "raw_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/raw_xlsx", "qa_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/qa_xlsx"})
     _update(job_id, downloads=downloads, metrics={**status.get("metrics", {}), "variant_override_report_stale": False, "variant_override_refreshed": True}, message="人工变体已保存，已复用缓存刷新评论分析报告", error=None)
     return {"job_id": job_id, "asin": token, "attributes": clean_attributes, "source": "人工确认", "cache_file": str(overrides_path), "report_stale": False, "downloads": downloads, "message": "人工变体已保存，并已基于缓存刷新评论分析报告"}
 
