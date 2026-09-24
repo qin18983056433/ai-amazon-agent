@@ -491,6 +491,10 @@ async function send(text?: string) {
             continue
           }
           const saved = await saveVariantOverride(props.jobId, entry.asin, attributes, entry.raw_input)
+          if (saved.report_stale || !saved.downloads?.report_xlsx) {
+            pushSystem(`ASIN ${entry.asin} 的变体已保存，但报告刷新失败：${saved.message || '请查看任务状态'}。旧文件暂不可作为最终结果。`)
+            return
+          }
         }
         emit('reportRefreshed')
         pushSystem('人工变体已保存，并已复用缓存刷新评论分析报告。评论分析报告与 Rufus/Alex 最终文件已同步更新，请在任务结果区下载；原 MCP 字段未被覆盖。')

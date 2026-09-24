@@ -5232,6 +5232,7 @@ def _enrich_alex_scope(records: list[dict[str, Any]], report: dict[str, Any]) ->
 
 def _refresh_report_from_cached_run(job_id: str, directory: Path, payload: dict[str, Any]) -> dict[str, str]:
     """重新汇总并生成报告，只读取已有 run/checkpoint，不抓取 MCP 评论。"""
+    settings = get_settings()
     options = _job_options(directory)
     if options is None:
         raise ValueError("任务配置不存在，无法刷新报告")
@@ -5240,7 +5241,7 @@ def _refresh_report_from_cached_run(job_id: str, directory: Path, payload: dict[
     if not run_dirs:
         raise ValueError("任务没有可复用的 Skill 运行目录")
     run_dir = run_dirs[0]
-    python = str(getattr(settings, "review_intelligence_python", sys.executable))
+    python = str(getattr(settings, "review_intelligence_python", "") or sys.executable)
     skill = Path(getattr(settings, "review_intelligence_skill_root"))
     result_json = directory / _DOWNLOADS["json"][0]
     summarize = [python, str(skill / "scripts" / "run_review_intelligence.py"), "summarize", "--run-dir", str(run_dir), "--product-asin", options.product_asin, "--output", str(result_json)]
@@ -5249,6 +5250,27 @@ def _refresh_report_from_cached_run(job_id: str, directory: Path, payload: dict[
         summarize += ["--product-member-asin", asin_value]
     _run(summarize)
     refreshed = json.loads(result_json.read_text(encoding="utf-8-sig"))
+    # summarize 只认识运行目录里的原始子体目录；人工补充可能针对父 ASIN，
+    # 或者针对 MCP 未返回的子 ASIN，因此在汇总后再次合并人工覆盖层，避免
+    # 报告生成时把刚确认的动态字段覆盖掉。
+    override_path = directory / "enrichment" / "人工变体覆盖.json"
+    overrides = json.loads(override_path.read_text(encoding="utf-8")) if override_path.is_file() else {}
+    override_entries = overrides.get("覆盖", []) if isinstance(overrides, dict) else []
+    catalog = refreshed.setdefault("子体分类概览", [])
+    for override in override_entries:
+        target = str(override.get("asin") or "").strip().upper()
+        fields = [x for x in (override.get("fields") or []) if isinstance(x, dict) and x.get("字段") and x.get("值")]
+        if not target or not fields:
+            continue
+        row = next((x for x in catalog if str(x.get("子ASIN") or "").upper() == target), None)
+        if row is None:
+            row = {"父体ASIN": str(override.get("parent_asin") or target).upper(), "子ASIN": target, "归属评论数": sum(1 for review in refreshed.get("原始评论", []) if str(review.get("asin") or "").upper() == target), "动态筛选属性": []}
+            catalog.append(row)
+        existing = [x for x in (row.get("动态筛选属性") or []) if isinstance(x, dict) and x.get("字段") not in {str(v.get("字段")) for v in fields}]
+        row["动态筛选属性"] = [*existing, *fields]
+        row["人工确认属性"] = {str(v.get("字段")): str(v.get("值")) for v in fields}
+        row["属性来源"] = "人工确认"
+        row["属性置信度"] = "高"
     refreshed["人工变体刷新时间"] = datetime.now(timezone.utc).isoformat()
     _write_json(result_json, refreshed)
     report = directory / _DOWNLOADS["report_xlsx"][0]
