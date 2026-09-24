@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,6 +20,21 @@ async def lifespan(_: FastAPI):
     ensure_review_rag_schema(rag_engine)
     recover_incomplete_jobs()
     recover_incomplete_flux_jobs()
+    # Hermes Gateway 与 CUA 浏览器网关一律由开发人员手动启动（一次），后端不再自动拉起：
+    # 1) 便于开发人员在自己的终端里直接看到网关日志；
+    # 2) 避免后端启动/重启附带重启网关，打断进行中的 Rufus/Alex 采集会话。
+    # 后端只做“断点恢复”：采集断掉后可从现有断点续跑，不重跑已完成题目。
+    # 自动恢复未完成的Rufus自动采集任务
+    async def _resume_alex_tasks():
+        await asyncio.sleep(3)  # 等服务完全启动
+        try:
+            from app.services.review_intelligence_jobs import recover_alex_auto_jobs
+            recovered = recover_alex_auto_jobs()
+            if recovered > 0:
+                print(f"✅ 已自动恢复 {recovered} 个未完成的Rufus自动采集任务")
+        except Exception as e:
+            print(f"⚠️ 自动恢复采集任务失败: {e}")
+    asyncio.create_task(_resume_alex_tasks())
     yield
 
 

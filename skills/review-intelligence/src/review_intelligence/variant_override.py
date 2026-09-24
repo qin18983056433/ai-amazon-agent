@@ -113,13 +113,16 @@ def parse_manual_input(text: str) -> list[dict[str, Any]]:
         line = raw_line.strip().lstrip("-*•").strip()
         if not line:
             continue
-        match = _ASIN_RE.search(line)
+        # 只把行首的 10 位 token 识别为 ASIN。search() 会把
+        # GALVANIZED、DIMENSIONS 这类英文属性值中的 10 个字符误当成 ASIN，
+        # 进而把一条输入拆成多个空属性条目。
+        match = re.match(r"^(?P<asin>[A-Z0-9]{10})(?=\s|$|[:：=,，-])", line, re.I)
         if not match:
             extra = parse_manual_fields(line)
             if entries and extra:
                 entries[-1]["fields"].extend(extra)
             continue
-        asin = match.group(0).upper()
+        asin = match.group("asin").upper()
         body = line[match.end():].lstrip(" \t:：=,，-")
         entries.append({"asin": asin, "raw_input": raw_line.strip(), "fields": parse_manual_fields(body)})
 

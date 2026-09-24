@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 import re
+import sqlite3
 import time
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
@@ -383,8 +386,8 @@ def request_alex_question_plan(context: dict[str, Any]) -> list[str]:
         '可直接询问Amazon Rufus/Alex的问题。'
         '8个问题必须分别覆盖以下8个维度，每个维度一个问题：'
         '1.购买决策顾虑（价格区间、值不值、要不要买、和竞品比哪个好）；'
-        '2.用户画像（什么样的人在买、什么年龄/职业/场景的用户最适合）；'
-        '3.适用场景（在什么情况下用、露营/围栏/园艺/建筑等具体场景）；'
+        '2.用户画像：要求Rufus返回分人群结构化结果，包含每个人群的占比、年龄区间、性别、职业身份、常见穿搭、购买规格偏好、核心购买诉求；'
+        '3.适用场景：要求Rufus返回分场景结构化结果，包含每个场景的占比、视觉关键词、核心搜索词、ABA排名、适用人群，区分日常场景和节日场景；'
         '4.规格兼容（尺寸/直径/长度对不对、和其他配件能不能搭配）；'
         '5.好评点（用户最常夸什么、哪些方面满意度最高）；'
         '6.差评点（用户最常抱怨什么、哪些方面最容易踩坑）；'
@@ -425,6 +428,17 @@ def request_alex_question_plan(context: dict[str, Any]) -> list[str]:
     raise RuntimeError(f'Hermes 问题计划连续2次不符合5至8题要求{detail}')
 
 
+# 图片类工具会把截图塞进模型上下文；当前模型收到图片会以 400 失败并让整题拿不到回答
+# （实测：vision_analyze 573KB 图片 → deepseek 400 unsupported image）。
+_ALEX_IMAGE_TOOLS_BAN = (
+    '禁止使用任何会把图片送进模型的工具（vision_analyze、browser_vision、'
+    'computer_use 截图或视觉捕获、截图转 base64 等）：当前模型不接受图片，'
+    '一旦触发整题会以 400 失败且拿不到回答；'
+    '页面内容一律用 DOM/文本方式读取（browser_cdp、browser_console、'
+    'browser_snapshot、browser_navigate、browser_click、eval），不要靠截图判断页面状态。'
+)
+
+
 def _alex_acquisition_instructions() -> str:
     return (
         '你是Rufus/Alex购买前问答采集执行器。此任务已经用户确认。'
@@ -434,6 +448,7 @@ def _alex_acquisition_instructions() -> str:
         '禁止修改amazon-alexa-qa及其他Skill，只执行本次浏览器问答。'
         '如果browser-act或CDP浏览器能力不可用，必须立即返回失败；'
         '不得搜索或猜测本地runner路径，不得将Windows路径改写为/c/或/d/。'
+        + _ALEX_IMAGE_TOOLS_BAN +
         '仅允许完成当前一个问题；登录失效、页面阻断或来源无法验证时必须明确报错。'
         '拿到完整回答后，如果input包含callback_url，必须向该地址POST一次完成通知；'
         '请求JSON只能包含input里的question_id，例如{"question_id":"AQ001"}。'
@@ -501,6 +516,84 @@ def stop_alex_acquisition_run(run_id: str) -> dict[str, Any]:
     return _gateway_json('POST', f'/runs/{safe_id}/stop', {})
 
 
+def probe_alex_gateway() -> tuple[bool, str]:
+    """探测本机 Hermes Gateway 是否在线。
+
+    网关由开发人员手动启动（本项目不再自动拉起），所以采集前必须先探测：
+    离线时直接返回可读原因，而不是等到单题采集中途才连接失败。
+    """
+    try:
+        _gateway_json('GET', '/health', timeout=5)
+    except Exception as exc:
+        text = str(exc)
+        # 旧版网关可能没有 /v1/health：只要服务端真的回了 HTTP 状态码，就说明进程在线。
+        if 'HTTP 404' in text or 'HTTP 405' in text:
+            return True, ''
+        return False, text
+    return True, ''
+
+
+def hermes_state_db_path() -> Path:
+    """本机 Hermes 会话库路径（默认 %LOCALAPPDATA%/hermes/state.db，可用配置覆盖）。"""
+    configured = str(getattr(get_settings(), 'hermes_state_db_path', '') or '').strip()
+    if configured:
+        return Path(configured)
+    home = str(os.environ.get('HERMES_HOME') or '').strip()
+    base = Path(home) if home else Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'hermes'
+    return base / 'state.db'
+
+
+def _parse_strict_alex_payload(text: str) -> dict[str, Any] | None:
+    """解析运行产出的严格 JSON 回答；不是回答就返回 None。"""
+    cleaned = str(text or '').strip()
+    if not cleaned.startswith('{'):
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or parsed.get('error'):
+        return None
+    if not str(parsed.get('response') or '').strip():
+        return None
+    return parsed
+
+
+def recover_alex_acquisition_answer(run_id: str) -> dict[str, Any] | None:
+    """从本机 Hermes 会话记录里找回某个 run 已经产出的问答。
+
+    /v1/runs 的状态只存在于网关内存：网关重启后旧 run_id 永远 404，但该 run 的最终
+    回答已经写进会话记录（state.db）。这里按 run_id 取回最后一个可解析的严格 JSON，
+    取不到返回 None，由调用方决定是否重新采集（避免白跑一次 Amazon 采集）。
+    """
+    safe_id = str(run_id or '').strip()
+    if not re.fullmatch(r'run_[A-Za-z0-9]+', safe_id):
+        return None
+    path = hermes_state_db_path()
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f'file:{path.as_posix()}?mode=ro', uri=True, timeout=5)
+    except sqlite3.Error:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT content FROM messages WHERE session_id = ? AND role = 'assistant' "
+            "ORDER BY id DESC LIMIT 5",
+            (safe_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    for (content,) in rows:
+        parsed = _parse_strict_alex_payload(str(content or ''))
+        if parsed is not None:
+            parsed['recovered_from_run'] = safe_id
+            return parsed
+    return None
+
+
 def parse_alex_acquisition_run(result: dict[str, Any]) -> dict[str, Any]:
     return _parse_alex_acquisition_output(str(result.get('output') or ''))
 
@@ -540,6 +633,7 @@ def request_alex_batch_acquisition(context: dict[str, Any], questions: list[str]
                 '不得依据模型知识回答，不得读取密钥、评论正文或修改源码。'
                 '如果browser-act或CDP浏览器能力不可用，必须立即返回失败；'
                 '不得搜索或猜测本地runner路径，不得将Windows路径改写为/c/或/d/。'
+                + _ALEX_IMAGE_TOOLS_BAN +
                 '连续完成以下所有问题，每题都要实际访问Amazon页面获取真实回答；'
                 '登录失效、页面阻断或来源无法验证时，该题标记失败，但继续做下一题。'
                 '成功只返回严格JSON对象，results必须与输入问题一一对应且保持相同顺序：'

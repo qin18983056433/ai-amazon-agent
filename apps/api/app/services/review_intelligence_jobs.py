@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import contextlib
 import difflib
@@ -197,7 +197,7 @@ def refresh_single_asin_cache(job_id: str, asin: str) -> dict[str, Any]:
 
 
 from app.core.config import get_settings
-from app.integrations.hermes_agent import get_alex_acquisition_run, parse_alex_acquisition_run, request_alex_question_plan, request_review_rescue, request_review_stage_supervision, start_alex_acquisition_run, stop_alex_acquisition_run
+from app.integrations.hermes_agent import get_alex_acquisition_run, parse_alex_acquisition_run, probe_alex_gateway, recover_alex_acquisition_answer, request_alex_question_plan, request_review_rescue, request_review_stage_supervision, start_alex_acquisition_run, stop_alex_acquisition_run
 from app.integrations.sellersprite_mcp import REVIEW_PAGE_SIZE, SellerSpriteMCP, extract_rows, extract_total, normalize_review_date, normalize_variant, normalize_sales_trend
 from app.integrations.xydc_mcp import XydcMCP, extract_category_context, extract_child_asins, extract_keyword_terms, provider_error_message, wrap_keyword_payload, wrap_product_payload
 from app.schemas.review_intelligence import ReviewJobOptions
@@ -478,6 +478,18 @@ def _review_probe_fingerprint(row: dict[str, Any]) -> str:
     return "row:" + hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
 
 
+
+def _normalize_attribute_value(k: str, v):
+    """归一化属性值：把 12.0英寸 / 12" / 12inches 统一成 12英寸，避免同类属性拆成两个选项。"""
+    if not v: return v
+    s = str(v).strip()
+    s = re.sub(r'(\d+(?:\.\d+)?)\s*(?:inches?|in\.?|"|英寸|寸)\b', lambda m: f"{float(m.group(1)):g}英寸", s, flags=re.I)
+    s = re.sub(r'(\d+(?:\.\d+)?)\s*(?:centimeters?|cm|厘米)', lambda m: f"{float(m.group(1)):g}厘米", s, flags=re.I)
+    s = re.sub(r'(\d+(?:\.\d+)?)\s*(?:millimeters?|mm|毫米)', lambda m: f"{float(m.group(1)):g}毫米", s, flags=re.I)
+    s = re.sub(r'(\d+)\s*(?:pack|pcs?|pieces?|count|件装|件)', lambda m: f"{m.group(1)}件", s, flags=re.I)
+    return s.strip()
+
+
 def _merge_variant_attributes(
     xydc_variant: dict[str, Any],
     xydc_detail: dict[str, Any],
@@ -495,7 +507,7 @@ def _merge_variant_attributes(
     if isinstance(xydc_variant, dict):
         for k, v in xydc_variant.items():
             if v and str(v).strip():
-                attributes[k] = v
+                attributes[k] = _normalize_attribute_value(k, v)
                 sources.append("西柚变体字段")
                 confidences.append("高")
 
@@ -503,7 +515,7 @@ def _merge_variant_attributes(
     if isinstance(xydc_detail, dict):
         for k, v in xydc_detail.items():
             if v and str(v).strip() and k not in attributes:
-                attributes[k] = v
+                attributes[k] = _normalize_attribute_value(k, v)
                 sources.append("西柚商品详情")
                 confidences.append("高")
 
@@ -516,7 +528,7 @@ def _merge_variant_attributes(
     if isinstance(manual, dict):
         for k, v in manual.items():
             if v and str(v).strip():
-                attributes[k] = v
+                attributes[k] = _normalize_attribute_value(k, v)
                 sources.append("人工确认")
                 confidences.append("高")
 
@@ -4529,14 +4541,18 @@ def parse_alex_qa_bytes(filename: str, data: bytes) -> list[dict[str, Any]]:
 
 
 _CHAT_Q_RE = re.compile(r'^\s*(?:Q|问|问题|买家|用户|消费者)\s*[:：]\s*(.+)$', re.IGNORECASE)
-_CHAT_A_RE = re.compile(r'^\s*(?:A|答|回答|卖家|Alex)\s*[:：]\s*(.+)$', re.IGNORECASE)
+_CHAT_A_RE = re.compile(r'^\s*(?:A|答|回答|卖家|Alex)\s*[:：]\s*(.*)$', re.IGNORECASE)
 _QA_BLOCK_RE = re.compile(r'^\s*(?:customer\s*question|question|买家问题|买家提问|消费者问题)\s*:?\s*$', re.IGNORECASE)
 _MARKDOWN_HEADING_RE = re.compile(r'^\s*(#{1,6})\s+(.+?)\s*$')
 _MARKDOWN_TABLE_SEPARATOR_RE = re.compile(r'^\s*\|?(?:\s*:?-{2,}:?\s*\|){2,}')
 
 
 def _parse_chat_records(lines: list[str]) -> list[dict[str, Any]] | None:
-    """解析聊天记录格式：Q:/A:、问:/答: 等前缀行，A 行追加到最近一条 Q。"""
+    """解析聊天记录格式：Q:/A:、问:/答: 等前缀行。
+
+    A 后的普通行属于同一回答，不能因为问题很短就丢弃长回答；空的 A:
+    允许下一行继续补全，最终统一校验，避免写入空 answer。
+    """
     records: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
     for line in lines:
@@ -4546,8 +4562,17 @@ def _parse_chat_records(lines: list[str]) -> list[dict[str, Any]] | None:
             records.append(cur)
             continue
         ma = _CHAT_A_RE.match(line)
-        if ma and cur is not None and not cur.get('answer'):
-            cur['answer'] = ma.group(1).strip()
+        if ma and cur is not None:
+            value = ma.group(1).strip()
+            cur['answer'] = value
+            cur['_answer_started'] = True
+            continue
+        if cur is not None and cur.get('_answer_started'):
+            value = line.strip()
+            if value:
+                cur['answer'] = f"{cur.get('answer', '').strip()}\n{value}".strip()
+    for record in records:
+        record.pop('_answer_started', None)
     records = [r for r in records if r.get('question')]
     return records or None
 
@@ -4702,6 +4727,8 @@ def parse_alex_qa_text(text: str) -> list[dict[str, Any]]:
         except ValueError:
             records = _parse_plain_material(text)
     for record in records:
+        if not str(record.get('answer') or '').strip():
+            raise ValueError(f"问题“{str(record.get('question') or '')[:40]}”缺少回答内容，未写入空回答")
         if record.get("asin"):
             continue
         matches = set(re.findall(r"\bB0[A-Z0-9]{8}\b", f"{record.get('question', '')} {record.get('answer', '')}".upper()))
@@ -6813,6 +6840,14 @@ def _alex_gateway_preflight() -> tuple[bool, str]:
         return False, "未配置 Hermes Gateway API密钥，无法安全隔离和续接任务会话"
     if not (_alex_skill_root() / "SKILL.md").is_file():
         return False, "amazon-alexa-qa Skill未安装到项目"
+    online, detail = probe_alex_gateway()
+    if not online:
+        return False, (
+            "本机 Hermes Gateway 未启动或无法访问："
+            f"{_safe_error_message(detail, 200)}；"
+            "Gateway 由开发人员手动启动（本项目不再自动拉起），"
+            "请先启动 hermes gateway 再续跑；已完成题目不受影响"
+        )
     return True, "Hermes Gateway配置预检通过；额度、登录和页面状态将在首题校验"
 
 
@@ -6855,57 +6890,80 @@ def _alex_cross_process_gate(job_id: str) -> Iterator[None]:
             continue
 
 
-def _alex_collect_question(
+def _alex_run_gone(exc: Exception) -> bool:
+    """异常是否表示网关注册表里已经查不到这个 run（网关重启/状态被清理）。"""
+    text = str(exc).lower()
+    return "run_not_found" in text or "run not found" in text
+
+
+def _alex_stop_quietly(run_id: str) -> None:
+    """停止远端 run；失败不影响本地断点记录。"""
+    if not run_id:
+        return
+    try:
+        stop_alex_acquisition_run(run_id)
+    except Exception:
+        pass
+
+
+def _alex_wait_for_run(
     job_id: str,
     item: dict[str, Any],
-    question: str,
+    run_id: str,
     state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    run_id = str(item.get("hermes_run_id") or "").strip()
-    if run_id:
-        # A backend restart can happen after Hermes accepted or even completed
-        # the run. Re-attach to that exact run before creating another one.
-        existing = get_alex_acquisition_run(run_id)
-        existing_status = str(existing.get("status") or "unknown").lower()
-        item["hermes_status"] = existing_status
-        if existing_status == "completed":
-            return parse_alex_acquisition_run(existing)
-        if existing_status in {"failed", "cancelled"}:
-            run_id = ""
-            item.pop("hermes_run_id", None)
+    """等单个 Hermes run 结束并取回回答。
 
-    if not run_id:
-        started = start_alex_acquisition_run({
-            "job_id": job_id,
-            "question_id": item.get("id"),
-            "question": question,
-        })
-        run_id = str(started.get("run_id") or "").strip()
-        if not run_id:
-            raise RuntimeError("Hermes Runs API未返回run_id")
-        item.update(hermes_run_id=run_id, hermes_status=str(started.get("status") or "started"))
-        if state is not None:
-            _save_alex_auto_state(job_id, state)
-
+    单次轮询失败（客户端超时、连接抖动）不放弃这次采集：run 可能仍在正常执行，
+    回答只在 run 结束时才可取回——实测两次轮询失败就放弃，会把 10 秒后就能拿到的
+    回答丢掉（AQ007：10:57:32 最后一次成功轮询，run 10:58:26 正常结束，回答被丢）。
+    只有网关明确回报 run 不存在（run_not_found）才交给上层重建。
+    """
     settings = get_settings()
-    deadline = time.monotonic() + max(120, int(settings.hermes_agent_timeout_seconds) * 2)
+    # 判定"卡死"看的是有没有进展，不是跑了多久：真实问答一道题 5~45 分钟很常见
+    # （等 Rufus 流式回答），旧代码固定 600 秒上限会把还在正常工作的 run 掐掉、白丢
+    # 回答；反过来真卡死时又不该干等。所以：空闲超时（默认 240s 无任何进展）+
+    # 一个很宽的硬上限（30 分钟）兜底。判死前先做最后一次取回。
+    idle_timeout = max(
+        30, int(getattr(settings, "review_intelligence_alex_idle_timeout_seconds", 240) or 240)
+    )
+    hard_deadline = time.monotonic() + max(1800, int(settings.hermes_agent_timeout_seconds) * 6)
     next_fallback_poll = 0.0
     consecutive_poll_errors = 0
+    max_poll_errors = 5
+    last_progress = time.monotonic()
+    last_fingerprint: tuple[Any, ...] | None = None
+
+    def _abandon(reason: str) -> None:
+        """停掉远端 run、标记状态后中止本题（断点保留，可续跑）。"""
+        _alex_stop_quietly(run_id)
+        item.update(hermes_status="stopping")
+        if state is not None:
+            _save_alex_auto_state(job_id, state)
+        raise RuntimeError(reason)
+
     while True:
         stopped = _alex_should_stop(job_id)
         if stopped:
-            try:
-                stop_alex_acquisition_run(run_id)
-            except Exception:
-                pass
+            _alex_stop_quietly(run_id)
             raise JobPausedError(f"Alex自动采集已{stopped}")
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if now - last_progress >= idle_timeout:
+            # 长时间无进展：先最后取回一次（可能刚好跑完），拿不到再停掉 run，
+            # 由上层用会话记录抢救回答；都拿不到才判本题失败。
+            latest = None
             try:
-                stop_alex_acquisition_run(run_id)
+                latest = get_alex_acquisition_run(run_id)
             except Exception:
-                pass
-            item.update(hermes_status="stopping")
-            raise RuntimeError("Hermes单题运行超时，已请求停止；可从该题断点续跑")
+                latest = None
+            if latest is not None and str(latest.get("status") or "").lower() == "completed":
+                item["hermes_status"] = "completed"
+                if state is not None:
+                    _save_alex_auto_state(job_id, state)
+                return parse_alex_acquisition_run(latest)
+            _abandon(f"Hermes单题运行 {idle_timeout} 秒无任何进展，已请求停止；可从该题断点续跑")
+        if now >= hard_deadline:
+            _abandon("Hermes单题运行超出硬上限，已请求停止；可从该题断点续跑")
 
         signal_path = _alex_auto_callback_path(job_id, str(item.get("id") or ""))
         callback_received = False
@@ -6925,12 +6983,29 @@ def _alex_collect_question(
         try:
             result = get_alex_acquisition_run(run_id)
             consecutive_poll_errors = 0
-        except Exception:
-            consecutive_poll_errors += 1
-            if consecutive_poll_errors >= 2:
+        except Exception as exc:
+            if _alex_run_gone(exc):
                 raise
-            time.sleep(1.0)
-            continue
+            consecutive_poll_errors += 1
+            if consecutive_poll_errors < max_poll_errors:
+                time.sleep(1.0)
+                continue
+            # 抖动持续到上限：最后核对一次，仍失败才停掉这个 run 并判定本题失败，
+            # 避免留下一个还在跑、却永远没人取结果的孤儿 run。
+            try:
+                result = get_alex_acquisition_run(run_id)
+            except Exception as final_exc:
+                if _alex_run_gone(final_exc):
+                    raise
+                _alex_stop_quietly(run_id)
+                raise
+            consecutive_poll_errors = 0
+        # 进展指纹：网关注册表里的 updated_at 随每次工具事件刷新；只要它在动，这题就还
+        # 活着，不该被空闲超时判死。网关没给 updated_at 时退化成只看硬上限。
+        fingerprint = (result.get("updated_at"), result.get("last_event"), str(result.get("status") or ""))
+        if result.get("updated_at") is None or fingerprint != last_fingerprint:
+            last_fingerprint = fingerprint
+            last_progress = time.monotonic()
         run_status = str(result.get("status") or "unknown").lower()
         item["hermes_status"] = run_status
         if state is not None:
@@ -6940,12 +7015,102 @@ def _alex_collect_question(
         if run_status in {"failed", "cancelled"}:
             raise RuntimeError(str(result.get("error") or f"Hermes run {run_status}"))
         if run_status == "waiting_for_approval":
-            try:
-                stop_alex_acquisition_run(run_id)
-            except Exception:
-                pass
+            _alex_stop_quietly(run_id)
             raise RuntimeError("Hermes请求了非预期人工审批，运行已停止")
         time.sleep(1.0)
+
+
+def _alex_collect_question(
+    job_id: str,
+    item: dict[str, Any],
+    question: str,
+    state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    # Hermes 只在内存里保留 run 状态：网关重启后旧 run_id 永远查不到（HTTP 404
+    # run_not_found）。处理顺序是：① 先从本机 Hermes 会话记录里把该 run 已经产出的
+    # 回答取回（零成本，run 常常已经跑完）；② 取不到才丢断点、清空 hermes_run_id 并
+    # 重建一次本题的采集（上限 1 次）。否则每次续跑都会死死卡在同一个死 run_id 上
+    # （实测连报 13 次 404、13 次整题重跑，无法自行恢复）。
+    def _recover_answer(lost_run_id: str) -> dict[str, Any] | None:
+        recovered = recover_alex_acquisition_answer(lost_run_id)
+        if recovered is None:
+            return None
+        item["hermes_status"] = "recovered"
+        if state is not None:
+            _save_alex_auto_state(job_id, state)
+        return recovered
+
+    def _drop_lost_run() -> None:
+        # run 已经不在网关注册表里（不存在的东西没有可停的）：只清本地断点即可，
+        # 否则每次续跑都会多打一次注定 404 的 stop 请求，把真正的故障掩盖在噪声里。
+        item.update(hermes_status="lost")
+        item.pop("hermes_run_id", None)
+        if state is not None:
+            _save_alex_auto_state(job_id, state)
+
+    for rebuild in range(2):
+        run_id = str(item.get("hermes_run_id") or "").strip()
+        if run_id:
+            # A backend restart can happen after Hermes accepted or even completed
+            # the run. Re-attach to that exact run before creating another one.
+            try:
+                existing = get_alex_acquisition_run(run_id)
+            except Exception as exc:
+                if not _alex_run_gone(exc):
+                    raise
+                existing = None
+            if existing is None:
+                recovered = _recover_answer(run_id)
+                if recovered is not None:
+                    return recovered
+                _drop_lost_run()
+                run_id = ""
+            else:
+                existing_status = str(existing.get("status") or "unknown").lower()
+                item["hermes_status"] = existing_status
+                if existing_status == "completed":
+                    return parse_alex_acquisition_run(existing)
+                if existing_status in {"failed", "cancelled"}:
+                    item.pop("hermes_run_id", None)
+                    run_id = ""
+
+        if not run_id:
+            started = start_alex_acquisition_run({
+                "job_id": job_id,
+                "question_id": item.get("id"),
+                "question": question,
+            })
+            run_id = str(started.get("run_id") or "").strip()
+            if not run_id:
+                raise RuntimeError("Hermes Runs API未返回run_id")
+            item.update(hermes_run_id=run_id, hermes_status=str(started.get("status") or "started"))
+            if state is not None:
+                _save_alex_auto_state(job_id, state)
+
+        try:
+            return _alex_wait_for_run(job_id, item, run_id, state)
+        except JobPausedError:
+            raise
+        except Exception as exc:
+            if not _alex_run_gone(exc):
+                # 运行被判卡死/超时并已停掉：先按 run_id 从 Hermes 会话记录抢救回答，
+                # 抢救到就算这题成功（不浪费已经产出的内容），拿不到才认失败。
+                recovered = _recover_answer(run_id)
+                if recovered is not None:
+                    return recovered
+                raise
+            recovered = _recover_answer(run_id)
+            if recovered is not None:
+                return recovered
+            _drop_lost_run()
+            if rebuild:
+                raise RuntimeError(
+                    "Hermes run 连续丢失（Gateway 可能反复重启），已清空本题断点；"
+                    "Gateway 稳定后续跑会重新采集本题"
+                ) from exc
+            continue
+
+    raise RuntimeError("Alex采集未能取回结果")
 
 
 def _alex_gateway_connection_failed(exc: Exception) -> bool:

@@ -6,6 +6,12 @@ def main():
     js = r"""
     (function() {
       try {
+        // 自动检测：如果当前在浏览器内部页面，自动跳回Amazon
+        const currentUrl = window.location.href;
+        if (currentUrl.startsWith('edge://') || currentUrl.startsWith('chrome://') || currentUrl.startsWith('about:') || currentUrl.startsWith('devtools://')) {
+          window.location.href = 'https://www.amazon.com/';
+          return JSON.stringify({error: true, autoRedirected: true, message: '检测到内部页面，已自动跳回Amazon'});
+        }
         const statusEl = document.querySelector('.rufus-status-sr-only');
         if (!statusEl) return JSON.stringify({error: true, message: 'Alexa status element not found - panel may be closed'});
         const statusText = statusEl.textContent.trim();
@@ -16,8 +22,6 @@ def main():
         if (!activeTurn) return JSON.stringify({error: true, message: 'No active conversation turn found'});
         const questionEl = activeTurn.querySelector('.rufus-customer-text-wrap');
         const question = questionEl ? questionEl.textContent.trim() : '';
-        // Answer is in direct children that are NOT the question (.rufus-html-turn-start)
-        // and NOT the suggestion/feedback sections (.rufus-html-turn)
         const answerParts = Array.from(activeTurn.children)
           .filter(el => !el.classList.contains('rufus-html-turn-start') && !el.classList.contains('rufus-html-turn'))
           .map(el => el.textContent.trim())

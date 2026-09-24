@@ -14,6 +14,12 @@ def main():
     js = f"""
     (function() {{
       try {{
+        // 自动检测：如果当前在浏览器内部页面，自动跳回Amazon
+        const currentUrl = window.location.href;
+        if (currentUrl.startsWith('edge://') || currentUrl.startsWith('chrome://') || currentUrl.startsWith('about:') || currentUrl.startsWith('devtools://')) {{
+          window.location.href = 'https://www.amazon.com/';
+          return JSON.stringify({{error: true, autoRedirected: true, message: '检测到内部页面，已自动跳回Amazon，请稍等'}});
+        }}
         const el = document.getElementById('rufus-text-area');
         if (!el) return JSON.stringify({{error: true, message: 'Alexa textarea not found - panel may be closed'}});
         const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;

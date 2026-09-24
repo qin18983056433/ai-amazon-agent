@@ -478,7 +478,18 @@ async function send(text?: string) {
     if (pendingVariantOverride.value && /^(开始分析|确认|保存)$/i.test(q.replace(/\s+/g, ''))) {
       try {
         for (const entry of pendingVariantOverride.value) {
-          const attributes = Object.fromEntries(entry.fields.filter(field => field.字段 && field.值).map(field => [field.字段, field.值]))
+          // 解析器允许无法可靠命名的动态字段进入“未命名属性”；不能因为字段名为空
+          // 就把整条确认结果变成空字典（后端会以 422 拒绝保存）。确认层给它一个
+          // 稳定的临时键，后端仍会保留原始值，运营可在后续报表中继续修正名称。
+          const attributes = Object.fromEntries(
+            (entry.fields || [])
+              .filter(field => field && field.值)
+              .map((field, index) => [String(field.字段 || field.field || `未命名属性${index + 1}`), String(field.值)]),
+          )
+          if (!Object.keys(attributes).length) {
+            pushSystem(`ASIN ${entry.asin} 没有识别到有效变体值，请补充“属性：值”后再确认。`)
+            continue
+          }
           await saveVariantOverride(props.jobId, entry.asin, attributes, entry.raw_input)
         }
         pushSystem('人工变体已写入任务缓存。请重新生成评论分析报告后下载新版文件；原 MCP 字段未被覆盖。')

@@ -347,3 +347,266 @@ def test_startup_recovery_saves_completed_remote_run_before_resume(monkeypatch, 
     assert saved["questions"][1]["answer_saved"] is True
     assert saved_rows[0]["answer"] == "A2"
     assert launched == [job_id]
+
+
+def _alex_settings(timeout=1):
+    return SimpleNamespace(hermes_agent_timeout_seconds=timeout, review_intelligence_queue_poll_seconds=0.01)
+
+
+def test_collect_question_rebuilds_run_after_gateway_lost_it(monkeypatch, tmp_path):
+    """网关重启后旧 run_id 永远 404：必须丢掉断点并重新采集，而不是每次都失败。"""
+    monkeypatch.setattr(jobs, "_job_dir", lambda _job_id: tmp_path)
+    monkeypatch.setattr(jobs, "get_settings", lambda: _alex_settings())
+    monkeypatch.setattr(jobs, "_alex_should_stop", lambda _job_id: "")
+    monkeypatch.setattr(jobs.time, "sleep", lambda *_args: None)
+    started = []
+
+    def _start(context):
+        started.append(context)
+        return {"run_id": f"run_new{len(started)}", "status": "started"}
+
+    monkeypatch.setattr(jobs, "start_alex_acquisition_run", _start)
+
+    def _get(run_id):
+        if run_id == "run_dead":
+            raise RuntimeError(
+                'Hermes Runs API HTTP 404: {"error": {"message": "Run not found: run_dead", '
+                '"code": "run_not_found"}}'
+            )
+        return {"run_id": run_id, "status": "completed", "output": "{}"}
+
+    monkeypatch.setattr(jobs, "get_alex_acquisition_run", _get)
+    monkeypatch.setattr(jobs, "parse_alex_acquisition_run", lambda _result: {"response": "重建后的回答"})
+    stopped = []
+    monkeypatch.setattr(jobs, "stop_alex_acquisition_run", lambda run_id: stopped.append(run_id) or {"status": "stopping"})
+
+    item = {"id": "AQ007", "hermes_run_id": "run_dead", "hermes_status": "running"}
+    result = jobs._alex_collect_question("job-1", item, "是否耐用？")
+
+    assert result["response"] == "重建后的回答"
+    assert len(started) == 1
+    assert item["hermes_run_id"] == "run_new1"
+    assert stopped == []  # 已丢失的 run 无可停：不该再打注定 404 的 stop 请求
+
+
+def test_collect_question_survives_transient_poll_failures(monkeypatch, tmp_path):
+    """两次轮询抖动不能丢回答：run 仍在跑，回答稍后才可取回。"""
+    monkeypatch.setattr(jobs, "_job_dir", lambda _job_id: tmp_path)
+    monkeypatch.setattr(jobs, "get_settings", lambda: _alex_settings())
+    monkeypatch.setattr(jobs, "_alex_should_stop", lambda _job_id: "")
+    monkeypatch.setattr(jobs.time, "sleep", lambda *_args: None)
+    monkeypatch.setattr(jobs, "start_alex_acquisition_run", lambda _context: {"run_id": "run_1", "status": "started"})
+    calls = {"n": 0}
+
+    def _get(run_id):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise RuntimeError("Hermes Runs API连接失败：<urlopen error timed out>")
+        return {"run_id": run_id, "status": "completed", "output": "{}"}
+
+    monkeypatch.setattr(jobs, "get_alex_acquisition_run", _get)
+    monkeypatch.setattr(jobs, "parse_alex_acquisition_run", lambda _result: {"response": "抖动后取回的回答"})
+
+    item = {"id": "AQ007"}
+    result = jobs._alex_collect_question("job-1", item, "是否耐用？")
+
+    assert result["response"] == "抖动后取回的回答"
+    assert calls["n"] == 3
+
+
+def test_collect_question_stops_orphan_run_when_poll_keeps_failing(monkeypatch, tmp_path):
+    """轮询持续失败到底：停掉远端 run，不留孤儿采集，题目标失败可续跑。"""
+    monkeypatch.setattr(jobs, "_job_dir", lambda _job_id: tmp_path)
+    monkeypatch.setattr(jobs, "get_settings", lambda: _alex_settings())
+    monkeypatch.setattr(jobs, "_alex_should_stop", lambda _job_id: "")
+    monkeypatch.setattr(jobs.time, "sleep", lambda *_args: None)
+    monkeypatch.setattr(jobs, "start_alex_acquisition_run", lambda _context: {"run_id": "run_1", "status": "started"})
+    monkeypatch.setattr(
+        jobs,
+        "get_alex_acquisition_run",
+        lambda _run_id: (_ for _ in ()).throw(RuntimeError("Hermes Runs API连接失败：<urlopen error timed out>")),
+    )
+    stopped = []
+    monkeypatch.setattr(jobs, "stop_alex_acquisition_run", lambda run_id: stopped.append(run_id) or {"status": "stopping"})
+
+    item = {"id": "AQ007"}
+    with pytest.raises(RuntimeError):
+        jobs._alex_collect_question("job-1", item, "是否耐用？")
+
+    assert stopped == ["run_1"]
+
+
+def _fake_clock(step=5.0):
+    """每次调用 monotonic 前进 step 秒，让空闲/硬上限判定在测试里真的跑到。"""
+    state = {"t": 0.0}
+
+    def _monotonic():
+        state["t"] += step
+        return state["t"]
+
+    return _monotonic
+
+
+def test_idle_run_is_stopped_and_answer_rescued_from_session_log(monkeypatch, tmp_path):
+    """真卡死（长时间零进展）：停掉该 run，并先从 Hermes 会话记录抢救已产出的回答。"""
+    monkeypatch.setattr(jobs, "_job_dir", lambda _job_id: tmp_path)
+    monkeypatch.setattr(jobs, "get_settings", lambda: _alex_settings())
+    monkeypatch.setattr(jobs, "_alex_should_stop", lambda _job_id: "")
+    monkeypatch.setattr(jobs.time, "sleep", lambda *_args: None)
+    monkeypatch.setattr(jobs.time, "monotonic", _fake_clock())
+    monkeypatch.setattr(jobs, "start_alex_acquisition_run", lambda _context: {"run_id": "run_1", "status": "started"})
+    monkeypatch.setattr(jobs, "recover_alex_acquisition_answer", lambda _run_id: {"response": "会话记录里的回答"})
+    # 状态一直 running 且 updated_at 不变 -> 零进展
+    monkeypatch.setattr(
+        jobs, "get_alex_acquisition_run",
+        lambda rid: {"run_id": rid, "status": "running", "updated_at": 111.0},
+    )
+    stopped = []
+    monkeypatch.setattr(jobs, "stop_alex_acquisition_run", lambda rid: stopped.append(rid) or {"status": "stopping"})
+
+    item = {"id": "AQ006"}
+    result = jobs._alex_collect_question("job-1", item, "是否耐用？")
+
+    assert result["response"] == "会话记录里的回答"
+    assert stopped == ["run_1"]  # 卡死的 run 被停掉，不留孤儿
+    assert item["hermes_status"] == "recovered"
+
+
+def test_long_but_progressing_run_is_not_killed(monkeypatch, tmp_path):
+    """长但一直在进展的 run 不能被掐：旧代码 600 秒总时长上限会白丢回答。"""
+    monkeypatch.setattr(jobs, "_job_dir", lambda _job_id: tmp_path)
+    monkeypatch.setattr(jobs, "get_settings", lambda: _alex_settings())
+    monkeypatch.setattr(jobs, "_alex_should_stop", lambda _job_id: "")
+    monkeypatch.setattr(jobs.time, "sleep", lambda *_args: None)
+    monkeypatch.setattr(jobs.time, "monotonic", _fake_clock())
+    monkeypatch.setattr(jobs, "start_alex_acquisition_run", lambda _context: {"run_id": "run_1", "status": "started"})
+    monkeypatch.setattr(jobs, "recover_alex_acquisition_answer", lambda _run_id: None)
+    polls = {"n": 0}
+
+    def _get(rid):
+        polls["n"] += 1
+        if polls["n"] < 80:  # 80 次 × 10 秒 ≈ 800 秒，明显超过旧的 600 秒总上限
+            return {"run_id": rid, "status": "running", "updated_at": float(polls["n"])}
+        return {"run_id": rid, "status": "completed", "updated_at": 999.0, "output": "{}"}
+
+    monkeypatch.setattr(jobs, "get_alex_acquisition_run", _get)
+    monkeypatch.setattr(jobs, "parse_alex_acquisition_run", lambda _result: {"response": "长跑后的回答"})
+    stopped = []
+    monkeypatch.setattr(jobs, "stop_alex_acquisition_run", lambda rid: stopped.append(rid) or {"status": "stopping"})
+
+    item = {"id": "AQ007"}
+    result = jobs._alex_collect_question("job-1", item, "是否耐用？")
+
+    assert result["response"] == "长跑后的回答"
+    assert polls["n"] == 80
+    assert stopped == []
+
+
+def test_collect_question_recovers_answer_from_session_log_when_run_lost(monkeypatch, tmp_path):
+    """网关重启后 run 404：先从 Hermes 会话记录零成本取回回答，不重新采集。"""
+    monkeypatch.setattr(jobs, "_job_dir", lambda _job_id: tmp_path)
+    monkeypatch.setattr(jobs, "get_settings", lambda: _alex_settings())
+    monkeypatch.setattr(jobs, "_alex_should_stop", lambda _job_id: "")
+    monkeypatch.setattr(jobs.time, "sleep", lambda *_args: None)
+    monkeypatch.setattr(
+        jobs,
+        "get_alex_acquisition_run",
+        lambda _run_id: (_ for _ in ()).throw(
+            RuntimeError('Hermes Runs API HTTP 404: {"error": {"code": "run_not_found"}}')
+        ),
+    )
+    monkeypatch.setattr(jobs, "recover_alex_acquisition_answer", lambda run_id: {
+        "question": "是否耐用？", "response": "会话记录里的回答", "recovered_from_run": run_id,
+    })
+    monkeypatch.setattr(
+        jobs,
+        "start_alex_acquisition_run",
+        lambda _context: (_ for _ in ()).throw(AssertionError("已取回回答，不应重新采集")),
+    )
+
+    item = {"id": "AQ007", "hermes_run_id": "run_dead", "hermes_status": "running"}
+    result = jobs._alex_collect_question("job-1", item, "是否耐用？")
+
+    assert result["response"] == "会话记录里的回答"
+    assert item["hermes_run_id"] == "run_dead"  # 保留原 run，便于追溯
+    assert item["hermes_status"] == "recovered"
+
+
+def test_collect_question_rebuilds_when_session_log_has_no_answer(monkeypatch, tmp_path):
+    """会话记录里也找不到回答时，才重建采集。"""
+    monkeypatch.setattr(jobs, "_job_dir", lambda _job_id: tmp_path)
+    monkeypatch.setattr(jobs, "get_settings", lambda: _alex_settings())
+    monkeypatch.setattr(jobs, "_alex_should_stop", lambda _job_id: "")
+    monkeypatch.setattr(jobs.time, "sleep", lambda *_args: None)
+    monkeypatch.setattr(jobs, "recover_alex_acquisition_answer", lambda _run_id: None)
+    started = []
+
+    def _start(context):
+        started.append(context)
+        return {"run_id": "run_new1", "status": "started"}
+
+    monkeypatch.setattr(jobs, "start_alex_acquisition_run", _start)
+
+    def _get(run_id):
+        if run_id == "run_dead":
+            raise RuntimeError('Hermes Runs API HTTP 404: {"code": "run_not_found"}')
+        return {"run_id": run_id, "status": "completed", "output": "{}"}
+
+    monkeypatch.setattr(jobs, "get_alex_acquisition_run", _get)
+    monkeypatch.setattr(jobs, "parse_alex_acquisition_run", lambda _result: {"response": "重采的回答"})
+
+    item = {"id": "AQ007", "hermes_run_id": "run_dead"}
+    result = jobs._alex_collect_question("job-1", item, "是否耐用？")
+
+    assert result["response"] == "重采的回答"
+    assert len(started) == 1
+    assert item["hermes_run_id"] == "run_new1"
+
+
+def test_acquisition_instructions_ban_image_tools():
+    """禁止把图片送进模型：deepseek 收到图片会 400，整题拿不到回答（今天 13:18 实测）。"""
+    from app.integrations.hermes_agent import _alex_acquisition_instructions
+
+    text = _alex_acquisition_instructions()
+
+    assert "禁止使用任何会把图片送进模型的工具" in text
+    assert "vision_analyze" in text
+
+
+def test_auto_preflight_reports_gateway_offline(monkeypatch, tmp_path):
+    """Gateway 由开发人员手动启动：没起网关时要给出可读原因，而不是中途连接失败。"""
+    skill_root = tmp_path / "amazon-alexa-qa"
+    skill_root.mkdir()
+    (skill_root / "SKILL.md").write_text("# skill", encoding="utf-8")
+    settings = SimpleNamespace(
+        review_intelligence_alex_auto_enabled=True,
+        hermes_agent_base_url_stripped="http://127.0.0.1:8642/v1",
+        hermes_agent_api_key="k" * 32,
+        review_intelligence_alex_skill_root=str(skill_root),
+    )
+    monkeypatch.setattr(jobs, "get_settings", lambda: settings)
+    monkeypatch.setattr(jobs, "probe_alex_gateway", lambda: (False, "Hermes Runs API连接失败：connection refused"))
+
+    ready, message = jobs._alex_gateway_preflight()
+
+    assert ready is False
+    assert "手动启动" in message
+    assert "续跑" in message
+
+
+def test_auto_preflight_passes_when_gateway_is_online(monkeypatch, tmp_path):
+    skill_root = tmp_path / "amazon-alexa-qa"
+    skill_root.mkdir()
+    (skill_root / "SKILL.md").write_text("# skill", encoding="utf-8")
+    settings = SimpleNamespace(
+        review_intelligence_alex_auto_enabled=True,
+        hermes_agent_base_url_stripped="http://127.0.0.1:8642/v1",
+        hermes_agent_api_key="k" * 32,
+        review_intelligence_alex_skill_root=str(skill_root),
+    )
+    monkeypatch.setattr(jobs, "get_settings", lambda: settings)
+    monkeypatch.setattr(jobs, "probe_alex_gateway", lambda: (True, ""))
+
+    ready, _message = jobs._alex_gateway_preflight()
+
+    assert ready is True

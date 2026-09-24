@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     hermes_agent_api_key: str = ""
     hermes_agent_model: str = "hermes-agent"
     hermes_agent_timeout_seconds: int = 300
+    # 本机 Hermes 会话库（run 状态只在网关内存里，网关重启后靠它找回已产出的回答）
+    hermes_state_db_path: str = ""
+    # 单题采集多久没有任何进展才算卡死（真实问答常跑 5~45 分钟，不能按总时长掐）
+    review_intelligence_alex_idle_timeout_seconds: int = 240
 
     image_agent_base_url: str = "https://api.ephone.ai/v1"
     image_agent_api_key: str = ""

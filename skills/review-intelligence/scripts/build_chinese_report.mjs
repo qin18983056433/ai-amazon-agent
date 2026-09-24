@@ -146,13 +146,13 @@ const evidenceKeys = value => {
       for (const row of evidenceRows) {
         if (asins.size && !asins.has(String(row.asin || ""))) continue;
         if (type && String(row.type || row.type_zh || "") !== type) continue;
-        // 模糊匹配细标签，不要要求完全一模一样，只要核心关键词匹配上就行
+        // 证据导航必须与细标签同口径，避免短词把其它标签的评论全部吸进来。
         const rowEn = String(row.fine_label_en || "").toLowerCase().replace(/\s+/g, "");
         const rowZh = String(row.fine_label_zh || "").replace(/\s+/g, "");
         const fineEnNorm = fineEn.toLowerCase().replace(/\s+/g, "");
         const fineZhNorm = fineZh.replace(/\s+/g, "");
-        const matchEn = fineEnNorm && rowEn.includes(fineEnNorm);
-        const matchZh = fineZhNorm && rowZh.includes(fineZhNorm);
+        const matchEn = fineEnNorm && (rowEn === fineEnNorm || (fineEnNorm.length >= 6 && rowEn.includes(fineEnNorm)) || (rowEn.length >= 6 && fineEnNorm.includes(rowEn)));
+        const matchZh = fineZhNorm && (rowZh === fineZhNorm || (fineZhNorm.length >= 6 && rowZh.includes(fineZhNorm)) || (rowZh.length >= 6 && fineZhNorm.includes(rowZh)));
         if (matchEn || matchZh) {
           const id = evidenceId(row); if (id) keys.add(String(id));
         }
@@ -452,7 +452,8 @@ const attributeDefinitions = inferredAttributeDefinitions()
   .filter(x=>x.用于筛选 && Array.isArray(x.可选值) && x.可选值.length>1)
   .map(item=>({...item,可选值:[...new Set(item.可选值.map(normalizeFacetValue))].sort(naturalFacetSort)}))
   .sort((a,b)=>Number(b.覆盖率||0)-Number(a.覆盖率||0) || Number(b.覆盖父体数||0)-Number(a.覆盖父体数||0) || Number(b.可选值?.length||0)-Number(a.可选值?.length||0) || String(a.字段).localeCompare(String(b.字段)))
-  .slice(0,5);
+  // 保留所有由实际数据发现的动态属性；不能截断为前 5 个，否则颜色、包装数量等
+  // 业务关键字段会从报表和筛选器中消失。字段仍完全由输入数据驱动。
 const selectorCells = new Map(attributeDefinitions.map((item,index)=>[String(item.字段),`$E$${3+index}`]));
 const selectorEligibilityFormula = (attrStartColumn, row) => {
   if (!attributeDefinitions.length) return '=IF(TRUE,"命中","未命中")';
@@ -1070,7 +1071,7 @@ if (aggregates.length) {
 //   };
 // 
 //   let nextRow = 1;
-//   if (sceneSummary.length) {
+//   if (false) {
 //     const headers = ["场景英文","场景中文","视觉关键词","人群受众","人群画像（评论场景依据）","唯一提及数","原始加权提及数","核心搜索词","ABA排名","涉及ASIN","置信度"];
 //     const rows = sceneSummary.map(x=>{ const keyword=keywordForInsight(x); return [x.canonical_en,x.canonical_zh,x.visual_keywords||"",x.audience||"",x.profile_evidence||"",x.mention_count,x.original_mention_count||x.mention_count,keyword?.核心搜索词||"",keyword?.ABA排名??null,x.asin,x.confidence]; });
 //     const section = addSection("核心场景", nextRow, headers, rows, [32,26,28,28,52,16,18,24,14,18,18], sceneSummary);
@@ -1326,7 +1327,7 @@ if (variantOverview.length) {
   const variantPng = await workbook.render({ sheetName: "型号与样本概览", range: "A1:Y20", scale: 0.8, format: "png" });
   await fs.writeFile(path.join(get("render-dir"), "型号与样本概览.png"), new Uint8Array(await variantPng.arrayBuffer()));
 }
-if (sceneSummary.length) {
+if (false) {
   // 证据量大时 autoCrop=all 会生成超长位图，影响报告任务完成；预览只截取首屏，完整数据仍保留在 XLSX。
 //   const overallScenePng = await workbook.render({ sheetName: "整体总结-场景人群", range: "A1:Q40", scale: 0.75, format: "png" });
 //   await fs.writeFile(path.join(get("render-dir"), "整体总结-场景人群.png"), new Uint8Array(await overallScenePng.arrayBuffer()));
@@ -1344,3 +1345,4 @@ const salesCheck = !inspectEnabled
     : {ndjson:"未生成ASIN销量分析：没有可用销量数据"});
 const errors = inspectEnabled ? await workbook.inspect({ kind: "match", searchTerm: "#REF!|#DIV/0!|#VALUE!|#NAME\\?|#N/A", options: { useRegex: true, maxResults: 100 }, summary: "公式错误扫描" }) : inspectNote;
 console.log(JSON.stringify({check:check.ndjson,salesCheck:salesCheck.ndjson,errors:errors.ndjson,sheets:workbook.worksheets.items.map(x=>x.name)},null,2));
+
