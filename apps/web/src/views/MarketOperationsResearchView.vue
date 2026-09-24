@@ -257,6 +257,13 @@ onUnmounted(stopPolling)
         <aside class="research-output-column">
           <div class="output-column-heading"><div><span>RESULTS</span><h2>结果输出</h2></div><p>清洗文件、数据汇总与报告会显示在这里</p></div>
           <MarketResearchJobPanel :job="currentJob" />
+          <RouterLink
+            v-if="currentJob?.status === 'completed'"
+            class="review-handoff-button"
+            :to="{ path: '/workspace/review-insights/operations', query: { market_job_id: currentJob.id } }"
+          >
+            使用本次市场调研进行评论分析 →
+          </RouterLink>
           <div v-if="!currentJob" class="empty-result-state"><div>↗</div><strong>还没有任务结果</strong><p>在左侧发送消息或上传文件开始调研。</p></div>
           <details class="compact-history">
             <summary>最近任务（{{ history.length }}）</summary>
@@ -269,4 +276,8 @@ onUnmounted(stopPolling)
   </main>
 </template>
 
-<style>@import '../styles/market-research.css';</style>
+<style>
+@import '../styles/market-research.css';
+.review-handoff-button{display:block;margin-top:14px;padding:11px 14px;border:1px solid rgba(96,165,250,.45);border-radius:10px;color:#bfdbfe;background:rgba(37,99,235,.16);text-decoration:none;font-weight:600;text-align:center;}
+.review-handoff-button:hover{background:rgba(37,99,235,.28);}
+</style>

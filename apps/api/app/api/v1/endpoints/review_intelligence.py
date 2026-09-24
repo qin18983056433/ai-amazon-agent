@@ -54,7 +54,7 @@ async def start_review_job(
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f'分析参数无效: {exc}') from exc
     try:
-        return ReviewJobStatus.model_validate(await create_job(options, files))
+        return ReviewJobStatus.model_validate(await create_job(options, files, owner_id=current_user.id))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
