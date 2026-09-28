@@ -100,7 +100,11 @@ class XydcMCP(SellerSpriteMCP):
 
 
 def extract_child_asins(payload: Any, input_asin: str) -> list[str]:
-    candidates: list[str] = []
+    # 父 ASIN本身也是一个可分析的子体单元。MCP返回变体列表时通常只
+    # 返回真正的 child ASIN，必须显式把输入 ASIN保留，否则父体评论和
+    # 父体自身的型号会在展开后丢失。
+    parent = input_asin.strip().upper()
+    candidates: list[str] = [parent] if len(parent) == 10 and parent.isalnum() else []
     child_keys = {"childasin", "child_asin", "childasins", "child_asins", "children", "variations"}
 
     def visit(value: Any, context: str = "") -> None:
@@ -118,7 +122,7 @@ def extract_child_asins(payload: Any, input_asin: str) -> list[str]:
                 visit(item, context)
         elif isinstance(value, str) and context == "child":
             token = value.strip().upper()
-            if len(token) == 10 and token.isalnum() and token != input_asin.upper():
+            if len(token) == 10 and token.isalnum():
                 candidates.append(token)
     visit(payload)
     return list(dict.fromkeys(candidates))
