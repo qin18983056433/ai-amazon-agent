@@ -1,4 +1,4 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { fetchAdminSkills, type SkillSummaryItem } from '../api/adminSkills'
 import { fetchMe, hasToken } from '../api/auth'
@@ -15,7 +15,7 @@ onMounted(async () => {
   try {
     const user = await fetchMe()
     if (!user.is_superuser) return
-    adminSkills.value = await fetchAdminSkills()
+    const allSkills = await fetchAdminSkills(); adminSkills.value = Array.isArray(allSkills) ? allSkills.filter(s => s.module_key === "operations" || s.module_key === "product_selection") : []()
   } catch (err) {
     skillLoadError.value = err instanceof Error ? err.message : 'Skill 运行说明加载失败'
   }

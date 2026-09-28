@@ -747,7 +747,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="alex?.exports?.length" class="alex-exports">
         <span>筛选报告历史</span>
-        <a v-for="item in alex.exports.slice(0, 3)" :key="item.export_id" :href="item.download" target="_blank" rel="noopener noreferrer">
+        <a v-for="item in alex.exports" :key="item.export_id" :href="item.download" target="_blank" rel="noopener noreferrer">
           {{ item.criteria.join(' + ') }}（{{ item.matched_reviews }}条）
         </a>
       </div>
@@ -1129,7 +1129,7 @@ onBeforeUnmount(() => {
 }
 .bubble :deep(.h3) { font-size: 13.5px; font-weight: 700; color: #f1f5f9; margin: 6px 0 4px; }
 .bubble :deep(.tbl) {
-  overflow-x: hidden;
+  overflow-x: auto;
   margin: 8px 0;
   border: 1px solid rgba(148, 163, 184, 0.22);
   border-radius: 9px;
@@ -1222,15 +1222,29 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 5px 15px 7px;
-  overflow-x: hidden;
+  overflow-x: scroll;
+  overflow-y: hidden;
   border-bottom: 1px solid rgba(148, 163, 184, 0.12);
   background: rgba(15, 23, 42, 0.38);
   font-size: 10.5px;
-  scrollbar-width: thin;
 }
+.alex-exports::-webkit-scrollbar { height: 4px; }
+.alex-exports::-webkit-scrollbar-track { background: rgba(59,130,246,0.15); }
+.alex-exports::-webkit-scrollbar-thumb { background: #3b82f6; border-radius: 2px; }
 .alex-exports span { color: #94a3b8; white-space: nowrap; }
 .alex-exports a { color: #93c5fd; white-space: nowrap; text-decoration: none; }
 .alex-exports a:hover { color: #dbeafe; text-decoration: underline; }
+.alex-exports::-webkit-scrollbar {
+  height: 4px;
+}
+.alex-exports::-webkit-scrollbar-track {
+  background: rgba(59, 130, 246, 0.1);
+  border-radius: 2px;
+}
+.alex-exports::-webkit-scrollbar-thumb {
+  background: #3b82f6;
+  border-radius: 2px;
+}
 .custom-filter-input {
   max-width: 180px;
   border: 1px solid rgba(129,140,248,0.35);

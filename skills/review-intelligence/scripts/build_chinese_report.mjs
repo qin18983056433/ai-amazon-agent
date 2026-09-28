@@ -44,6 +44,8 @@ const canonicalFacet = (rawField,rawValue) => {
   if(["x","by","×"].includes(String(value).trim().toLowerCase())) return {字段:"",值:""};
   const lowered=field.toLowerCase();
   const numberedSize=field.match(/^尺寸(?:\([^)]*\))?(\d+)$/i);
+  // 编号尺寸只用于兼容供应商字段；真正的长度、直径、宽度等语义
+  // 仍由各自的规范字段承载，不能把多个值拼到同一单元格。
   if(numberedSize) return {字段:/(?:ml|毫升|\d\s*l|升)\b/i.test(String(rawValue))?"容量":`尺寸${numberedSize[1]}`,值:value};
   const aliases=[
     [/colour|color|颜色/,"颜色"],[/shape|形状/,"形状"],[/style|款式/,"款式"],[/pattern|图案/,"图案"],
@@ -68,11 +70,13 @@ const normalizeVariantAttributes = attributes => {
     const dedupe=`${normalized.字段}\u0000${normalized.值}`;
     if(seen.has(dedupe)) continue;
     seen.add(dedupe);
-    const previous=result.find(row=>row.字段===normalized.字段 && row.值!==normalized.值);
+    const previous=result.find(row=>row.字段===normalized.字段);
     if(previous) {
-      const count=(fieldCounts.get(normalized.字段)||1)+1; fieldCounts.set(normalized.字段,count);
-      normalized.字段=`${normalized.字段}${count}`;
-    } else fieldCounts.set(normalized.字段,1);
+      // 同一规范字段只保留一个值；调用方已按来源优先级排列属性，
+      // 因此保留首个值，不拼接，也不生成“颜色2/长度2”。
+      continue;
+    }
+    fieldCounts.set(normalized.字段,1);
     result.push({...item,...normalized});
   }
   return result;
@@ -992,12 +996,12 @@ if (aggregates.length) {
     // 数组索引：父ASIN(0) 子ASIN(1) ...动态属性(2~1+attr) 五维类型(2+attr) 15维分类(3+attr)
     // 母标签(4+attr) 细标签(5+attr) 细标签英文(6+attr) 提及评论数(7+attr) 提及率(8+attr)
     const baseCol = explicitRoleMode ? 2 : 1;
-    const labelColumn = baseCol + attributeDefinitions.length + 4;  // 细标签 = 5+attr
+    const labelColumn = baseCol + attributeDefinitions.length + 2;  // 15维分类 = 3+attr
     const valueColumn = baseCol + attributeDefinitions.length + 6;  // 提及评论数 = 7+attr
     const rateColumn = baseCol + attributeDefinitions.length + 7;  // 提及率 = 8+attr
     sheet.getRange(`${excelColumn(rateColumn)}2:${excelColumn(rateColumn)}${dimensionItems.length+1}`).format.numberFormat="0.0%";
     const helperColumn=headers.length+evidenceCount;
-    addFilterAwareBarChart(sheet,{rowCount:dimensionItems.length,title:"筛选后15维细标签 TOP 8",labelColumn,valueColumn,helperColumn,chartStart:`${excelColumn(helperColumn+4)}2`,chartEnd:`${excelColumn(helperColumn+11)}18`,aggregateDuplicateLabels:true});
+    addFilterAwareBarChart(sheet,{rowCount:dimensionItems.length,title:"筛选后15维标签 TOP 8",labelColumn,valueColumn,helperColumn,chartStart:`${excelColumn(helperColumn+4)}2`,chartEnd:`${excelColumn(helperColumn+11)}18`,aggregateDuplicateLabels:true});
   }
 }
 // if (variantComparisonRows.length) {

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import re
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,7 +14,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from review_intelligence.internal_llm import OllamaChatTransport, OpenAICompatibleTransport  # noqa: E402
 from review_intelligence.variant_routing import (  # noqa: E402
-    apply_facet_schema, facet_field_samples, normalize_variant_catalog, product_titles, validate_facet_schema,
+    VariantSpec, _merge_specs, _spec_from_dict, apply_facet_schema, facet_field_samples,
+    normalize_variant_catalog, product_titles, review_variant_attributes, validate_facet_schema,
 )
 
 
@@ -86,13 +89,45 @@ def main() -> int:
     parser.add_argument("--transport", choices=["ollama", "openai-compatible"], default="ollama")
     parser.add_argument("--api-key-env", default="")
     parser.add_argument("--timeout-seconds", type=float, default=90)
+    parser.add_argument("--inputs-dir", default="", help="inputs 目录：没有变体关系的 ASIN 用评论原始型号字段补可筛选属性")
     args = parser.parse_args()
     routing_path = Path(args.routing)
     routing = json.loads(routing_path.read_text(encoding="utf-8"))
     products = json.loads(Path(args.products).read_text(encoding="utf-8"))
-    normalized = normalize_variant_catalog(routing.get("子体分类概览", []), products)
+    rows = routing.get("子体分类概览", [])
+    review_filled = 0
+    inputs_dir = Path(args.inputs_dir) if args.inputs_dir else None
+    if inputs_dir and inputs_dir.is_dir():
+        # 直连子体的概览行只记了归属数量，属性曾完全依赖商品标题；provider 的评论里
+        # 本来就带着每条评论的型号串，这里用同一套抽取函数补成可筛选属性。
+        for row in rows:
+            existing = row.get("动态筛选属性") or []
+            # provider 评论型号优先于商品标题推测；标题补充里没被覆盖的字段保留。
+            if existing and not all(str(item.get("来源") or "") == "商品标题补充" for item in existing):
+                continue
+            child = str(row.get("子ASIN") or "").strip().upper()
+            source_csv = inputs_dir / f"mcp-{child}.csv"
+            if not child or not source_csv.is_file():
+                continue
+            with source_csv.open("r", newline="", encoding="utf-8-sig") as stream:
+                review_rows = list(csv.DictReader(stream))
+            spec, attributes = review_variant_attributes(review_rows)
+            if not attributes:
+                continue
+            if existing:
+                covered = {str(item.get("字段")) for item in attributes}
+                attributes = attributes + [item for item in existing if str(item.get("字段")) not in covered]
+                spec = _merge_specs(VariantSpec(**spec), _spec_from_dict(row.get("识别规格")))
+                row["识别规格"] = asdict(spec)
+            else:
+                row["识别规格"] = spec
+            row["动态筛选属性"] = attributes
+            row["属性来源"] = "评论型号字段"
+            row["属性置信度"] = "高"
+            review_filled += 1
+    normalized = normalize_variant_catalog(rows, products)
     samples = facet_field_samples(normalized["子体分类概览"])
-    schema_state = {"status": "deterministic_fallback", "model": args.model or "未调用", "source_fields": len(samples)}
+    schema_state = {"status": "deterministic_fallback", "model": args.model or "未调用", "source_fields": len(samples), "review_variant_filled": review_filled}
     if args.endpoint and args.model and samples:
         try:
             mapping = _discover_schema(samples, list(product_titles(products).values()), args)

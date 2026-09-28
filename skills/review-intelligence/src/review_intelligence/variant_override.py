@@ -176,8 +176,10 @@ def build_attributes(fields: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
         attributes.append({
             "字段": str(item.get("字段") or "").strip() or UNNAMED_FIELD,
             "值": value,
-            "来源": MANUAL_SOURCE,
-            "置信度": MANUAL_CONFIDENCE,
+            # 来源/置信度可由条目自带（例如取自任务自带的 MCP 变体关系缓存），缺省才是“人工确认”，
+            # 这样每个字段都能回溯到自己的真实出处。
+            "来源": str(item.get("来源") or MANUAL_SOURCE),
+            "置信度": str(item.get("置信度") or MANUAL_CONFIDENCE),
         })
     return normalize_filter_attributes(attributes)
 

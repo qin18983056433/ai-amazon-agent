@@ -94,7 +94,7 @@ class VariantOverridePreviewRequest(BaseModel):
 
 class VariantOverrideConfirmRequest(BaseModel):
     asin: str
-    attributes: dict[str, str] = Field(min_length=1, max_length=30)
+    attributes: dict[str, str] = Field(default_factory=dict, max_length=30)
     source_text: str = Field(default='', max_length=4000)
 
     @field_validator('asin')

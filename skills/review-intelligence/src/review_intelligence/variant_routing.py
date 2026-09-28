@@ -10,7 +10,7 @@ from typing import Any, Iterable
 
 _ASIN_RE = re.compile(r"\b[A-Z0-9]{10}\b", re.I)
 _TOKEN_RE = re.compile(r"[a-z]+|\d+(?:\.\d+)?(?:/\d+)?|[\u4e00-\u9fff]+", re.I)
-_MEASURE_RE = re.compile(r"(\d+(?:\.\d+)?(?:\s*/\s*\d+)?)[\s-]*(inch(?:es)?|in\.?|\"|cm|mm|ft|feet|oz|ounces?|lb|lbs|pounds?|kg|gb|g|ml|l|tb|watts?|w|volts?|v|packs?|pcs?|pieces?|count|ct)(?:\b|(?<=\"))", re.I)
+_MEASURE_RE = re.compile(r"(\d+(?:\.\d+)?(?:\s*/\s*\d+)?)[\s-]*(inch(?:es)?|in\.?|\"|'{1,2}|\u2032{1,2}|\u2033|cm|mm|ft|feet|oz|ounces?|lb|lbs|pounds?|kg|gb|g|ml|l|tb|watts?|w|volts?|v|packs?|pcs?|pieces?|count|ct)(?:\b|(?<=\"|'|\u2032|\u2033))", re.I)
 _PAIR_RE = re.compile(r"(?:^|[|;,])\s*([a-z\u4e00-\u9fff][a-z0-9 _\-/\u4e00-\u9fff]{0,30})\s*:\s*([^|;,]+)", re.I)
 _ATTRIBUTE_KEYS = {"variant", "variation", "attribute", "option", "size", "color", "colour", "style", "model", "material", "capacity", "compatibility", "compatible", "pattern", "dimension", "length", "width", "height", "diameter", "shape", "pack", "count"}
 _ATTRIBUTE_KEYS_ZH = ("规格", "型号", "变体", "尺寸", "颜色", "款式", "材质", "容量", "适配", "长度", "宽度", "高度", "直径", "形状", "数量")
@@ -75,6 +75,8 @@ def _is_attribute_key(value: Any) -> bool:
 # 单一事实来源：解析（_unit）与展示（_display_measure）共用，人工补充变体也复用同一张表。
 UNIT_ALIASES = {
     '"': "in", "inch": "in", "inches": "in",
+    # 电商标题/变体串里常见 12'' 表示英寸（两个撇号），与 " 同义。
+    "'": "in", "''": "in", "\u2032": "in", "\u2033": "in",
     "feet": "ft", "ounce": "oz", "ounces": "oz",
     "lbs": "lb", "pound": "lb", "pounds": "lb",
     "watt": "w", "watts": "w", "volt": "v", "volts": "v",
@@ -89,6 +91,12 @@ UNIT_DISPLAY_LABELS = {
     # 中文计数词同样落到 count，运营可以直接写“10个/10只/10条”。
     "个": "count", "只": "count", "支": "count", "条": "count",
     "片": "count", "包": "count", "套": "count", "副": "count",
+}
+
+
+_MEASURE_FAMILY = {
+    "in": "尺寸", "inch": "尺寸", "cm": "尺寸", "mm": "尺寸", "ft": "尺寸", "m": "尺寸", "yd": "尺寸",
+    "ml": "容量", "l": "容量", "oz": "重量", "lb": "重量", "kg": "重量", "g": "重量",
 }
 
 
@@ -120,6 +128,11 @@ def _canonical_field(raw_key: str, raw_value: str, *, measure_unit: str = "", or
     unit = _unit(measure_unit) if measure_unit else ""
     if unit == "count":
         return "包装数量"
+    # provider 的复合取值会把尺寸类测量塞进非尺寸字段（例如 Color 里的 6mm），
+    # 测量值一律按单位族命名，避免把 "6mm" 标成颜色。
+    family = _MEASURE_FAMILY.get(unit)
+    if family and canonical not in {family, "容量", "重量"}:
+        canonical = family
     if unit in {"ml", "l"}:
         return "容量" if total == 1 else f"容量{ordinal}"
     if unit in {"oz", "lb", "kg", "g"} and canonical not in {"容量", "尺寸"}:
@@ -202,6 +215,44 @@ def dynamic_filter_attributes(value: Any, *, source: str = "MCP变体字段") ->
         key = (_norm(item["字段"]), _norm(item["值"]))
         unique.setdefault(key, item)
     return list(unique.values())
+
+
+def review_variant_attributes(rows: Iterable[dict[str, Any]], *, source: str = "MCP变体字段") -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """按评论自带的原始「型号」字段汇总变体属性。
+
+    直连子体（child_direct）的 ASIN 没有可路由的变体关系，但 provider 的每条评论都带着
+    自己的型号/变体串（例如 ``Size: 12In-16Pcs | Color: Black``）。这里按出现频次汇总：
+    每个字段取最高频取值填进 ``动态筛选属性``，全部取值进 ``可选值``，识别规格取并集。
+    抽取完全复用 ``dynamic_filter_attributes``，不预设任何品类词表或产品专有取值。
+    """
+    counter: Counter[str] = Counter()
+    for row in rows or []:
+        raw = str(row.get("型号") or "").strip()
+        if raw:
+            counter[raw] += 1
+    if not counter:
+        return {}, []
+    ordered = counter.most_common()
+    specs = [parse_variant_spec(raw) for raw, _ in ordered]
+    merged = VariantSpec(
+        raw=ordered[0][0],
+        terms=tuple(dict.fromkeys(term for spec in specs for term in spec.terms)),
+        measurements=tuple(dict.fromkeys(item for spec in specs for item in spec.measurements)),
+        attribute_pairs=tuple(dict.fromkeys(item for spec in specs for item in spec.attribute_pairs)),
+    )
+    per_field: dict[str, Counter[str]] = {}
+    for raw, weight in ordered:
+        for item in normalize_filter_attributes(dynamic_filter_attributes(raw, source=source)):
+            per_field.setdefault(str(item["字段"]), Counter())[str(item["值"])] += weight
+    attributes: list[dict[str, str]] = []
+    for field, values in per_field.items():
+        ranked = values.most_common()
+        attributes.append({
+            "字段": field, "值": ranked[0][0], "来源": source, "置信度": "高",
+            "可选值": [value for value, _ in ranked],
+        })
+    attributes.sort(key=lambda item: (-sum(per_field[str(item["字段"])].values()), str(item["字段"])))
+    return asdict(merged), attributes
 
 
 def normalize_filter_attributes(value: Any) -> list[dict[str, str]]:

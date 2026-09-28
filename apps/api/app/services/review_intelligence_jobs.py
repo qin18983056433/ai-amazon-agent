@@ -59,10 +59,74 @@ def list_market_research_jobs(owner_id: int | None = None) -> list[dict[str, Any
 
 
 def _extract_market_mapping_from_artifact(job: Any) -> tuple[list[str], dict[str, Any]]:
-    """从已验证的市场调研 XLSX 中提取细分市场与 ASIN 归属。"""
+    """从市场调研 XLSX 中提取细分市场与 ASIN 归属。
+
+    市场调研在不同阶段使用不同的产物名：最终报告为 ``xlsx``，
+    原始/审核流程分别可能是 ``raw_xlsx``、``cleaned_xlsx`` 或
+    ``review_xlsx``。按优先级回退，避免把合法的审核阶段误报为 500。
+    """
     from app.services.market_research_artifacts import ensure_artifact
 
-    path = ensure_artifact(job, 'xlsx')
+    path = None
+    artifact_errors: list[str] = []
+    for format_name in ('xlsx', 'cleaned_xlsx', 'review_xlsx', 'raw_xlsx'):
+        try:
+            path = ensure_artifact(job, format_name)
+            break
+        except Exception as exc:
+            artifact_errors.append(f'{format_name}: {exc}')
+    if path is None:
+        mirror = _mirror_market_mapping(str(getattr(job, 'id', '') or ''))
+        if mirror is not None:
+            return mirror
+        raise ValueError('市场调研任务没有可读取的 XLSX 产物；' + '；'.join(artifact_errors))
+    return _parse_mapping_from_xlsx(path)
+
+
+def _normalize_segments(segments: Any) -> list[str]:
+    """细分下拉只接受字符串列表；兼容历史/上游写入的对象数组格式。"""
+    names: list[str] = []
+    for item in segments or []:
+        if isinstance(item, dict):
+            name = str(item.get('segment_name') or item.get('name') or '').strip()
+        else:
+            name = str(item).strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _mirror_market_mapping(job_id: str) -> tuple[list[str], dict[str, Any]] | None:
+    """本机镜像兜底：从 MARKET_RESEARCH_ARTIFACT_MIRROR_DIR 读取 <job_id>.json 或 <job_id>.xlsx。
+
+    仅当任务记录里没有细分归属、且后端读不到市场调研产物时使用；只读镜像目录，
+    不修改市场调研任务记录，也不需要市场调研模块配合输出新字段。
+    """
+    configured = str(getattr(get_settings(), 'market_research_artifact_mirror_dir', '') or '').strip()
+    if not configured or not job_id:
+        return None
+    root = Path(configured).expanduser()
+    if not root.is_dir():
+        return None
+    json_path = root / f'{job_id}.json'
+    if json_path.is_file():
+        payload = json.loads(json_path.read_text(encoding='utf-8'))
+        mapping = payload.get('asin_segments') or payload.get('ASIN细分归属') or {}
+        if isinstance(mapping, dict) and mapping:
+            names = _normalize_segments(payload.get('segment_order') or payload.get('segments'))
+            if not names:
+                names = _normalize_segments([
+                    value.get('细分市场') or value.get('segment')
+                    for value in mapping.values() if isinstance(value, dict)
+                ])
+            return [name for name in names if name], mapping
+    xlsx_path = root / f'{job_id}.xlsx'
+    if xlsx_path.is_file():
+        return _parse_mapping_from_xlsx(xlsx_path)
+    return None
+
+
+def _parse_mapping_from_xlsx(path: Path) -> tuple[list[str], dict[str, Any]]:
     try:
         from openpyxl import load_workbook
     except ImportError as exc:
@@ -70,8 +134,8 @@ def _extract_market_mapping_from_artifact(job: Any) -> tuple[list[str], dict[str
     workbook = load_workbook(path, read_only=True, data_only=True)
     mapping: dict[str, Any] = {}
     segments: list[str] = []
-    asin_keys = {'asin', '父asin', '父体asin', '子asin', '父体 as in'}
-    segment_keys = {'细分市场', '市场细分', 'segment', 'market segment', '市场'}
+    asin_keys = {'asin', '父asin', '父体asin', '子asin', '父体 as in', '父体as in'}
+    segment_keys = {'细分市场', '市场细分', 'segment', 'market segment', '市场', '细分市场名称'}
     for sheet in workbook.worksheets:
         rows = list(sheet.iter_rows(values_only=True))
         for header_index, values in enumerate(rows):
@@ -120,7 +184,7 @@ def get_market_segments(market_job_id: str, owner_id: int | None = None) -> dict
             return {
                 'job_id': job.id,
                 'product_name': job.product_name,
-                'segments': segments,
+                'segments': _normalize_segments(segments),
                 'asin_mapping': asin_mapping,
                 'report_version': job.skill_version or 'v1',
             }
@@ -1198,6 +1262,25 @@ def _csv_data_row_count(path: Path) -> int:
         reader = csv.reader(stream)
         next(reader, None)
         return sum(1 for row in reader if any(str(value).strip() for value in row))
+
+
+def _write_review_input_csv(path: Path, asin: str, rows: list[dict[str, Any]], limit: int) -> None:
+    """把抓取到的评论落成 inputs/mcp-<asin>.csv。
+
+    抓取阶段与“人工变体重跑归属”共用这一份字段口径：重跑需要从原始缓存还原父体评论池，
+    必须和首跑写出完全一样的输入文件，否则归属结果不可比。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, fieldnames=["ASIN", "评论ID", "评论时间", "星级", "标题", "内容", "型号", "图片链接", "视频链接", "图片数量", "视频数量", "来源"])
+        writer.writeheader()
+        for row in rows[:limit]:
+            pick = lambda *keys: next((row.get(key) for key in keys if row.get(key) not in (None, "")), "")
+            images = pick("images", "imageUrls", "reviewImages")
+            videos = pick("videos", "videoUrls", "reviewVideos")
+            media_text = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":")) if isinstance(value, (list, dict)) else str(value or "")
+            media_count = lambda value: len(value) if isinstance(value, list) else (1 if value else 0)
+            writer.writerow({"ASIN": asin, "评论ID": pick("reviewId", "review_id", "id"), "评论时间": normalize_review_date(pick("date", "reviewDate", "review_date", "createTime")), "星级": pick("star", "rating", "score"), "标题": pick("title", "reviewTitle"), "内容": pick("content", "reviewContent", "body"), "型号": normalize_variant(pick("variation", "variant", "style", "skus")), "图片链接": media_text(images), "视频链接": media_text(videos), "图片数量": media_count(images), "视频数量": media_count(videos), "来源": "sellersprite-mcp"})
 
 
 def _mcp_review_crawl_needs_repair(directory: Path, asins: list[str], limit: int) -> bool:
@@ -2822,6 +2905,10 @@ def _route_variant_review_inputs(
     ]
     for asin, filename in parent_inputs.items():
         command += ["--parent-input", f"{asin}={filename}"]
+    # 人工确认层（若运营补充过变体）：只在读取时并入匹配能力与分组，不改 MCP 原始文件。
+    manual_override = directory / "enrichment" / _VARIANT_OVERRIDE_FILE
+    if manual_override.is_file():
+        command += ["--manual-override", str(manual_override)]
     _run(command)
     routed = json.loads(output.read_text(encoding="utf-8"))
     output_files = [str(Path(value)) for value in routed.get("输出文件", []) if Path(value).is_file()]
@@ -2874,9 +2961,14 @@ def _append_direct_variant_audit(job_id: str, direct_groups: dict[str, list[str]
                 "属性置信度": "高",
             })
             for source_row, row in enumerate(rows, start=2):
+                # 卖家精灵的评论记录本身没有 id 字段（实测 reviewId/review_id/id 全缺），
+                # 直连池的评论ID 恒为空；这里按父体路由同一口径补正文哈希，保证审计行可溯源。
+                content = str(row.get("内容") or row.get("评论内容") or "").strip()
                 assignments.append({
                     "父体ASIN": parent.upper(), "原始行号": source_row,
-                    "评论ID": row.get("评论ID", ""), "原始型号": row.get("型号", ""),
+                    "评论ID": row.get("评论ID", ""),
+                    "内容哈希": hashlib.sha256(content.encode("utf-8")).hexdigest() if content else "",
+                    "原始型号": row.get("型号", ""),
                     "归属子ASIN": child.upper(), "归属状态": "direct",
                     "归属原因": "探测确认该子ASIN接口返回独立评论池",
                 })
@@ -2898,6 +2990,9 @@ def _normalize_variant_catalog_artifact(
     command = [
         python, str(skill / "scripts" / "normalize_variant_catalog.py"),
         "--routing", str(routing), "--products", str(products),
+        # 直连子体没有变体关系可路由，属性只能靠商品标题；把 inputs 一并给它，
+        # 让 skill 用评论自带的型号字段补成可筛选属性（与首跑同一套抽取函数）。
+        "--inputs-dir", str(directory / "inputs"),
     ]
     if endpoint and model_id:
         command += [
@@ -3551,17 +3646,7 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                     except Exception as _rag_stats_exc:  # noqa: BLE001  仅记录，不影响入库结果
                         _mcp_logging.getLogger("review_rag").warning(
                             "RAG 入库统计写入失败 asin=%s: %s", asin, _rag_stats_exc)
-                csv_path.parent.mkdir(parents=True, exist_ok=True)
-                with csv_path.open("w", newline="", encoding="utf-8-sig") as stream:
-                    writer = csv.DictWriter(stream, fieldnames=["ASIN", "评论ID", "评论时间", "星级", "标题", "内容", "型号", "图片链接", "视频链接", "图片数量", "视频数量", "来源"])
-                    writer.writeheader()
-                    for row in rows[:options.max_reviews_per_asin]:
-                        pick = lambda *keys: next((row.get(key) for key in keys if row.get(key) not in (None, "")), "")
-                        images = pick("images", "imageUrls", "reviewImages")
-                        videos = pick("videos", "videoUrls", "reviewVideos")
-                        media_text = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":")) if isinstance(value, (list, dict)) else str(value or "")
-                        media_count = lambda value: len(value) if isinstance(value, list) else (1 if value else 0)
-                        writer.writerow({"ASIN": asin, "评论ID": pick("reviewId", "review_id", "id"), "评论时间": normalize_review_date(pick("date", "reviewDate", "review_date", "createTime")), "星级": pick("star", "rating", "score"), "标题": pick("title", "reviewTitle"), "内容": pick("content", "reviewContent", "body"), "型号": normalize_variant(pick("variation", "variant", "style", "skus")), "图片链接": media_text(images), "视频链接": media_text(videos), "图片数量": media_count(images), "视频数量": media_count(videos), "来源": "sellersprite-mcp"})
+                _write_review_input_csv(csv_path, asin, rows, options.max_reviews_per_asin)
                 if str(csv_path) not in saved_files:
                     saved_files.append(str(csv_path))
                 if defer_retry:
@@ -4234,6 +4319,57 @@ def _chat_retrieval_limits(question: str, *, has_specific_matches: bool = False)
     return 5, 14000
 
 
+def _overall_aggregate_lines(data: dict[str, Any], *, top_per_type: int = 8) -> list[str]:
+    """跨全部 ASIN 合并的「整体」口径摘要。
+
+    本任务不区分产品与竞品。若只按单条记录的提及数排序，回答会集中在评论量最大的
+    那一两个 ASIN（实测问“最常见的痛点”只答竞品），所以这里先把全部 ASIN 合并成
+    整体口径，供模型优先引用。
+    """
+    rows = [row for row in (data.get("aggregates") or []) if isinstance(row, dict)]
+    if not rows:
+        return []
+    review_total = data.get("评论总数")
+    if not isinstance(review_total, (int, float)) or review_total <= 0:
+        totals = [float(row.get("review_total") or 0) for row in rows]
+        review_total = max(totals) if totals else 0
+    if not review_total:
+        return []
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    asins_by_label: dict[tuple[str, str], set[str]] = {}
+    for row in rows:
+        label = str(row.get("canonical_zh") or row.get("canonical_en") or "").strip()
+        typ = str(row.get("type_zh") or row.get("type") or "其他")
+        if not label:
+            continue
+        key = (typ, label)
+        bucket = groups.setdefault(key, {"count": 0.0, "fines": {}, "dim": row.get("dimension_name") or "", "type": str(row.get("type") or "")})
+        bucket["count"] += float(row.get("mention_count") or 0)
+        for fine in row.get("fine_labels") or []:
+            if isinstance(fine, dict) and fine.get("fine_label_zh"):
+                name = str(fine["fine_label_zh"])
+                bucket["fines"][name] = bucket["fines"].get(name, 0) + float(fine.get("mention_count") or 0)
+        if row.get("asin"):
+            asins_by_label.setdefault(key, set()).add(str(row["asin"]).upper())
+    if not groups:
+        return []
+    lines = [f"整体口径（全部 ASIN 合并，共 {int(review_total)} 条评论；本任务不区分产品与竞品）："]
+    by_type: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for (typ, label), bucket in groups.items():
+        by_type.setdefault(typ, []).append((label, bucket))
+    order = ["痛点", "卖点", "未满足需求", "场景", "人群"]
+    for typ in sorted(by_type, key=lambda item: (order.index(item) if item in order else 99, item)):
+        lines.append(f"  【{typ}】")
+        for label, bucket in sorted(by_type[typ], key=lambda item: item[1]["count"], reverse=True)[:top_per_type]:
+            rate = bucket["count"] / review_total
+            fines = "、".join(list(bucket["fines"])[:8])
+            lines.append(
+                f"    - {label}：提及 {int(bucket['count'])}/{int(review_total)}（率 {rate:.1%}）"
+                f"；覆盖 ASIN {len(asins_by_label.get((typ, label), ()))} 个；细标签={fines or '未提供'}"
+            )
+    return lines
+
+
 def _chat_context(job_dir: Path, question: str = "") -> str:
     """按用户问题检索结构化统计和证据；Markdown 仅在 JSON 缺失时降级使用。"""
     parts: list[str] = []
@@ -4259,6 +4395,7 @@ def _chat_context(job_dir: Path, question: str = "") -> str:
             funnel = data.get("评论漏斗") or {}
             if isinstance(funnel, dict) and funnel:
                 lines.append("评论漏斗：" + " → ".join(f"{k}={v}" for k, v in funnel.items()))
+            lines.extend(_overall_aggregate_lines(data))
             catalog = [row for row in (data.get("子体分类概览") or []) if isinstance(row, dict) and str(row.get("子ASIN") or "") not in {"", "未归属"}]
             variant_scope: dict[str, tuple[str, str]] = {}
             for row in catalog:
@@ -5248,6 +5385,11 @@ def _refresh_report_from_cached_run(job_id: str, directory: Path, payload: dict[
     members = [str(row.get("子ASIN") or row.get("子asin") or "").upper() for row in payload.get("子体分类概览") or []]
     for asin_value in dict.fromkeys(value for value in members if value):
         summarize += ["--product-member-asin", asin_value]
+    # 刷新人工变体时复用既有标签归一映射，避免同一批评论因本地模型再次
+    # 归并而产生母标签漂移；只有没有历史映射时才允许重新归并。
+    existing_label_map = directory / "enrichment" / "标签归一映射.json"
+    if existing_label_map.is_file():
+        summarize += ["--label-map", str(existing_label_map)]
     _run(summarize)
     refreshed = json.loads(result_json.read_text(encoding="utf-8-sig"))
     # summarize 只认识运行目录里的原始子体目录；人工补充可能针对父 ASIN，
@@ -5283,8 +5425,328 @@ def _refresh_report_from_cached_run(job_id: str, directory: Path, payload: dict[
     return {"report": str(report), "raw_report": str(raw_report)}
 
 
+def _rerender_reports_from_payload(job_id: str, directory: Path, payload: dict[str, Any]) -> dict[str, str]:
+    """只用现有结构化结果重出报告，不重跑 summarize。
+
+    变体属性补充是纯渲染变更；而 summarize 会从最新 run 目录重算评论，实测把
+    aggregates 1387→258、Rufus_Alex交叉验证 41→4 行、证据索引 2853→1660，属于
+    "越刷新越少"的数据损伤。这里只重出工作簿，保证刷新前后行数一致。
+    """
+    settings = get_settings()
+    if not settings.review_intelligence_node_modules:
+        raise ValueError("缺少工作簿生成依赖，无法刷新评论分析报告")
+    skill = Path(settings.review_intelligence_skill_root).resolve()
+    report = directory / _DOWNLOADS["report_xlsx"][0]
+    raw_report = directory / _DOWNLOADS["raw_xlsx"][0]
+    qa_report = directory / _DOWNLOADS["qa_xlsx"][0]
+    for path in (report, raw_report, qa_report):
+        if path.is_file():
+            shutil.copy2(path, path.with_suffix(path.suffix + ".before-variant-refresh"))
+    _refresh_main_report_with_alex(job_id, payload)
+    _run([
+        settings.review_intelligence_node,
+        str(skill / "scripts" / "build_raw_reviews.mjs"),
+        "--input", str(directory / _DOWNLOADS["json"][0]),
+        "--output", str(raw_report),
+        "--preview", str(directory / "previews" / "评论原始数据.png"),
+        "--node-modules", settings.review_intelligence_node_modules,
+    ])
+    return {"report": str(report), "raw_report": str(raw_report), "qa_report": str(qa_report)}
+
+
+_VARIANT_OVERRIDE_FILE = "人工变体覆盖.json"
+
+
+def _variant_review_identity(row: dict[str, Any]) -> str:
+    """评论身份，口径与 route_parent_csvs 一致：优先评论ID，其次正文哈希。"""
+    review_id = str(row.get("评论ID") or "").strip()
+    if review_id:
+        return f"id:{review_id}"
+    content = str(row.get("内容") or row.get("评论内容") or "").strip()
+    return f"hash:{hashlib.sha256(content.encode('utf-8')).hexdigest()}" if content else ""
+
+
+def _csv_review_identities(path: Path) -> set[str]:
+    if not path.is_file():
+        return set()
+    with path.open("r", newline="", encoding="utf-8-sig") as stream:
+        return {token for token in (_variant_review_identity(row) for row in csv.DictReader(stream)) if token}
+
+
+def _variant_input_identities(directory: Path) -> dict[str, set[str]]:
+    inputs = directory / "inputs"
+    if not inputs.is_dir():
+        return {}
+    return {path.stem[4:].upper(): _csv_review_identities(path) for path in sorted(inputs.glob("mcp-*.csv"))}
+
+
+def _variant_route_plan(job_id: str, directory: Path) -> tuple[list[str], dict[str, list[str]]]:
+    """复刻首跑的变体分派口径：哪些父体按父体池路由、哪些是直连子体独立评论池。
+
+    首跑由 _route_variant_review_inputs + _append_direct_variant_audit 这样分派；
+    重跑归属必须沿用同一分派，否则会把直连子体的独立评论池当父体池重新匹配，
+    实测会把 B0DB2GJN3J 的 192 条直连评论砍成 118 条。
+    """
+    strategies = dict(((get_job(job_id) or {}).get("metrics") or {}).get("variant_fetch_strategies") or {})
+    relation_path = directory / "enrichment" / "ASIN关系.json"
+    groups = json.loads(relation_path.read_text(encoding="utf-8")).get("groups") or {} if relation_path.is_file() else {}
+    shared: list[str] = []
+    direct: dict[str, list[str]] = {}
+    for raw_parent, children in groups.items():
+        parent = str(raw_parent).upper()
+        if not (directory / "inputs" / f"mcp-{parent}.csv").is_file():
+            continue
+        if strategies.get(parent) == "child_direct":
+            direct[parent] = [str(child).upper() for child in children]
+        else:
+            shared.append(parent)
+    if not shared:  # 旧任务没有抓取策略记录：退回“多子体分组即父体池”
+        for raw_parent, children in groups.items():
+            parent = str(raw_parent).upper()
+            if len({str(child).upper() for child in children}) > 1 and (directory / "inputs" / f"mcp-{parent}.csv").is_file():
+                shared.append(parent)
+    return shared, direct
+
+
+def _parent_review_pool_csv(job_id: str, parent: str, staging: Path) -> Path:
+    """从抓取阶段的原始流缓存还原父体评论池 CSV。
+
+    inputs/mcp-<父体>.csv 在首跑路由后已被覆写成“未归属剩余池”，直接拿它重跑会把
+    子体已分走的评论算漏（实测 14 个子体全变 0 条）。mcp-stream/<父体>/reviews.ndjson
+    是抓取阶段的原样落盘缓存，用同一份 _write_review_input_csv 还原即等价首跑输入，
+    不需要重新抓取，也不改动任何供应商原始缓存。
+    """
+    directory = _job_dir(job_id)
+    stream = directory / "mcp-stream" / parent.upper() / "reviews.ndjson"
+    if not stream.is_file():
+        raise ValueError(f"{parent} 缺少原始抓取缓存（mcp-stream），无法重建父体评论池")
+    options = _job_options(directory)
+    limit = int(getattr(options, "max_reviews_per_asin", 0) or 0) or 300
+    rows: list[dict[str, Any]] = []
+    for line in stream.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        payload = record.get("payload", record) if isinstance(record, dict) else record
+        rows.extend(extract_rows(payload))
+    if not rows:
+        raise ValueError(f"{parent} 原始抓取缓存里没有评论")
+    staging.mkdir(parents=True, exist_ok=True)
+    target = staging / f"mcp-{parent.upper()}.csv"
+    _write_review_input_csv(target, parent.upper(), rows, limit)
+    return target
+
+
+def _routed_child_losses(directory: Path, routed: dict[str, Any]) -> dict[str, set[str]]:
+    """逐子体核对重跑后有没有丢已在分析中的评论。
+
+    评论级标签只依赖评论正文，重跑归属复用既有批次；一旦某子体少了评论，
+    批次标签就与归属对不上号，必须改用重新分析而不是静默出表。
+    """
+    losses: dict[str, set[str]] = {}
+    for value in routed.get("输出文件") or []:
+        staged_path = Path(value)
+        existing = directory / "inputs" / staged_path.name
+        if not existing.is_file():
+            continue
+        lost = _csv_review_identities(existing) - _csv_review_identities(staged_path)
+        if lost:
+            losses[staged_path.stem[4:].upper()] = lost
+    return losses
+
+
+def _latest_review_run_dir(directory: Path, payload: dict[str, Any]) -> Path:
+    """重出报告要用的运行目录：优先结构化结果里记录的那一次，其次最新的有批次的运行。"""
+    run_id = next(
+        (str(item.get("运行ID")) for item in payload.get("运行参数") or []
+         if isinstance(item, dict) and item.get("运行ID")),
+        "",
+    )
+    runs_root = directory / "skill-workspace" / "runs"
+    if run_id and (runs_root / run_id).is_dir():
+        return runs_root / run_id
+    candidates = sorted((path for path in runs_root.glob("*") if (path / "batches").is_dir()), key=lambda path: path.name)
+    if not candidates:
+        raise ValueError("找不到已完成评论分析的运行目录，无法重出报告")
+    return candidates[-1]
+
+
+def refresh_variant_attribution_and_reports(job_id: str) -> dict[str, Any]:
+    """补充变体信息后，按评论分析流程重跑“归属 → 汇总 → 出表”。
+
+    只重跑归属、归一化与汇总，不重跑评论级模型分析：每条评论的标签只依赖评论正文，
+    重跑既费时又不会改变结果，所以复用运行目录里已完成的批次。为此先校验重跑归属
+    没有改变任何子ASIN的评论集合；一旦集合变化（说明已有批次标签不能再复用），
+    就明确回报需要重新分析，而不是静默出一份标签对不上号的工作簿。
+    """
+    settings = get_settings()
+    directory = _job_dir(job_id)
+    result_path = directory / _DOWNLOADS["json"][0]
+    if not result_path.is_file():
+        raise ValueError("任务尚未生成结构化结果，无法补充变体")
+    if not settings.review_intelligence_node_modules:
+        raise ValueError("缺少工作簿生成依赖，无法刷新评论分析报告")
+    stdout = ""
+    payload_old = json.loads(result_path.read_text(encoding="utf-8-sig"))
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    python = str(getattr(settings, "review_intelligence_python", "") or sys.executable)
+    skill = Path(settings.review_intelligence_skill_root).resolve()
+    shared, direct = _variant_route_plan(job_id, directory)
+    if not shared:
+        raise ValueError("没有可重跑的父体变体路由")
+    routing_final = directory / "enrichment" / "子体归属数据.json"
+    inputs_dir = directory / "inputs"
+    backup = directory / f"backup-varisupp-{stamp}"
+    backup.mkdir(parents=True, exist_ok=True)
+    for name in (_DOWNLOADS["report_xlsx"][0], _DOWNLOADS["raw_xlsx"][0], _DOWNLOADS["markdown"][0], _DOWNLOADS["json"][0]):
+        source = directory / name
+        if source.is_file():
+            shutil.copy2(source, backup / name)
+    if routing_final.is_file():
+        shutil.copy2(routing_final, backup / "子体归属数据.json")
+    inputs_backup = backup / "inputs"
+    inputs_backup.mkdir(parents=True, exist_ok=True)
+    for source in sorted(inputs_dir.glob("mcp-*.csv")):
+        shutil.copy2(source, inputs_backup / source.name)
+
+    staging = directory / "enrichment" / f".variant-rebuild-{stamp}"
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        # 归属与首跑同源：原始父体池 → 路由（带人工确认层）→ 直连子体审计 → 属性架构归一化。
+        command = [
+            python, str(skill / "scripts" / "route_variant_reviews.py"),
+            "--relations", str(directory / "enrichment" / "ASIN关系.json"),
+            "--products", str(directory / "enrichment" / "商品数据.json"),
+            "--output-dir", str(staging), "--output", str(staging / "子体归属数据.json"),
+        ]
+        for parent in shared:
+            command += ["--parent-input", f"{parent}={_parent_review_pool_csv(job_id, parent, staging)}"]
+        override_path = directory / "enrichment" / _VARIANT_OVERRIDE_FILE
+        if override_path.is_file():
+            command += ["--manual-override", str(override_path)]
+        _run(command)
+        routed = json.loads((staging / "子体归属数据.json").read_text(encoding="utf-8"))
+        losses = _routed_child_losses(directory, routed)
+        if losses:
+            raise ValueError(
+                "变体归属变化会让 " + "、".join(sorted(losses))
+                + f" 共 {sum(len(rows) for rows in losses.values())} 条已分析评论不再归属子体，需要重新分析后才能出报告"
+            )
+        for value in routed.get("输出文件") or []:
+            staged_path = Path(value)
+            if staged_path.is_file():
+                shutil.copy2(staged_path, inputs_dir / staged_path.name)
+        routed["输出文件"] = [str(inputs_dir / Path(value).name) for value in routed.get("输出文件") or []]
+        _write_json(routing_final, routed)
+        # 直连子体的独立评论池不在父体路由里，按首跑口径补进同一份审计文件。
+        _append_direct_variant_audit(job_id, direct)
+        _normalize_variant_catalog_artifact(job_id, skill, python)
+    except Exception:
+        for source in sorted(inputs_backup.glob("mcp-*.csv")):
+            shutil.copy2(source, inputs_dir / source.name)
+        if (backup / "子体归属数据.json").is_file():
+            shutil.copy2(backup / "子体归属数据.json", routing_final)
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    shutil.rmtree(staging, ignore_errors=True)
+
+    run_dir = _latest_review_run_dir(directory, payload_old)
+    temp_json = directory / f"structured-result.variant-refresh-{stamp}.json"
+    # 产品成员/竞品清单以任务自身的关系与选项为准：旧结构化结果里这两个字段
+    # 可能已被清空（实测 竞品=[]、产品成员=[父体]），沿用它会让竞品对比整表消失。
+    options = _job_options(directory)
+    relation_path = directory / "enrichment" / "ASIN关系.json"
+    groups = json.loads(relation_path.read_text(encoding="utf-8")).get("groups") or {} if relation_path.is_file() else {}
+    product_asin = str(payload_old.get("产品ASIN") or getattr(options, "product_asin", "") or "").upper()
+    competitor_parents = [
+        str(item).upper() for item in (getattr(options, "competitor_asins", None) or payload_old.get("竞品ASIN") or [])
+    ]
+    product_members = [
+        str(item).upper() for item in (groups.get(product_asin) or payload_old.get("产品成员ASIN") or [])
+    ]
+    competitor_members = list(dict.fromkeys(
+        str(member).upper()
+        for parent in competitor_parents
+        for member in (groups.get(parent) or [parent])
+    ))
+    summarize = [
+        python, str(skill / "scripts" / "run_review_intelligence.py"), "summarize",
+        "--run-dir", str(run_dir), "--product-asin", product_asin,
+        "--output", str(temp_json),
+    ]
+    for asin in product_members:
+        summarize += ["--product-member-asin", asin]
+    for asin in competitor_members:
+        summarize += ["--competitor-asin", asin]
+    enrichment_dir = directory / "enrichment"
+    for flag, name in (("--keyword-data", "关键词数据.json"), ("--product-data", "商品数据.json"), ("--sales-data", "销量数据.json")):
+        path = enrichment_dir / name
+        if path.is_file():
+            summarize += [flag, str(path)]
+    label_map = enrichment_dir / "标签归一映射.json"
+    if label_map.is_file():
+        summarize += ["--label-map", str(label_map)]
+    try:
+        stdout = _run(summarize)
+        payload = json.loads(temp_json.read_text(encoding="utf-8"))
+    finally:
+        temp_json.unlink(missing_ok=True)
+    variant_data = json.loads(routing_final.read_text(encoding="utf-8"))
+    payload["子体分类概览"] = variant_data.get("子体分类概览", [])
+    payload["评论子体归属"] = variant_data.get("评论子体归属", [])
+    payload["共同型号覆盖"] = variant_data.get("共同型号覆盖", [])
+    for key, value in payload_old.items():
+        if key.startswith("Alex"):
+            payload.setdefault(key, value)
+    if payload_old.get("模型执行状态"):
+        payload["模型执行状态"] = payload_old["模型执行状态"]
+    payload["人工变体刷新时间"] = datetime.now(timezone.utc).isoformat()
+
+    _refresh_main_report_with_alex(job_id, payload)
+    raw_report = directory / _DOWNLOADS["raw_xlsx"][0]
+    _run([
+        settings.review_intelligence_node, str(skill / "scripts" / "build_raw_reviews.mjs"),
+        "--input", str(result_path), "--output", str(raw_report),
+        "--preview", str(directory / "previews" / "评论原始数据.png"),
+        "--node-modules", settings.review_intelligence_node_modules,
+    ])
+    _drop_inspect_dump(raw_report)
+    markdown = directory / _DOWNLOADS["markdown"][0]
+    _run([python, str(skill / "scripts" / "build_markdown.py"), "--input", str(result_path), "--output", str(markdown)])
+    for leftover in directory.glob("*.inspect.ndjson"):
+        _drop_inspect_dump(Path(str(leftover)[: -len(".inspect.ndjson")]))
+    # Rufus/Alex 独立工作簿与主报告同源：变体重跑后一起重出，两个下载入口不能是两版数据。
+    _refresh_alex_reports(job_id, json.loads(result_path.read_text(encoding="utf-8-sig")))
+
+    status = get_job(job_id) or {}
+    downloads = dict(status.get("downloads", {}))
+    downloads.update({
+        "report_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/report_xlsx",
+        "raw_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/raw_xlsx",
+        "qa_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/qa_xlsx",
+        "markdown": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/markdown",
+    })
+    payload_counts = {
+        "评论总数": len(payload.get("原始评论") or []),
+        "母标签聚合": len(payload.get("aggregates") or []),
+        "证据": len(payload.get("evidence") or []),
+        "子体目录": len(payload.get("子体分类概览") or []),
+    }
+    _update(
+        job_id, downloads=downloads,
+        metrics={**status.get("metrics", {}), "variant_override_report_stale": False, "variant_override_refreshed": True,
+                 "variant_override_counts": payload_counts},
+        message="人工变体已保存，已按评论分析流程重跑归属并重出评论分析报告", error=None,
+    )
+    return {
+        "job_id": job_id, "report_stale": False, "changed_asins": [], "downloads": downloads,
+        "backup": str(backup), "counts": payload_counts, "summarize_stdout": stdout[-500:],
+        "message": "人工变体已保存，已按评论分析流程重跑归属并重出评论分析报告",
+    }
+
+
 def save_manual_variant_override(job_id: str, asin: str, attributes: dict[str, str], source_text: str = "") -> dict[str, Any]:
-    """保存运营确认的动态变体字段，并同步当前任务结构化缓存。原始 MCP 字段不覆盖。"""
+    """保存运营确认的动态变体字段，并按评论分析流程重跑归属与报告。原始 MCP 字段不覆盖。"""
     token = str(asin or "").strip().upper()
     if len(token) != 10 or not token.isalnum() or not attributes:
         raise ValueError("子ASIN或变体字段无效")
@@ -5300,32 +5762,19 @@ def save_manual_variant_override(job_id: str, asin: str, attributes: dict[str, s
     parent = next((str(row.get("父体ASIN") or row.get("父ASIN") or "").upper() for row in payload.get("子体分类概览") or [] if str(row.get("子ASIN") or "").upper() == token), "")
     entries.append({"asin": token, "parent_asin": parent, "fields": [{"字段": k, "值": v, "来源": "人工确认", "置信度": "高"} for k, v in clean_attributes.items()], "raw_input": source_text, "确认时间": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"), "来源": "人工确认"})
     _write_json(overrides_path, {"版本": 1, "说明": "人工确认层：只追加，不覆盖西柚 MCP 原始数据；读取时优先级最高。", "更新时间": datetime.now(timezone.utc).isoformat(), "覆盖": entries})
-    for row in payload.get("子体分类概览") or []:
-        if str(row.get("子ASIN") or "").strip().upper() == token:
-            row["人工确认属性"] = clean_attributes
-            row["属性来源"] = "人工确认"
-            row["属性置信度"] = "高"
-            dynamic = [x for x in (row.get("动态筛选属性") or []) if isinstance(x, dict) and x.get("字段") not in attributes]
-            dynamic.extend({"字段": k, "值": v, "来源": "人工确认", "置信度": "高"} for k, v in clean_attributes.items())
-            row["动态筛选属性"] = dynamic
-    for row in payload.get("原始评论") or []:
-        if str(row.get("asin") or "").strip().upper() == token:
-            row["人工确认变体"] = clean_attributes
-    _write_json(result_path, payload)
+    # 补充后的字段按评论分析流程重跑“归属 → 汇总 → 出表”：人工层只在读取时生效，
+    # MCP 原始关系/商品数据一行不改；评论级模型分析不重跑（标签只依赖评论正文）。
     try:
-        refreshed = _refresh_report_from_cached_run(job_id, directory, payload)
-        # 人工变体确认后，Rufus/Alex 文件也必须与新版结构化报告同步，
-        # 否则两个下载入口会分别指向不同版本的数据。
-        refreshed_payload = json.loads(result_path.read_text(encoding="utf-8-sig"))
-        _refresh_alex_reports(job_id, refreshed_payload)
+        refreshed = refresh_variant_attribution_and_reports(job_id)
     except Exception as exc:
-        _update(job_id, metrics={**(get_job(job_id) or {}).get("metrics", {}), "variant_override_report_stale": True}, message="人工变体已保存，但缓存报告刷新失败；请重试刷新", error=_safe_error_message(exc, 500))
-        return {"job_id": job_id, "asin": token, "attributes": clean_attributes, "source": "人工确认", "cache_file": str(overrides_path), "report_stale": True, "message": "人工变体已保存；报告刷新失败，旧报告不可作为最终结果"}
-    status = get_job(job_id) or {}
-    downloads = dict(status.get("downloads", {}))
-    downloads.update({"report_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/report_xlsx", "raw_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/raw_xlsx", "qa_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/qa_xlsx"})
-    _update(job_id, downloads=downloads, metrics={**status.get("metrics", {}), "variant_override_report_stale": False, "variant_override_refreshed": True}, message="人工变体已保存，已复用缓存刷新评论分析报告", error=None)
-    return {"job_id": job_id, "asin": token, "attributes": clean_attributes, "source": "人工确认", "cache_file": str(overrides_path), "report_stale": False, "downloads": downloads, "message": "人工变体已保存，并已基于缓存刷新评论分析报告"}
+        _update(job_id, metrics={**(get_job(job_id) or {}).get("metrics", {}), "variant_override_report_stale": True}, message="人工变体已保存，但报告重出失败；请重试刷新", error=_safe_error_message(exc, 500))
+        return {"job_id": job_id, "asin": token, "attributes": clean_attributes, "source": "人工确认", "cache_file": str(overrides_path), "report_stale": True, "message": "人工变体已保存；报告重出失败，旧报告不可作为最终结果"}
+    return {
+        "job_id": job_id, "asin": token, "attributes": clean_attributes, "source": "人工确认",
+        "cache_file": str(overrides_path), "report_stale": bool(refreshed.get("report_stale")),
+        "downloads": refreshed.get("downloads"), "counts": refreshed.get("counts"),
+        "changed_asins": refreshed.get("changed_asins") or [], "message": refreshed.get("message"),
+    }
 
 
 def _apply_alex_scope_mode(records: list[dict[str, Any]], report: dict[str, Any], scope_mode: str) -> list[dict[str, Any]]:
@@ -6702,6 +7151,9 @@ def analyze_alex_qa_and_refresh_report(job_id: str, scope_mode: str = "product",
         unique_qa.append(item)
     report["Alex问答"] = unique_qa
     report["Alex需求洞察"] = insights
+    # Alex 段落必须落盘：变体刷新等路径会复用这份结构化结果重建 Rufus/Alex 工作簿，
+    # 不落盘就会被后来的 summarize 覆盖成空表（实测交叉验证 41 行 → 4 行）。
+    _write_json(result_path, report)
     report["Alex分类失败"] = classification_failures
     report["Alex筛选口径"] = scope
     # Rufus/Alex 已有独立工作簿和独立证据索引；不要把两套大表再次写回
@@ -7373,7 +7825,8 @@ def chat_about_job_stream(job_id: str, question: str, reasoning: bool = False, m
             "4. 引用数据时带出具体数值和标签名；引用评论证据时给出证据编号（如 B0XXXX-R0004）；\n"
             "5. 用户询问具体问题时，优先使用命中的母标签、细标签和原始证据，不得用宽泛维度替代具体结论；\n"
             "6. 必须解释指标方向：痛点/未满足需求提及率越高通常越差，卖点越高通常越好，场景/人群频率不表示好坏；\n"
-            "7. 不复述产品清单、任务背景或无关指标，不用低相关内容凑答案；若问题超出上下文范围，直接说明“报告中未包含该信息”。\n\n"
+            "7. 不复述产品清单、任务背景或无关指标，不用低相关内容凑答案；若问题超出上下文范围，直接说明“报告中未包含该信息”；\n"
+            "8. 本任务不区分产品与竞品：未点名具体 ASIN/产品/竞品时，一律先按【整体口径】（全部 ASIN 合并）回答，再按需要补充分布；禁止只答竞品或只答某一类 ASIN。\n\n"
             f"【上下文】\n{context[:30000]}\n\n"
             f"【用户问题】\n{question}\n\n"
             "【回答】"
@@ -7389,7 +7842,8 @@ def chat_about_job_stream(job_id: str, question: str, reasoning: bool = False, m
             "3. 引用数据时带出具体数值和标签名；引用评论证据时给出证据编号（如 B0XXXX-R0004）；\n"
             "4. 用户询问具体问题时，优先使用命中的母标签、细标签和原始证据，不得用宽泛维度替代具体结论；\n"
             "5. 必须解释指标方向：痛点/未满足需求提及率越高通常越差，卖点越高通常越好，场景/人群频率不表示好坏；\n"
-            "6. 不复述产品清单、任务背景或无关指标，不用低相关内容凑答案；若问题超出上下文范围，直接说明“报告中未包含该信息”。\n\n"
+            "6. 不复述产品清单、任务背景或无关指标，不用低相关内容凑答案；若问题超出上下文范围，直接说明“报告中未包含该信息”；\n"
+            "7. 本任务不区分产品与竞品：未点名具体 ASIN/产品/竞品时，一律先按【整体口径】（全部 ASIN 合并）回答，再按需要补充分布；禁止只答竞品或只答某一类 ASIN。\n\n"
             f"【上下文】\n{context[:30000]}\n\n"
             f"【用户问题】\n{question}\n\n"
             "【回答】"

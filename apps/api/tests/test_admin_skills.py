@@ -26,6 +26,7 @@ class SkillCatalogTests(unittest.TestCase):
             (skill_root / 'SKILL.md').write_text(f'# {name}\n', encoding='utf-8')
             (skill_root / 'references' / 'contract.md').write_text('只读契约', encoding='utf-8')
             (skill_root / 'assets' / 'template.xlsx').write_bytes(b'PK\x03\x04')
+        self.market_root = self.root / SKILL_CATALOG['market-operations-research']['path']
         self.management_root = self.root / 'management'
 
     def tearDown(self) -> None:
@@ -85,15 +86,15 @@ class SkillCatalogTests(unittest.TestCase):
             self.assertEqual(versions[0]['kind'], 'baseline')
             baseline_root = self.management_root / 'market-operations-research' / 'versions' / versions[0]['version_id']
             self.assertTrue((baseline_root / 'files' / 'assets' / 'template.xlsx').is_file())
-            source = (self.root / 'market-operations-research' / 'SKILL.md').read_text(encoding='utf-8')
-            source_hash = hashlib.sha256((self.root / 'market-operations-research' / 'SKILL.md').read_bytes()).hexdigest()
+            source = (self.market_root / 'SKILL.md').read_text(encoding='utf-8')
+            source_hash = hashlib.sha256((self.market_root / 'SKILL.md').read_bytes()).hexdigest()
             draft = create_draft(
                 'market-operations-research', 'SKILL.md', source + '\n新增规则\n', source_hash, '测试草稿', 'admin'
             )
             self.assertEqual(draft['status'], 'draft')
-            self.assertEqual((self.root / 'market-operations-research' / 'SKILL.md').read_text(encoding='utf-8'), source)
+            self.assertEqual((self.market_root / 'SKILL.md').read_text(encoding='utf-8'), source)
             self.assertEqual(len(list_versions('market-operations-research')), 2)
-            (self.root / 'market-operations-research' / 'references' / 'contract.md').write_text('source changed', encoding='utf-8')
+            (self.market_root / 'references' / 'contract.md').write_text('source changed', encoding='utf-8')
             baseline_versions = [item for item in list_versions('market-operations-research') if item['kind'] == 'baseline']
             self.assertEqual(len(baseline_versions), 1)
             self.assertEqual(baseline_versions[0]['version_id'], versions[0]['version_id'])
@@ -101,7 +102,7 @@ class SkillCatalogTests(unittest.TestCase):
     def test_draft_diff_validation_and_integrity(self) -> None:
         catalog_patch, management_patch = self._settings_patches()
         with catalog_patch, management_patch:
-            source_path = self.root / 'market-operations-research' / 'SKILL.md'
+            source_path = self.market_root / 'SKILL.md'
             source_path.write_text(
                 '---\nname: market-operations-research\ndescription: test\n---\n\n# Rules\n\n[contract](references/contract.md)\n',
                 encoding='utf-8',
@@ -118,7 +119,7 @@ class SkillCatalogTests(unittest.TestCase):
     def test_invalid_paths_stale_source_and_secrets_are_rejected(self) -> None:
         catalog_patch, management_patch = self._settings_patches()
         with catalog_patch, management_patch:
-            source_path = self.root / 'market-operations-research' / 'SKILL.md'
+            source_path = self.market_root / 'SKILL.md'
             source_path.write_text('---\nname: market-operations-research\ndescription: test\n---\n# Rules\n', encoding='utf-8')
             source_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
             with self.assertRaises(ValueError):

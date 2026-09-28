@@ -129,7 +129,11 @@ def deduplicate(reviews: list[ReviewRecord]) -> tuple[list[ReviewRecord], list[d
             key = ("id", review.source, review.source_review_id)
             reason = "source_review_id"
         else:
-            key = ("hash", review.asin, review.content_hash)
+            # 评论抓取可能同时返回父 ASIN 池和子 ASIN 池；同一条评论在
+            # 两个池中的 ASIN 字段不同，但内容哈希相同。去重键不能再
+            # 携带 asin，否则会把这类重叠评论统计两次。ASIN 仍保留在
+            # 首条保留记录中，后续报告按其真实归属/路由字段展示。
+            key = ("hash", review.content_hash)
             reason = "content_hash"
         if key in seen:
             duplicates.append({

@@ -133,6 +133,7 @@ watch(activeMarketJob, (job) => {
 })
 let pollTimer: number | undefined
 let failedPollCount = 0
+let terminalSyncDone = false
 const JOB_STORAGE_KEY = 'review-intelligence:last-job-id'
 
 const needsFiles = computed(() => options.source_mode !== 'mcp')
@@ -184,6 +185,11 @@ async function refresh() {
       if (pollTimer) window.clearInterval(pollTimer)
       pollTimer = undefined
       failedPollCount = 0
+      // 终态再做一次延迟同步，覆盖报告生成刚完成但状态先落盘的竞态。
+      if (!terminalSyncDone) {
+        terminalSyncDone = true
+        window.setTimeout(() => { void refresh() }, 500)
+      }
     } else if (job.value.status === 'failed') {
       busy.value = false
       failedPollCount += 1
@@ -193,6 +199,7 @@ async function refresh() {
       }
     } else {
       failedPollCount = 0
+      terminalSyncDone = false
     }
   } catch (e) { error.value = e instanceof Error ? e.message : '读取任务状态失败' }
 }
@@ -235,6 +242,7 @@ async function start() {
     if (options.cache_mode === 'refresh') options.cache_mode = 'prefer'
     localStorage.setItem(JOB_STORAGE_KEY, job.value.job_id)
     failedPollCount = 0
+  terminalSyncDone = false
     startPolling()
   } catch (e) {
     busy.value = false
@@ -354,11 +362,17 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
           <h3>当前市场（市场调研导入）</h3>
           <span class="market-badge">可选</span>
         </div>
-        <p class="market-desc">选择细分市场后，自动读取该市场的 ASIN 列表并进入正常评论分析流程；不选则使用下方手动输入的ASIN。</p>
-        <p v-if="activeMarketJob" class="market-source">数据来源：{{ activeMarketJob.product_name || activeMarketJob.name || '最新已完成的市场调研' }}</p>
+        <p class="market-desc">先选市场调研任务，再选细分市场；选定后自动读取该细分的 ASIN 列表并进入正常评论分析流程，不选则使用下方手动输入的 ASIN。</p>
+        <p v-if="activeMarketJob" class="market-source">当前任务：{{ activeMarketJob.product_name || activeMarketJob.name || '最新已完成的市场调研' }}（{{ String(activeMarketJob.created_at || '').slice(0, 10) || '—' }}）</p>
         <div class="market-select-row">
+          <select v-model="options.market_job_id" :disabled="!marketJobs.length" @change="loadMarketSegments()">
+            <option value="">{{ marketJobs.length ? '选择市场调研任务' : '暂无可用的市场调研结果' }}</option>
+            <option v-for="job in marketJobs" :key="String(job.job_id || job.id)" :value="String(job.job_id || job.id)">
+              {{ job.product_name || job.name || job.job_id }}（{{ String(job.created_at || '').slice(0, 10) }}）
+            </option>
+          </select>
           <select v-model="options.market_segment" :disabled="!options.market_job_id">
-            <option value="">{{ options.market_job_id ? '选择细分市场' : '暂无可用的市场调研结果' }}</option>
+            <option value="">{{ options.market_job_id ? '选择细分市场' : '请先选择市场调研任务' }}</option>
             <option v-for="seg in marketSegments" :key="seg" :value="seg">{{ seg }}</option>
           </select>
           <select v-model="options.market_top_n" :disabled="!options.market_segment">

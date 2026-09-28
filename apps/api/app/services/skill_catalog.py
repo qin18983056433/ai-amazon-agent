@@ -16,6 +16,7 @@ SKILL_CATALOG: dict[str, dict[str, Any]] = {
     'market-operations-research': {
         'display_name': '市场调研－运营',
         'module_key': 'operations',
+        'path': 'hermes-skills/market-operations-research',
         'description': '面向现有产品的运营市场调研，经过两次人工审核后输出可审计的数据汇总和中文运营报告。',
         'operating_principle': '先校验和清洗输入，再以 ASIN 与站点为唯一连接口径补齐证据；人工确认数据后才允许形成结论。',
         'workflow_steps': [
@@ -41,6 +42,7 @@ SKILL_CATALOG: dict[str, dict[str, Any]] = {
     'market-product-selection-research': {
         'display_name': '市场调研－选品',
         'module_key': 'product_selection',
+        'path': 'hermes-skills/market-product-selection-research',
         'description': '面向新品机会的分阶段市场调研，完整采集分页数据，经过清洗和两次人工审核后生成细分市场报告。',
         'operating_principle': '先完整、可续传地采集原始市场数据，再经过清洗、数据复核和细分规则确认；任何关键异常未核实时都不输出入场结论。',
         'workflow_steps': [
@@ -67,7 +69,7 @@ SKILL_CATALOG: dict[str, dict[str, Any]] = {
     'review-intelligence': {
         'display_name': '评论分析－标签洞察',
         'module_key': 'review',
-        'path': 'review-intelligence',
+        'path': 'skills/review-intelligence',
         'description': '评论数据清洗、标签归一、产品竞品对比，生成痛点/爽点/痒点洞察报告。',
         'operating_principle': '先采集和清洗评论数据，再用本地模型进行标签分类和交叉验证，最后生成结构化 Excel 报表。',
         'workflow_steps': [
