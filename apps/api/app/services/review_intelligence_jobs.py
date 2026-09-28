@@ -5712,7 +5712,16 @@ def refresh_variant_attribution_and_reports(job_id: str) -> dict[str, Any]:
         payload["模型执行状态"] = payload_old["模型执行状态"]
     payload["人工变体刷新时间"] = datetime.now(timezone.utc).isoformat()
 
-    _refresh_main_report_with_alex(job_id, payload)
+    # 人工变体刷新只重出评论分析主报告，不把 Rufus/Alex 问答注入主报告。
+    report = directory / _DOWNLOADS["report_xlsx"][0]
+    _run([
+        settings.review_intelligence_node,
+        str(skill / "scripts" / "build_chinese_report.mjs"),
+        "--input", str(result_path), "--output", str(report),
+        "--render-dir", str(directory / "previews"),
+        "--node-modules", settings.review_intelligence_node_modules,
+    ])
+    _drop_inspect_dump(report)
     raw_report = directory / _DOWNLOADS["raw_xlsx"][0]
     _run([
         settings.review_intelligence_node, str(skill / "scripts" / "build_raw_reviews.mjs"),

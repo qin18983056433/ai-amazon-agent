@@ -144,7 +144,12 @@ def download_review_result(job_id: str, kind: str) -> FileResponse:
     path, filename, media_type = resolve_download(job_id, kind)
     if path is None:
         raise HTTPException(status_code=404, detail='文件尚未生成')
-    return FileResponse(path, filename=filename, media_type=media_type)
+    return FileResponse(
+        path,
+        filename=filename,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
 
 
 @router.post('/jobs/{job_id}/chat', response_model=ReviewChatResponse)
