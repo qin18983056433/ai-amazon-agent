@@ -5705,12 +5705,36 @@ def refresh_variant_attribution_and_reports(job_id: str) -> dict[str, Any]:
     payload["子体分类概览"] = variant_data.get("子体分类概览", [])
     payload["评论子体归属"] = variant_data.get("评论子体归属", [])
     payload["共同型号覆盖"] = variant_data.get("共同型号覆盖", [])
+    # 将人工覆盖层同步到最终 payload，保证报表读取到人工确认属性，而不是只写覆盖文件。
+    override_path = directory / "enrichment" / _VARIANT_OVERRIDE_FILE
+    overrides = json.loads(override_path.read_text(encoding="utf-8")) if override_path.is_file() else {}
+    catalog = payload.setdefault("子体分类概览", [])
+    for override in (overrides.get("覆盖", []) if isinstance(overrides, dict) else []):
+        target = str(override.get("asin") or "").strip().upper()
+        fields = [x for x in (override.get("fields") or []) if isinstance(x, dict) and x.get("字段") and x.get("值")]
+        if not target or not fields:
+            continue
+        row = next((x for x in catalog if str(x.get("子ASIN") or "").upper() == target), None)
+        if row is None:
+            row = {"父体ASIN": str(override.get("parent_asin") or target).upper(), "子ASIN": target,
+                   "归属评论数": sum(1 for review in payload.get("原始评论", []) if str(review.get("asin") or "").upper() == target),
+                   "动态筛选属性": []}
+            catalog.append(row)
+        names = {str(v.get("字段")) for v in fields}
+        existing = [x for x in (row.get("动态筛选属性") or []) if isinstance(x, dict) and str(x.get("字段")) not in names]
+        row["动态筛选属性"] = [*existing, *[dict(x) for x in fields]]
+        row["人工确认属性"] = {str(v.get("字段")): str(v.get("值")) for v in fields}
+        row["属性来源"] = "人工确认"
+        row["属性置信度"] = "高"
     for key, value in payload_old.items():
         if key.startswith("Alex"):
             payload.setdefault(key, value)
     if payload_old.get("模型执行状态"):
         payload["模型执行状态"] = payload_old["模型执行状态"]
     payload["人工变体刷新时间"] = datetime.now(timezone.utc).isoformat()
+    # 关键：summarize 结果先写回结构化结果，再由同一份新 JSON 生成所有报告。
+    # 之前只在内存中更新 payload，却继续用旧 result_path 出表，导致报告看起来完全没变化。
+    _write_json(result_path, payload)
 
     # 人工变体刷新只重出评论分析主报告，不把 Rufus/Alex 问答注入主报告。
     report = directory / _DOWNLOADS["report_xlsx"][0]
@@ -6005,11 +6029,18 @@ def _request_alex_classification_inner(batch: list[dict[str, Any]], label_catalo
         endpoint = settings.review_intelligence_model_endpoint
         model_id = settings.review_intelligence_model_id
         headers = {}
-    for _ in range(2):
+    attempt_diagnostics: list[str] = []
+    for attempt_index in range(3):
         try:
+            # 第 3 次是严格重试：上一次解析失败时明确要求只输出定界符行，
+            # 避免模型继续用 JSON/Markdown 表格/带解释的格式导致再次失败。
+            attempt_prompt = prompt if attempt_index == 0 else (
+                prompt + "\n注意：上一次输出无法解析。只输出制表符分隔的 ITEM 行，"
+                "不要输出 JSON、Markdown 表格、编号、代码块或任何解释文字。"
+            )
             payload = {
                 "model": model_id,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": [{"role": "user", "content": attempt_prompt}],
                 "stream": False,
             }
             if is_deepseek:
@@ -6087,16 +6118,28 @@ def _request_alex_classification_inner(batch: list[dict[str, Any]], label_catalo
             return items
         except Exception as exc:
             last_error = exc
-            # 记录脱敏的响应状态信息
+            # 记录脱敏的响应状态信息（只有长度/结束原因/形状，不含模型正文）
             try:
                 req_details = f"HTTP={http_status}, content_len={content_len}, finish={finish_reason}"
             except NameError:
                 req_details = "请求未完成"
+            shape = "无响应体"
+            try:
+                text = str(content or "")
+                head = text.strip()[:1] or "空"
+                shape = (
+                    f"首字符={head}；行数={len(text.splitlines())}；"
+                    f"含ITEM={('ITEM' in text)}；含{{={('{' in text)}"
+                )
+            except NameError:
+                pass
+            attempt_diagnostics.append(f"第{attempt_index + 1}次：{req_details}；{shape}")
     delim_summary = "; ".join(delim_errors[-2:]) or "无"
+    attempt_summary = " | ".join(attempt_diagnostics[-3:]) or "无响应诊断"
     raise ValueError(
-        f"Alex问答分类连续失败2次。{req_details}。"
+        f"Alex问答分类连续失败3次（第3次为严格重试）。{req_details}。"
         f"JSON错误={_safe_error_message(last_error)}；"
-        f"定界符错误={delim_summary}"
+        f"定界符错误={delim_summary}；响应诊断={attempt_summary}"
     )
 
 
@@ -6393,6 +6436,19 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
             raw = raw.replace("，", "、").split("、")
         return [str(x).strip() for x in raw if str(x).strip()]
 
+    def _review_mother_label(item: dict[str, Any]) -> str:
+        """优先使用证据对应的评论母标签，避免问答主题与评论母标签各自漂移。"""
+        ids = _ids_of(item)
+        labels = []
+        for evidence_id in ids:
+            evidence_row = ev_by_id.get(evidence_id) if 'ev_by_id' in locals() else None
+            label = clean((evidence_row or {}).get("canonical_zh", "") or (evidence_row or {}).get("mother_label", ""))
+            if label and label not in labels:
+                labels.append(label)
+        if len(labels) == 1:
+            return labels[0]
+        return clean(item.get("demand_label", "")) or clean(item.get("label", "")) or clean(item.get("topic_question", "") or item.get("representative_question", ""))[:20]
+
     ev_by_id: dict[str, dict[str, Any]] = {}
     for e in evidence:
         for key in ("stable_evidence_id", "display_evidence_id", "evidence_id"):
@@ -6523,7 +6579,7 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
     seen_cross_pairs: set[str] = set()   # 不同需求落到同一评论维度时，给中文列标来源需求，避免看起来整列重复
     for it in sorted_insights:
         dt = clean(it.get("demand_type","其他"))
-        lab = clean(it.get("demand_label","")) or clean(it.get("label","")) or clean(it.get("topic_question","") or it.get("representative_question",""))[:20]
+        lab = _review_mother_label(it)
         if not lab: continue
         en, zh = label_pair(it)
         if zh in seen_cross_pairs:
@@ -6576,7 +6632,7 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
     seen_summary_labels: set[str] = set()
     seen_summary_points: set[str] = set()
     for it in sorted_rev:
-        lab = clean(it.get("demand_label","")) or clean(it.get("label","")) or clean(it.get("topic_question","") or it.get("representative_question",""))[:20]
+        lab = _review_mother_label(it)
         if not lab: continue
         en, zh = label_pair(it)
         ids = it.get("review_evidence_ids","") or it.get("evidence_ids","") or ""
@@ -7566,8 +7622,15 @@ def _alex_collect_question(
                 existing_status = str(existing.get("status") or "unknown").lower()
                 item["hermes_status"] = existing_status
                 if existing_status == "completed":
-                    return parse_alex_acquisition_run(existing)
-                if existing_status in {"failed", "cancelled"}:
+                    parsed = parse_alex_acquisition_run(existing)
+                    if str(parsed.get("response") or parsed.get("answer") or "").strip():
+                        return parsed
+                    # run 状态 completed 但没产出答案（上一次以失败报告收尾，例如
+                    # Rufus 面板 403）：不能复用，否则每次续跑都在 0 秒内返回同一个
+                    # 旧错误，attempts 被瞬间耗尽，永远无法真正重试。
+                    item.pop("hermes_run_id", None)
+                    run_id = ""
+                elif existing_status in {"failed", "cancelled"}:
                     item.pop("hermes_run_id", None)
                     run_id = ""
 
