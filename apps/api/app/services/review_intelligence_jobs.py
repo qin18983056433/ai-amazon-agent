@@ -7646,33 +7646,49 @@ def _run_alex_auto(job_id: str) -> None:
             for item in questions:
                 if item.get("status") == "completed":
                     continue
-                if _alex_should_stop(job_id):
-                    raise JobPausedError("Alex自动采集已停止")
                 question = str(item.get("question") or "").strip()
-                item.update(status="running", attempts=int(item.get("attempts") or 0) + 1, error="")
-                completed_before = sum(1 for entry in questions if entry.get("status") == "completed")
-                state.update(
-                    status="running",
-                    message=f"正在采集第 {completed_before + 1}/{total_count} 题；已完成内容已保存",
-                )
-                _save_alex_auto_state(job_id, state)
-                try:
-                    single = _alex_collect_question(job_id, item, question, state)
-                    response = str(single.get("response") or single.get("answer") or "").strip()
-                    if not response:
-                        raise RuntimeError(str(single.get("message") or "回答为空"))
-                    store_alex_qa(job_id, [{"question": question, "answer": response, "source": "Amazon Rufus/Alex自动采集"}], "Amazon Rufus/Alex自动采集")
-                    item.update(status="completed", answer_saved=True, error="")
-                except Exception as exc:
-                    item.update(status="failed", error=_safe_error_message(exc, 300))
-                    if _alex_gateway_connection_failed(exc):
-                        state.update(
-                            status="blocked",
-                            message="Hermes Gateway连接中断；已完成题已保存，其余问题可在Gateway恢复后续跑",
-                        )
-                        _save_alex_auto_state(job_id, state)
-                        return
-                _save_alex_auto_state(job_id, state)
+                max_attempts = 3  # 首次 + 最多 2 次重试，防止无限消耗模型额度
+                while item.get("status") != "completed" and int(item.get("attempts") or 0) < max_attempts:
+                    if _alex_should_stop(job_id):
+                        raise JobPausedError("Alex自动采集已停止")
+                    attempt = int(item.get("attempts") or 0) + 1
+                    item.update(status="running", attempts=attempt, error="")
+                    completed_before = sum(1 for entry in questions if entry.get("status") == "completed")
+                    state.update(
+                        status="running",
+                        message=f"正在采集第 {completed_before + 1}/{total_count} 题（第 {attempt}/{max_attempts} 次尝试）；已完成内容已保存",
+                    )
+                    _save_alex_auto_state(job_id, state)
+                    try:
+                        single = _alex_collect_question(job_id, item, question, state)
+                        response = str(single.get("response") or single.get("answer") or "").strip()
+                        if not response:
+                            raise RuntimeError(str(single.get("message") or "回答为空"))
+                        store_alex_qa(job_id, [{"question": question, "answer": response, "source": "Amazon Rufus/Alex自动采集"}], "Amazon Rufus/Alex自动采集")
+                        item.update(status="completed", answer_saved=True, error="")
+                    except Exception as exc:
+                        error_text = _safe_error_message(exc, 300)
+                        item.update(status="failed", error=error_text)
+                        if _alex_gateway_connection_failed(exc):
+                            recovered = False
+                            for probe in range(3):
+                                state.update(status="reconnecting", message=f"Hermes Gateway短暂中断，正在恢复（{probe + 1}/3）；已完成题已保存")
+                                _save_alex_auto_state(job_id, state)
+                                time.sleep(2)
+                                ready, _ = _alex_gateway_preflight()
+                                if ready:
+                                    recovered = True
+                                    break
+                            if not recovered:
+                                state.update(status="blocked", message="Hermes Gateway连接中断；已完成题已保存，其余问题可从断点续跑")
+                                _save_alex_auto_state(job_id, state)
+                                return
+                        if int(item.get("attempts") or 0) < max_attempts:
+                            state.update(status="running", message=f"第 {completed_before + 1}/{total_count} 题失败，将自动重试（剩余 {max_attempts - int(item.get('attempts') or 0)} 次）")
+                            _save_alex_auto_state(job_id, state)
+                            time.sleep(1)
+                            continue
+                    _save_alex_auto_state(job_id, state)
 
             completed_count = sum(1 for item in state.get("questions") or [] if item.get("status") == "completed")
             failed_count = sum(1 for item in state.get("questions") or [] if item.get("status") == "failed")

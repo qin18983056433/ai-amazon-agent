@@ -339,7 +339,8 @@ export async function resumeAlexAuto(jobId: string): Promise<AlexQaAutoStatus> {
 }
 
 export async function downloadReviewFile(path: string): Promise<void> {
-  const url = path.startsWith('http') ? path : `${API_BASE.replace(/\/$/, '')}${path}`
+  const rawUrl = path.startsWith('http') ? path : `${API_BASE.replace(/\/$/, '')}${path}`
+  const url = `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}_download=${Date.now()}`
   const response = await fetch(url, { headers: authHeaders() })
   if (!response.ok) throw new Error(`下载失败（${response.status}）`)
   const blob = await response.blob()

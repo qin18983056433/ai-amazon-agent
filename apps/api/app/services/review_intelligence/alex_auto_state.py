@@ -61,7 +61,9 @@ def prepare_resume(state: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("当前自动采集状态不支持续跑")
     for item in state.get("questions") or []:
         if item.get("status") in {"running", "failed"}:
-            item.update(status="pending", error="")
+            # 续跑是一次新的有限重试窗口；不把上一次窗口的次数带过来，
+            # 但仍由本轮 max_attempts=3 限制，避免无限调用。
+            item.update(status="pending", attempts=0, error="")
     state.update(status="queued", message="正在从未完成问题继续采集", confirmed=True)
     return state
 
