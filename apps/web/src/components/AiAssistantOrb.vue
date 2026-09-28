@@ -477,7 +477,10 @@ async function send(text?: string) {
     messages.value.push({ role: 'user', content: q })
     if (pendingVariantOverride.value && /^(开始分析|确认|保存)$/i.test(q.replace(/\s+/g, ''))) {
       try {
-        for (const entry of pendingVariantOverride.value) {
+        const total = pendingVariantOverride.value.length
+        pushSystem(`正在复用缓存刷新评论分析报告（共 ${total} 个 ASIN），请稍候；本次不会生成或更新 Rufus/Alex 文件。`)
+        for (const [index, entry] of pendingVariantOverride.value.entries()) {
+          pushSystem(`正在处理第 ${index + 1}/${total} 个 ASIN：${entry.asin}…`)
           // 解析器允许无法可靠命名的动态字段进入“未命名属性”；不能因为字段名为空
           // 就把整条确认结果变成空字典（后端会以 422 拒绝保存）。确认层给它一个
           // 稳定的临时键，后端仍会保留原始值，运营可在后续报表中继续修正名称。
@@ -497,7 +500,7 @@ async function send(text?: string) {
           }
         }
         emit('reportRefreshed')
-        pushSystem('人工变体已保存，并已复用缓存刷新评论分析报告。评论分析报告与 Rufus/Alex 最终文件已同步更新，请在任务结果区下载；原 MCP 字段未被覆盖。')
+        pushSystem('人工变体已保存，并已复用缓存刷新评论分析报告。请在任务结果区下载新版“评论分析业务报告”；Rufus/Alex 文件不会因本次补充而更新。原 MCP 字段未被覆盖。')
         pendingVariantOverride.value = null
         variantOverrideMode.value = false
       } catch (e) { pushSystem(`保存人工变体失败：${e instanceof Error ? e.message : '未知错误'}`) }

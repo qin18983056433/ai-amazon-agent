@@ -5436,13 +5436,23 @@ def _rerender_reports_from_payload(job_id: str, directory: Path, payload: dict[s
     if not settings.review_intelligence_node_modules:
         raise ValueError("缺少工作簿生成依赖，无法刷新评论分析报告")
     skill = Path(settings.review_intelligence_skill_root).resolve()
+    result_path = directory / _DOWNLOADS["json"][0]
     report = directory / _DOWNLOADS["report_xlsx"][0]
     raw_report = directory / _DOWNLOADS["raw_xlsx"][0]
     qa_report = directory / _DOWNLOADS["qa_xlsx"][0]
     for path in (report, raw_report, qa_report):
         if path.is_file():
             shutil.copy2(path, path.with_suffix(path.suffix + ".before-variant-refresh"))
-    _refresh_main_report_with_alex(job_id, payload)
+    # 人工变体刷新只重出评论分析主报告，不把 Rufus/Alex 问答注入主报告。
+    report = directory / _DOWNLOADS["report_xlsx"][0]
+    _run([
+        settings.review_intelligence_node,
+        str(skill / "scripts" / "build_chinese_report.mjs"),
+        "--input", str(result_path), "--output", str(report),
+        "--render-dir", str(directory / "previews"),
+        "--node-modules", settings.review_intelligence_node_modules,
+    ])
+    _drop_inspect_dump(report)
     _run([
         settings.review_intelligence_node,
         str(skill / "scripts" / "build_raw_reviews.mjs"),
@@ -5715,17 +5725,17 @@ def refresh_variant_attribution_and_reports(job_id: str) -> dict[str, Any]:
     _run([python, str(skill / "scripts" / "build_markdown.py"), "--input", str(result_path), "--output", str(markdown)])
     for leftover in directory.glob("*.inspect.ndjson"):
         _drop_inspect_dump(Path(str(leftover)[: -len(".inspect.ndjson")]))
-    # Rufus/Alex 独立工作簿与主报告同源：变体重跑后一起重出，两个下载入口不能是两版数据。
-    _refresh_alex_reports(job_id, json.loads(result_path.read_text(encoding="utf-8-sig")))
-
+    # 人工变体补充只属于评论分析链路：不要触发或重写 Rufus/Alex 独立问答文件。
+    # 给文件链接加 mtime 版本，避免浏览器继续复用刷新前的同名 XLSX。
     status = get_job(job_id) or {}
     downloads = dict(status.get("downloads", {}))
-    downloads.update({
-        "report_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/report_xlsx",
-        "raw_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/raw_xlsx",
-        "qa_xlsx": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/qa_xlsx",
-        "markdown": f"/api/v1/review-intelligence/jobs/{job_id}/downloads/markdown",
-    })
+    version = str(report.stat().st_mtime_ns if report.is_file() else int(datetime.now(timezone.utc).timestamp_ns()))
+    for kind, filename in (("report_xlsx", _DOWNLOADS["report_xlsx"][0]), ("raw_xlsx", _DOWNLOADS["raw_xlsx"][0]), ("markdown", _DOWNLOADS["markdown"][0])):
+        if (directory / filename).is_file():
+            downloads[kind] = f"/api/v1/review-intelligence/jobs/{job_id}/downloads/{kind}?v={version}"
+    # 本次补充不返回 Rufus/Alex 下载入口；文件本身不删除，但不再让评论分析页展示旧入口。
+    downloads.pop("qa_xlsx", None)
+    variant_downloads = {key: value for key, value in downloads.items() if key != "qa_xlsx"}
     payload_counts = {
         "评论总数": len(payload.get("原始评论") or []),
         "母标签聚合": len(payload.get("aggregates") or []),
@@ -5736,12 +5746,12 @@ def refresh_variant_attribution_and_reports(job_id: str) -> dict[str, Any]:
         job_id, downloads=downloads,
         metrics={**status.get("metrics", {}), "variant_override_report_stale": False, "variant_override_refreshed": True,
                  "variant_override_counts": payload_counts},
-        message="人工变体已保存，已按评论分析流程重跑归属并重出评论分析报告", error=None,
+        message="人工变体已保存，已复用缓存重跑归属并重出评论分析报告；Rufus/Alex 文件未更新", error=None,
     )
     return {
-        "job_id": job_id, "report_stale": False, "changed_asins": [], "downloads": downloads,
+        "job_id": job_id, "report_stale": False, "changed_asins": [], "downloads": variant_downloads,
         "backup": str(backup), "counts": payload_counts, "summarize_stdout": stdout[-500:],
-        "message": "人工变体已保存，已按评论分析流程重跑归属并重出评论分析报告",
+        "message": "人工变体已保存，已复用缓存重跑归属并重出评论分析报告；Rufus/Alex 文件未更新",
     }
 
 

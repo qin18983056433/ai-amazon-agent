@@ -129,12 +129,18 @@ def deduplicate(reviews: list[ReviewRecord]) -> tuple[list[ReviewRecord], list[d
             key = ("id", review.source, review.source_review_id)
             reason = "source_review_id"
         else:
-            # 评论抓取可能同时返回父 ASIN 池和子 ASIN 池；同一条评论在
-            # 两个池中的 ASIN 字段不同，但内容哈希相同。去重键不能再
-            # 携带 asin，否则会把这类重叠评论统计两次。ASIN 仍保留在
-            # 首条保留记录中，后续报告按其真实归属/路由字段展示。
-            key = ("hash", review.content_hash)
-            reason = "content_hash"
+            # 父 ASIN池和子 ASIN池可能没有评论 ID。使用评论正文、日期、
+            # 评分、标题和来源组成跨 ASIN指纹：能消除同一评论在两个池
+            # 的重复记录，同时避免把不同买家的相同短评全部误删。
+            key = (
+                "fingerprint",
+                review.source,
+                review.content_hash,
+                review.review_date or "",
+                str(review.rating or ""),
+                review.review_title or "",
+            )
+            reason = "content_fingerprint"
         if key in seen:
             duplicates.append({
                 "asin": review.asin,
