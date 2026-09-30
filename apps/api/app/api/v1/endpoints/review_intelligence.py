@@ -65,7 +65,7 @@ def _existing_job(job_id: str, current_user: User) -> dict:
     if job is None:
         raise HTTPException(status_code=404, detail='任务不存在')
     owner_id = job.get('owner_id')
-    if owner_id is not None and int(owner_id) != int(current_user.id) and not getattr(current_user, 'is_superuser', False):
+    if owner_id is None or int(owner_id) != int(current_user.id):
         raise HTTPException(status_code=404, detail='任务不存在')
     return job
 

@@ -48,7 +48,7 @@ def list_market_research_jobs(owner_id: int | None = None) -> list[dict[str, Any
             query = db.query(MarketResearchJob).filter(
                 MarketResearchJob.status == 'completed'
             )
-            if owner_id:
+            if owner_id is not None:
                 query = query.filter(MarketResearchJob.created_by == owner_id)
             query = query.order_by(MarketResearchJob.created_at.desc()).limit(20)
             jobs = query.all()
@@ -223,6 +223,7 @@ def get_segment_asins(market_job_id: str, segment_name: str, owner_id: int | Non
                 'asin': asin,
                 'role': role,
                 'attributes': info if isinstance(info, dict) else {},
+                'single_asin': bool(isinstance(info, dict) and (info.get('single_asin') or info.get('is_single_asin'))),
                 '_sales': sales,
             })
     # 按销售额降序
@@ -1541,6 +1542,9 @@ def _raise_if_pause_requested(job_id: str) -> None:
 
 
 async def create_job(options: ReviewJobOptions, files: list[UploadFile], owner_id: int | None = None) -> dict[str, Any]:
+    # 人工输入任务不能继承浏览器残留的市场任务/条件。
+    if options.market_analysis_mode == "manual":
+        options = options.model_copy(update={"market_job_id": None, "market_segment": None})
     if options.execution_owner == "hermes" and not options.hermes_rescue:
         options = options.model_copy(update={"hermes_rescue": True})
     if options.cache_ttl_hours < 720:
@@ -3212,7 +3216,7 @@ def _write_segment_variant_conditions(job_id: str, options: ReviewJobOptions) ->
     if not options.market_job_id or not options.market_segment:
         return None, ""
     try:
-        rows = get_segment_asins(options.market_job_id, options.market_segment)
+        rows = get_segment_asins(options.market_job_id, options.market_segment, owner_id=(get_job(job_id) or {}).get("owner_id"))
     except Exception as exc:  # noqa: BLE001  读不到细分条件时按原流程继续
         return None, f"读取细分市场条件失败：{exc}"
     targets: dict[str, Any] = {}
@@ -3231,7 +3235,11 @@ def _write_segment_variant_conditions(job_id: str, options: ReviewJobOptions) ->
         family = next((members for members in relation_groups.values() if asin in [str(value).upper() for value in members]), None)
         targets[asin] = {
             "asin": asin, "attributes": attributes,
-            "single_asin": bool(family is not None and len(set(family)) <= 1),
+            "single_asin": bool(
+                item.get("single_asin") is True
+                or attributes.get("single_asin") is True
+                or (family is not None and len(set(family)) <= 1)
+            ),
         }
     if not targets:
         return None, "细分市场未提供可用的形状/尺寸字段，本次未启用细分条件过滤"

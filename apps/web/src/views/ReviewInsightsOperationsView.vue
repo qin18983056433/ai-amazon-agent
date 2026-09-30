@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { abandonReviewJob, cancelReviewJob, createReviewJob, downloadReviewFile, getCompletedMarketResearchJobs, getMarketResearchSegments, getMarketSegmentAsins, getReviewJob, pauseReviewJob, retryReviewJob, type MarketResearchJobSummary, type ReviewJobOptions, type ReviewJobStatus } from '../api/reviewIntelligenceJobs'
 import AiAssistantOrb from '../components/AiAssistantOrb.vue'
+import { fetchMe } from '../api/auth'
 
 const options = reactive<ReviewJobOptions>({
   source_mode: 'mcp', marketplace: 'US', product_asin: '', competitor_asins: [], file_asins: [], analysis_mode: 'FULL', model_choice: 'local_qwen',
@@ -18,7 +19,8 @@ const files = ref<File[]>([])
 const route = useRoute()
 
 // 持久化：刷新不丢配置
-const STORAGE_KEY = 'review-config-v2'
+let STORAGE_KEY = ''
+function restoreConfig() {
 try {
   const saved = localStorage.getItem(STORAGE_KEY)
   if (saved) {
@@ -35,7 +37,9 @@ try {
     }
   }
 } catch { /* ignore */ }
+}
 watch([options, competitorText], () => {
+  if (!STORAGE_KEY) return
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ options: { ...options }, competitorText: competitorText.value }))
   } catch { /* ignore */ }
@@ -146,7 +150,7 @@ watch(activeMarketJob, (job) => {
 let pollTimer: number | undefined
 let failedPollCount = 0
 let terminalSyncDone = false
-const JOB_STORAGE_KEY = 'review-intelligence:last-job-id'
+let JOB_STORAGE_KEY = ''
 
 const needsFiles = computed(() => options.source_mode !== 'mcp')
 const canStart = computed(() => !busy.value)
@@ -252,6 +256,12 @@ async function start() {
     options.end_date = null
   }
   options.competitor_asins = normalizeAsins(competitorText.value).filter(asin => /^[A-Z0-9]{10}$/.test(asin))
+  const selectedAsins = [options.product_asin, ...options.competitor_asins]
+  const imported = new Set(lastMarketImportedAsins.value)
+  // 手动改过输入后，不得继续携带旧细分市场条件。
+  if (!options.market_segment || !imported.size || selectedAsins.length !== imported.size || selectedAsins.some(asin => !imported.has(asin))) {
+    options.market_analysis_mode = 'manual'
+  }
   options.file_asins = [options.product_asin, ...options.competitor_asins].slice(0, files.value.length)
   try {
     job.value = await createReviewJob({ ...options }, files.value)
@@ -321,6 +331,15 @@ async function download(path: string) {
   catch (e) { error.value = e instanceof Error ? e.message : '下载失败' }
 }
 onMounted(async () => {
+  try {
+    const user = await fetchMe()
+    STORAGE_KEY = `review-config-v3:user:${user.id}`
+    JOB_STORAGE_KEY = `review-intelligence:last-job-id:user:${user.id}`
+    restoreConfig()
+  } catch {
+    error.value = '登录状态无效，请重新登录'
+    return
+  }
   await loadMarketJobs()
   // 支持用网址直接打开某个任务：/workspace/review-insights/operations?job=<任务编号>
   // 页面原来只认 localStorage 里那一个 id，新跑完的任务得靠改浏览器存储才能显示。

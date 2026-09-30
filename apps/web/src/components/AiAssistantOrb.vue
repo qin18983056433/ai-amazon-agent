@@ -164,11 +164,12 @@ onBeforeUnmount(() => {
   if (messagePersistTimer) window.clearTimeout(messagePersistTimer)
 })
 
-const MESSAGES_KEY = 'review-orb-messages'
+// 任务级持久化；不再读取所有账号共用的历史聊天键。
+const messageStorageKey = () => `review-orb-messages:job:${props.jobId}`
 const messages = ref<Msg[]>([])
 // 初始化时读取历史记录
 try {
-  const saved = localStorage.getItem(MESSAGES_KEY)
+  const saved = props.jobId ? localStorage.getItem(messageStorageKey()) : null
   if (saved) {
     const parsed = JSON.parse(saved)
     if (Array.isArray(parsed)) {
@@ -184,7 +185,7 @@ watch(messages, (newMsgs) => {
   messagePersistTimer = window.setTimeout(() => {
     try {
       const toSave = newMsgs.filter((m: Msg) => !m.loading && m.content)
-      localStorage.setItem(MESSAGES_KEY, JSON.stringify(toSave.slice(-50)))
+      if (props.jobId) localStorage.setItem(messageStorageKey(), JSON.stringify(toSave.slice(-50)))
     } catch { /* ignore */ }
   }, 250)
 }, { deep: true })
