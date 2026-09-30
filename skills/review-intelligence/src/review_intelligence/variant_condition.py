@@ -211,6 +211,16 @@ def classify(label: str | None, target: Target) -> Decision:
             "variant_mismatch",
             False,
         )
+    # 市场调研已确认该 ASIN 是独立单变体时，评论中的型号串可能只带
+    # 颜色/包装等局部属性。缺失目标字段应继承该 ASIN 的市场条件；只有
+    # 评论明确出现冲突的形状或长度时才排除，避免把 single_asin 评论误判为缺字段。
+    if target.single_asin:
+        return Decision(
+            "single_asin_condition_matched",
+            "纳入：单独 ASIN 已由市场调研变体条件确认",
+            "single_asin_market_condition",
+            True,
+        )
     required = int(bool(target.shape)) + int(target.length is not None)
     if len(matched) == required:
         return Decision("segment_condition_matched", f"纳入：型号符合细分条件（{'；'.join(matched)}）", "variant_matched", True)
