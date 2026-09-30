@@ -130,6 +130,10 @@ Error handling:
 - If `extract-response.py` returns `error: true` with "status element not found" → panel may have closed; re-run step 1
 - If the panel is present but the answer remains stale/empty after the retries above → refresh the Amazon page once, wait for `stable`, re-open the Alexa/Rufus panel, and retry the current question once. Do not refresh more than once per question; if it still fails, return a structured failure for that question and continue with the next one.
 
+### Coordinator contract
+
+Each Hermes run handles exactly one question. The `callback_url` notification is only an idempotent completion hint for the local coordinator; it must contain only the supplied `question_id` and must never be treated as the answer payload. The coordinator reads and validates the structured `{question, response, timestamp}` result, persists that question before scheduling the next one, and retries only the failed question within its configured limit. A gateway disconnect or callback failure must not mark a successfully returned answer as lost, and must not cause the whole batch to be submitted again.
+
 Batch questions example — **with keyword search context** (bash loop):
 ```bash
 # Navigate to category page once, then ask all related questions

@@ -61,6 +61,10 @@ def main() -> int:
     plan.add_argument("--end-date")
     plan.add_argument("--exclude-missing-dates", action="store_true")
     plan.add_argument("--analysis-index")
+    plan.add_argument(
+        "--variant-conditions",
+        help="细分市场目标变体条件文件（市场调研导入时由后端写出）；不传则不做细分条件过滤",
+    )
     plan.add_argument("--model-id", default="unconfigured")
     plan.add_argument("--model-version", default="unconfigured")
     plan.add_argument("--prompt-version", default="unconfigured")
@@ -228,6 +232,7 @@ def main() -> int:
         start_date=args.start_date,
         end_date=args.end_date,
         include_missing_dates=not args.exclude_missing_dates,
+        variant_conditions_path=args.variant_conditions,
     )
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
     return 0

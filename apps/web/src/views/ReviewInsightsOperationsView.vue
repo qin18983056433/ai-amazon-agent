@@ -7,7 +7,7 @@ import AiAssistantOrb from '../components/AiAssistantOrb.vue'
 const options = reactive<ReviewJobOptions>({
   source_mode: 'mcp', marketplace: 'US', product_asin: '', competitor_asins: [], file_asins: [], analysis_mode: 'FULL', model_choice: 'local_qwen',
   time_window: '36m', start_date: null, end_date: null, include_missing_dates: true, max_reviews_per_asin: 500, variant_mode: 'separate_children',
-  fetch_product_detail: false, auto_competitors: 0, fetch_keyword_overview: false, fetch_keyword_detail: false, competitor_children: false, fetch_sales_trend: false, sales_trend_months: 12, keyword_enrichment_limit: 20,
+fetch_product_detail: false, auto_competitors: 0, fetch_keyword_overview: false, fetch_keyword_detail: false, fetch_sales_trend: false, sales_trend_months: 12, keyword_enrichment_limit: 20,
   max_batch_tokens: 50000, max_reviews_per_batch: 50, concurrency: 4, timeout_seconds: 300, max_attempts: 2,
   mcp_requests_per_minute: 40,
   cache_mode: 'prefer', cache_ttl_hours: 720, checkpoint_pages: 5, dynamic_scheduling: true, execution_owner: 'hermes', hermes_rescue: true,
@@ -42,6 +42,7 @@ watch([options, competitorText], () => {
 }, { deep: true })
 const job = ref<ReviewJobStatus | null>(null)
 const error = ref('')
+const ignoredAsins = ref<string[]>([])
 const busy = ref(false)
 const resuming = ref(false)
 const resumeModelChoice = ref<ReviewJobOptions['model_choice']>('local_qwen')
@@ -125,6 +126,17 @@ watch(() => options.market_segment, (segment) => {
   if (segment) void loadMarketAsins()
 })
 
+// 细分市场只属于「细分市场 / ASIN 自动抓取」入口：切到评论文件导入（mixed/xlsx）时清空，
+// 避免残留的 market_job_id/segment 让后端仍按细分条件过滤。
+watch(() => options.source_mode, (mode) => {
+  if (mode === 'mcp') return
+  if (!options.market_job_id && !options.market_segment) return
+  options.market_job_id = ''
+  options.market_segment = ''   // 触发上面的 watcher：market_analysis_mode → 'manual'
+  marketSegments.value = []
+  marketImportMessage.value = ''
+})
+
 // 自动从市场调研任务同步站点，不用手动选
 watch(activeMarketJob, (job) => {
   if (job?.marketplace || job?.site) {
@@ -145,7 +157,7 @@ const hermesStageLabels: Record<string, string> = {
   data_acquisition: '数据获取', cleaning_and_planning: '清洗与规划', model_analysis: '模型分析',
   aggregation: '标签归并', report_generation: '报告生成', final_quality_gate: '最终质检',
 }
-const sourceLabels = { mcp: 'ASIN 自动抓取', mixed: '评论数据导入（支持MCP补全）' }
+const sourceLabels = { mcp: '细分市场 / ASIN 自动抓取', mixed: '评论文件导入（可 MCP 补全）' }
 const downloadLabels: Record<string, string> = {
   report_xlsx: '下载中文业务报告', raw_xlsx: '下载原始数据表', markdown: '下载分析总结 MD',
   hermes_diagnostic: '下载 Hermes 故障诊断', hermes_patch_advice: '下载 Hermes 补丁建议',
@@ -209,12 +221,23 @@ function startPolling() {
 }
 async function start() {
   error.value = ''
-  if (!/^[A-Z0-9]{10}$/i.test(options.product_asin.trim())) {
-    error.value = '请输入有效的 10 位产品 ASIN 后再开始分析。'
+  // ASIN 不设数量与位置限制：产品框 + 竞品框合并清洗，格式不对的忽略并在页面提示（不阻断）；
+  // 产品 ASIN 留空时自动取第一个，所以「只贴一串 ASIN」也能直接跑，1 个或 100 个都行。
+  const rawTokens = normalizeAsins([options.product_asin, competitorText.value].join(','))
+  const validAsins = rawTokens.filter(asin => /^[A-Z0-9]{10}$/.test(asin))
+  ignoredAsins.value = rawTokens.filter(asin => !/^[A-Z0-9]{10}$/.test(asin))
+  if (!validAsins.length) {
+    error.value = '请至少输入 1 个 10 位 ASIN（产品、竞品都行；数量不限）。'
     return
   }
-  if (needsFiles.value && files.value.length === 0) {
-    error.value = '当前入口需要评论文件。页面刷新后浏览器不会保留本地文件，请重新选择 XLSX / CSV。'
+  const duplicated = validAsins.length !== rawTokens.length
+  options.product_asin = validAsins[0]
+  competitorText.value = validAsins.slice(1).join(', ')
+  if (duplicated && ignoredAsins.value.length) {
+    console.warn('已忽略非 10 位 ASIN：', ignoredAsins.value)
+  }
+  if (options.source_mode === 'xlsx' && files.value.length === 0) {
+    error.value = 'XLSX 模式需要评论文件。页面刷新后浏览器不会保留本地文件，请重新选择 XLSX / CSV。'
     return
   }
   busy.value = true
@@ -228,13 +251,7 @@ async function start() {
     options.start_date = null
     options.end_date = null
   }
-  options.competitor_asins = normalizeAsins(competitorText.value)
-  const invalidCompetitors = options.competitor_asins.filter(asin => !/^[A-Z0-9]{10}$/.test(asin))
-  if (invalidCompetitors.length) {
-    busy.value = false
-    error.value = `竞品 ASIN 格式错误：${invalidCompetitors.join('、')}。每个 ASIN 必须是10位字母数字。`
-    return
-  }
+  options.competitor_asins = normalizeAsins(competitorText.value).filter(asin => /^[A-Z0-9]{10}$/.test(asin))
   options.file_asins = [options.product_asin, ...options.competitor_asins].slice(0, files.value.length)
   try {
     job.value = await createReviewJob({ ...options }, files.value)
@@ -340,24 +357,24 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       </div>
       <label v-if="needsFiles" class="drop-zone">
         <input type="file" multiple accept=".xlsx,.csv" @change="onFiles" />
-        <b>上传 XLSX / CSV 评论文件</b>
-        <span>{{ files.length ? `已选择 ${files.length} 个文件：${files.map(f => f.name).join('、')}` : '第一个文件对应产品，后续文件依次对应竞品；也可以继续在下方补充ASIN自动调用MCP补抓' }}</span>
+        <b>上传 XLSX / CSV 评论文件（可选）</b>
+        <span>{{ files.length ? `已选择 ${files.length} 个文件：${files.map(f => f.name).join('、')}` : '不传文件也可以：评论会按 ASIN 从 RAG 库/MCP 自动取（库里已有的直接复用，没有的现抓并入库）；传了文件则优先用文件，文件里缺的再走 MCP 补抓' }}</span>
       </label>
 
       <!-- 产品 ASIN 输入 -->
       <div class="asin-input-section">
         <label class="full-width">
-          <span>产品 ASIN *</span>
-          <input v-model="options.product_asin" maxlength="10" placeholder="例如 B0XXXXXXXX" class="asin-input" />
+          <span>产品 ASIN（可留空，数量不限）</span>
+          <input v-model="options.product_asin" placeholder="例如 B0XXXXXXXX（可留空，会自动取下方 ASIN 列表的第一个）" class="asin-input" />
         </label>
         <label class="full-width">
-          <span>竞品 ASIN / 手动补充</span>
-          <input v-model="competitorText" placeholder="用逗号或空格分隔多个 ASIN" class="asin-input" />
+          <span>竞品 ASIN / 手动补充（数量不限，1 个或上百个都行）</span>
+          <input v-model="competitorText" placeholder="用逗号、空格或换行分隔，可一次粘贴多个 ASIN" class="asin-input" />
         </label>
       </div>
 
-      <!-- 市场调研快捷导入 -->
-      <div class="market-research-card">
+      <!-- 市场调研快捷导入（仅「细分市场 / ASIN 自动抓取」入口；评论文件导入不出现） -->
+      <div v-if="options.source_mode === 'mcp'" class="market-research-card">
         <div class="market-header">
           <h3>当前市场（市场调研导入）</h3>
           <span class="market-badge">可选</span>
@@ -451,8 +468,9 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
         </div>
       </div>
       <div v-if="error" class="error">{{ error }}</div>
+      <div v-if="ignoredAsins.length" class="start-hint">已忽略 {{ ignoredAsins.length }} 个非 10 位 ASIN：{{ ignoredAsins.slice(0, 10).join('、') }}{{ ignoredAsins.length > 10 ? ' 等' : '' }}（其余 ASIN 照常分析，数量不限）</div>
       <button class="primary" :disabled="!canStart" @click="start">{{ busy ? '分析进行中…' : '开始评论分析' }}</button>
-      <small v-if="!busy && needsFiles && files.length === 0" class="start-hint">刷新页面后需重新选择评论文件；ASIN MCP 模式不需要上传文件。</small>
+      <small v-if="!busy && needsFiles && files.length === 0" class="start-hint">不传文件也能开始：评论会按 ASIN 从 RAG 库/MCP 自动取；上传文件则优先用文件、缺的走 MCP 补抓。</small>
     </section>
 
     <section v-if="job" class="panel progress-panel">

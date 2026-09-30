@@ -15,8 +15,65 @@ sys.path.insert(0, str(ROOT / "src"))
 from review_intelligence.internal_llm import OllamaChatTransport, OpenAICompatibleTransport  # noqa: E402
 from review_intelligence.variant_routing import (  # noqa: E402
     VariantSpec, _merge_specs, _spec_from_dict, apply_facet_schema, facet_field_samples,
-    normalize_variant_catalog, product_titles, review_variant_attributes, validate_facet_schema,
+    normalize_variant_catalog, normalize_filter_attributes, product_titles, review_variant_attributes, validate_facet_schema,
 )
+
+
+def _update_attribute_catalog(path: Path, category_key: str, rows: list[dict]) -> None:
+    """Merge field definitions only; never persist observed attribute values."""
+    if not category_key:
+        return
+    catalog = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            catalog = loaded if isinstance(loaded, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            catalog = {}
+    fields = catalog.setdefault(category_key, {})
+    for row in rows:
+        for item in row.get("动态筛选属性") or []:
+            name = str(item.get("字段") or "").strip()
+            if not name:
+                continue
+            entry = fields.setdefault(name, {"来源": set(), "状态": "candidate"})
+            entry["来源"] = sorted(set(entry.get("来源") or []) | {str(item.get("来源") or "未知")})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _merge_market_conditions(rows: list[dict], conditions_path: Path) -> None:
+    """Attach market target attributes for display without treating them as review evidence."""
+    if not conditions_path.is_file():
+        return
+    try:
+        payload = json.loads(conditions_path.read_text(encoding="utf-8"))
+        targets = payload.get("targets") or {}
+    except (OSError, json.JSONDecodeError):
+        return
+    excluded = {"细分市场", "品牌", "窗口销售额(USD)", "is_product", "asin"}
+    for row in rows:
+        asin = str(row.get("子ASIN") or row.get("ASIN") or "").upper()
+        target = targets.get(asin) or {}
+        attrs = target.get("attributes") if isinstance(target, dict) else {}
+        if not isinstance(attrs, dict):
+            continue
+        current = normalize_filter_attributes(row.get("动态筛选属性"))
+        keys = {(str(item.get("字段")), str(item.get("值"))) for item in current}
+        for field, value in attrs.items():
+            if field in excluded or value in (None, ""):
+                continue
+            item = {"字段": str(field), "值": str(value), "来源": "市场调研条件", "置信度": "高"}
+            normalized = normalize_filter_attributes([item])
+            for candidate in normalized:
+                key = (str(candidate.get("字段")), str(candidate.get("值")))
+                if key not in keys:
+                    current.append(candidate)
+                    keys.add(key)
+        row["动态筛选属性"] = current
+        row["市场目标属性来源"] = "市场调研条件"
 
 
 def _response_object(response: dict) -> dict:
@@ -90,6 +147,9 @@ def main() -> int:
     parser.add_argument("--api-key-env", default="")
     parser.add_argument("--timeout-seconds", type=float, default=90)
     parser.add_argument("--inputs-dir", default="", help="inputs 目录：没有变体关系的 ASIN 用评论原始型号字段补可筛选属性")
+    parser.add_argument("--category-key", default="", help="品类/市场键，仅用于复用属性字段定义")
+    parser.add_argument("--attribute-catalog", default="", help="共享属性字段目录 JSON；只保存字段定义，不保存属性值")
+    parser.add_argument("--conditions", default="", help="市场调研细分目标条件 JSON，仅用于展示目标属性")
     args = parser.parse_args()
     routing_path = Path(args.routing)
     routing = json.loads(routing_path.read_text(encoding="utf-8"))
@@ -137,6 +197,10 @@ def main() -> int:
         except Exception as exc:
             schema_state["reason"] = exc.__class__.__name__
     normalized["动态属性架构"] = schema_state
+    if args.conditions:
+        _merge_market_conditions(normalized["子体分类概览"], Path(args.conditions))
+    if args.category_key and args.attribute_catalog:
+        _update_attribute_catalog(Path(args.attribute_catalog), args.category_key, normalized["子体分类概览"])
     routing.update(normalized)
     routing_path.write_text(json.dumps(routing, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0

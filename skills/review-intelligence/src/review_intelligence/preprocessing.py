@@ -117,6 +117,9 @@ def row_to_review(
         video_urls=video_urls,
         image_count=_media_count(_pick(row, "图片数量", "image_count"), image_urls),
         video_count=_media_count(_pick(row, "视频数量", "video_count"), video_urls),
+        parent_asin=(
+            normalize_text(_pick(row, "父体ASIN", "父ASIN", "parent_asin", "parent")).upper() or None
+        ),
     )
 
 

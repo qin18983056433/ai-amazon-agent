@@ -41,6 +41,7 @@ class ReviewDocument(RagBase):
     review_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     verified_purchase: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     raw_payload: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    market: Mapped[str | None] = mapped_column(String(128), nullable=True)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -86,6 +87,7 @@ class AsinVariant(RagBase):
     attribute_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
     attribute_confidence: Mapped[str | None] = mapped_column(String(16), nullable=True)
     source_payload: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    dynamic_attributes: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
 

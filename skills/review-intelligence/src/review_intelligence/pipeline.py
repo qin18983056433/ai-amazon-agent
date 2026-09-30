@@ -12,6 +12,7 @@ from .contracts import ReviewRecord
 from .files import read_csv_rows, read_json, utc_now, write_json, write_jsonl
 from .modes import AnalysisIdentity, select_reviews
 from .preprocessing import deduplicate, filter_reviews_by_time, infer_asin, row_to_review
+from .variant_condition import apply_variant_conditions, load_conditions
 
 
 SCHEMA_VERSION = "review-file-v1"
@@ -43,6 +44,7 @@ def prepare_run(
     start_date: str | None = None,
     end_date: str | None = None,
     include_missing_dates: bool = True,
+    variant_conditions_path: str | Path | None = None,
 ) -> dict[str, Any]:
     started = utc_now()
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -85,6 +87,17 @@ def prepare_run(
     occurrence_counts = Counter((item.asin, item.content_hash) for item in time_filtered_reviews)
     kept, duplicates = deduplicate(time_filtered_reviews)
     kept.sort(key=lambda item: (item.asin, item.source_row, item.content_hash))
+    # 市场细分导入时按目标变体条件分流：不匹配 / 待确认的评论仍留在原始评论与处理状态索引，
+    # 但不进入语义分析，因此不进五维、15 维和证据等结论性统计。人工输入 ASIN 不传条件文件，
+    # 这里完全跳过，行为与历史一致。
+    eligible = kept
+    condition_summary: dict[str, Any] | None = None
+    condition_decisions: dict[str, dict[str, Any]] = {}
+    if variant_conditions_path:
+        segment_name, condition_targets = load_conditions(variant_conditions_path)
+        eligible, condition_decisions, condition_summary = apply_variant_conditions(
+            kept, condition_targets, segment=segment_name
+        )
     identity = analysis_identity or AnalysisIdentity(
         schema_version=SCHEMA_VERSION,
         prompt_version="unconfigured",
@@ -92,11 +105,11 @@ def prepare_run(
         model_version="unconfigured",
         taxonomy_version="unconfigured",
     )
-    selection_pool = kept
+    selection_pool = eligible
     if max_reviews_per_asin:
         capped: list[ReviewRecord] = []
         pool_by_asin: dict[str, list[ReviewRecord]] = defaultdict(list)
-        for review in kept:
+        for review in eligible:
             pool_by_asin[review.asin].append(review)
         for reviews in pool_by_asin.values():
             reviews.sort(key=lambda item: (item.review_date or "", item.source_row), reverse=True)
@@ -139,7 +152,10 @@ def prepare_run(
         source_key = (review.source_file, review.source_row)
         status_code = "analyzed"
         status_zh = "已进入语义分析"
-        if source_key not in time_filtered_sources:
+        condition = condition_decisions.get(f"{review.source_file}:{review.source_row}")
+        if condition:
+            status_code, status_zh = condition["status_code"], condition["status_zh"]
+        elif source_key not in time_filtered_sources:
             status_code = "missing_date_excluded" if not review.review_date else "out_of_time_range"
             status_zh = "缺少日期且配置为排除" if not review.review_date else "超出所选时间范围"
         elif source_key in duplicate_sources:
@@ -167,6 +183,9 @@ def prepare_run(
         key = (review.asin, review.content_hash)
         row["selected_for_analysis"] = key in selected_keys
         row["selection_reason"] = selection.reasons.get(key, "not_selected")
+        condition = condition_decisions.get(f"{review.source_file}:{review.source_row}")
+        if condition:
+            row["selection_reason"] = condition["reason"]
         row["analysis_key"] = selection.analysis_keys.get(key, "")
         row["original_occurrence_count"] = occurrence_counts[key]
         raw_rows.append(row)
@@ -214,7 +233,16 @@ def prepare_run(
             "deduplicated_reviews": len(kept),
             "selected_reviews": len(selected_reviews),
             "analyzed_reviews": 0,
+            **(
+                {
+                    "segment_included": int(condition_summary.get("included_reviews") or 0),
+                    "segment_excluded": int(condition_summary.get("excluded_reviews") or 0),
+                }
+                if condition_summary
+                else {}
+            ),
         },
+        "segment_variant_conditions": condition_summary,
         "max_reviews_per_asin": max_reviews_per_asin,
         "cached_reused_reviews": selection.cached_reused,
         "planned_coverage": (

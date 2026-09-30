@@ -148,12 +148,19 @@ def _display_option(raw_key: str, value: str) -> tuple[str, str]:
     if normalized in {"x", "by", "×"}:
         return "", ""
     field = _canonical_field(raw_key, cleaned)
-    if field in {"颜色", "尺寸", "款式"} and re.fullmatch(r"[a-z]", normalized) and normalized not in {"s", "m", "l"}:
-        return "形状", f"{cleaned.upper()}型"
+    # 只有来源里明确写了形状（J Shape / U-shaped / "形状: J"）才算形状；
+    # 不再把"颜色/尺寸/款式 + 单个字母"猜成 X型 —— 那会把背包这类单字母代号
+    # （A/B/C/D/E/P/Q）误判成形状，产生 A型/B型 这种噪声维度。
     if "shape" in normalized:
-        shape = re.sub(r"\bshape\b", "", normalized, flags=re.I).strip(" -_")
+        # 明确写了形状才认：J Shape / U-shaped / "形状: J"；字母代号（A/B/C/D…）不再被当成形状
+        letter = re.search(r"\b([a-z])\s*[- ]?\s*shaped?\b", normalized)
+        if letter:
+            return "形状", f"{letter.group(1).upper()}型"
+        shape = re.sub(r"\bshaped?\b", "", normalized, flags=re.I).strip(" -_")
         if shape:
             return "形状", f"{shape.upper()}型" if len(shape) == 1 else shape
+    if field == "形状" and re.fullmatch(r"[a-z]", normalized):
+        return "形状", f"{cleaned.upper()}型"
     return field, cleaned
 
 
@@ -186,9 +193,25 @@ def dynamic_filter_attributes(value: Any, *, source: str = "MCP变体字段") ->
             attributes.append({"字段": field, "值": _display_measure(number, unit), "来源": source, "置信度": confidence})
 
         residual = _MEASURE_RE.sub(" ", raw_value)
+        # 明确的形状写法先单独取出来（J Shape / U-shaped），避免被连字符拆成 "U" + "shaped" 这种碎片
+        letter_shape = re.search(r"\b([a-z])\s*[- ]?\s*shaped?\b", residual, re.I)
+        if letter_shape:
+            attributes.append({
+                "字段": "形状", "值": f"{letter_shape.group(1).upper()}型",
+                "来源": source, "置信度": confidence,
+            })
+            residual = f"{residual[:letter_shape.start()]} {residual[letter_shape.end():]}"
         parts = [] if source == "商品标题补充" else [part.strip(" ()[]") for part in re.split(r"\s*[|;/,-]\s*", residual) if part.strip(" ()[]")]
         for index, part in enumerate(parts, start=1):
             if not re.search(r"[a-z\u4e00-\u9fff]", part, re.I):
+                continue
+            # "Black-p"/"Red-a" 这类连字符后缀是颜色代号的一部分，不是独立属性：
+            # 跳过它，避免生成 "p"/"a" 这种噪声维度（曾表现为"形状 P型"或"颜色2=a"）。
+            if len(part) == 1 and index > 1 and re.search(rf"\S-\s*{re.escape(part)}(?![A-Za-z])", raw_value):
+                continue
+            # 小写 1–2 个字母的碎片（ab / m / q）同样是拆分残渣，不作为维度值；
+            # 保留大写代号（BK / AB 这类），避免误伤真实短码。
+            if index > 1 and re.fullmatch(r"[a-z]{1,2}", part):
                 continue
             field, part = _display_option(raw_key, part)
             if not part:
@@ -261,6 +284,14 @@ def normalize_filter_attributes(value: Any) -> list[dict[str, str]]:
         return []
     normalized: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
+    raw_option_values: dict[str, list[str]] = {}
+    for item in value:
+        if isinstance(item, dict):
+            raw_field = str(item.get("字段") or "").strip()
+            raw_value = str(item.get("值") or "").strip()
+            base = re.split(r"[·._ -]", raw_field, maxsplit=1)[0].lower()
+            if re.search(r"(?:选项|option)\d*$", raw_field, re.I):
+                raw_option_values.setdefault(base, []).append(raw_value)
     for raw in value:
         if not isinstance(raw, dict) or not raw.get("字段") or not raw.get("值"):
             continue
@@ -272,9 +303,28 @@ def normalize_filter_attributes(value: Any) -> list[dict[str, str]]:
             unit = _unit(match.group(2)) if match else ""
             field = "容量" if unit in {"ml", "l"} else f"尺寸{numbered.group(1)}"
         elif re.search(r"(?:选项|option)\d*$", raw_field, re.I):
-            field, display_value = _display_option(re.split(r"[·._ -]", raw_field, maxsplit=1)[0], raw_value)
+            option_base = re.split(r"[·._ -]", raw_field, maxsplit=1)[0]
+            field, display_value = _display_option(option_base, raw_value)
+            options = raw_option_values.get(option_base.lower(), [])
+            if str(raw_value).strip().lower() in {"x", "×"}:
+                continue
+            if re.search(r"size$", option_base, re.I) and re.fullmatch(r"[A-Za-z]", raw_value) and any(str(item).strip().lower() in {"x", "×"} for item in options):
+                field, display_value = "形状", f"{raw_value.upper()}型"
+            elif re.search(r"color|colour", option_base, re.I) and re.fullmatch(r"[A-Za-z]", raw_value) and any(len(str(item).strip()) > 1 for item in options):
+                continue
         else:
             field = _canonical_field(raw_field, raw_value, measure_unit=match.group(2) if match else "")
+            # Generic provider pattern: a Size option group containing a
+            # separator ``x`` and a single-letter option denotes a shape
+            # component; a Color group with a registered multi-character color
+            # treats the repeated single-letter token as noise. This is a
+            # structural rule, not a product/category vocabulary.
+            base = re.split(r"[·._ -]", raw_field, maxsplit=1)[0].lower()
+            options = raw_option_values.get(base, [])
+            if re.search(r"size$", base, re.I) and re.fullmatch(r"[A-Za-z]", raw_value) and any(str(item).strip().lower() in {"x", "×"} for item in options):
+                field, display_value = "形状", f"{raw_value.upper()}型"
+            elif re.search(r"color|colour", base, re.I) and re.fullmatch(r"[A-Za-z]", raw_value) and any(len(str(item).strip()) > 1 for item in options):
+                continue
         if not field or not display_value:
             continue
         key = (_norm(field), _norm(display_value))
@@ -398,15 +448,58 @@ def _objects(value: Any) -> Iterable[dict[str, Any]]:
             yield from _objects(child)
 
 
+_NAME_KEYS = ("dimension", "name", "field", "attribute", "key", "维度", "字段", "属性")
+_VALUE_KEYS = ("value", "option", "text", "取值", "值")
+
+
+def _first_scalar(item: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = item.get(key)
+        if isinstance(value, (str, int, float)) and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _walk_without_foreign_asins(value: Any) -> Iterable[dict[str, Any]]:
+    """遍历嵌套节点，但遇到"自带 ASIN 的节点"就停住（不下钻）。
+
+    这类节点属于另一个商品（如变体分布里的子体），它自己那一轮会解析；
+    继续下钻会把子体的属性算到父体头上。
+    """
+    if isinstance(value, dict):
+        if str(value.get("asin") or value.get("ASIN") or "").strip():
+            return
+        yield value
+        for child in value.values():
+            yield from _walk_without_foreign_asins(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_without_foreign_asins(child)
+
+
 def _attribute_text(item: dict[str, Any]) -> str:
+    """从 provider 变体/商品节点里取出可比较的属性文本。
+
+    兼容两种 provider 形态：``{"Color": "Black"}`` 这类键值对，以及
+    ``{"dimension": "Color", "value": "Black"}`` 这类"名称+取值"对象（西柚变体关系用后者）。
+    标题只作为文本来源之一，不再作为唯一来源——否则子体标题雷同时无法归属。
+    """
     values: list[str] = []
     for key, value in item.items():
-        if str(key).lower() in {"title", "标题"} or _is_attribute_key(key):
-            if isinstance(value, (str, int, float)) and str(value).strip():
-                values.append(str(value) if str(key).lower() in {"title", "标题"} else f"{key}: {value}")
-            elif isinstance(value, (dict, list)):
-                for nested in _objects(value):
+        if str(key).lower() in {"title", "标题"} and isinstance(value, str) and value.strip():
+            values.append(value)
+            continue
+        if isinstance(value, (dict, list)):
+            for nested in _walk_without_foreign_asins(value):
+                name = _first_scalar(nested, _NAME_KEYS)
+                raw = _first_scalar(nested, _VALUE_KEYS)
+                if name and raw:
+                    values.append(f"{name}: {raw}")
+                else:
                     values.extend(f"{k}: {v}" for k, v in nested.items() if isinstance(v, (str, int, float)) and _is_attribute_key(k))
+            continue
+        if _is_attribute_key(key) and isinstance(value, (str, int, float)) and str(value).strip():
+            values.append(f"{key}: {value}")
     return " | ".join(values)
 
 
@@ -426,6 +519,65 @@ def product_descriptors(payload: Any) -> dict[str, dict[str, str]]:
 
 def product_titles(payload: Any) -> dict[str, str]:
     return {asin: row["title"] for asin, row in product_descriptors(payload).items()}
+
+
+# 字段来源优先级：同一子体同一字段出现多来源时只保留最高优先级那条，
+# 低优先级取值不再计入该子体的动态筛选属性（也就不会让"颜色"个数虚高）。
+SOURCE_PRIORITY: dict[str, int] = {
+    "人工确认": 4,
+    "模型判定": 3,
+    "MCP变体字段": 2,
+    "MCP商品详情": 2,
+    "商品标题补充": 1,
+}
+
+
+def _collapse_registered_suffixes(rows: list[tuple[dict[str, Any], dict[str, str]]]) -> None:
+    """Normalize provider SKU suffixes for reporting without losing raw values.
+
+    Some providers distinguish sibling SKUs as ``Black-a``/``Black-b`` even
+    though the business-facing option is the same color.  This is detected
+    structurally (a single-letter suffix plus the unsuffixed base or at least
+    three siblings), never with a product vocabulary.  ``原始值`` preserves
+    the provider value for traceability; ``值`` becomes the display value.
+    """
+    by_field: dict[str, set[str]] = {}
+    for _, attr in rows:
+        field = str(attr.get("字段") or "")
+        value = str(attr.get("值") or "").strip()
+        if field and value:
+            by_field.setdefault(field, set()).add(value)
+    for _, attr in rows:
+        field = str(attr.get("字段") or "")
+        value = str(attr.get("值") or "").strip()
+        match = re.fullmatch(r"(.+)-([A-Za-z])", value)
+        if not field or not match:
+            continue
+        base = match.group(1).strip()
+        values = by_field.get(field, set())
+        siblings = [item for item in values if item.startswith(base + "-") and re.fullmatch(r".+-[A-Za-z]", item)]
+        if base in values or len(siblings) >= 3:
+            attr.setdefault("原始值", value)
+            attr["归一值"] = base
+            attr["值"] = base
+
+
+def dedupe_filter_attributes(attributes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """同一子体、同一字段只保留优先级最高的一个取值（保持首次出现的字段顺序）。"""
+    best: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for attribute in attributes or []:
+        field = str(attribute.get("字段") or "").strip()
+        if not field:
+            continue
+        rank = SOURCE_PRIORITY.get(str(attribute.get("来源") or ""), 0)
+        current = best.get(field)
+        if current is None:
+            best[field] = attribute
+            order.append(field)
+        elif rank > SOURCE_PRIORITY.get(str(current.get("来源") or ""), 0):
+            best[field] = attribute
+    return [best[field] for field in order]
 
 
 def normalize_variant_catalog(summary: list[dict[str, Any]], product_payload: Any) -> dict[str, Any]:
@@ -454,6 +606,8 @@ def normalize_variant_catalog(summary: list[dict[str, Any]], product_payload: An
                 if attr.get("字段") and attr["字段"] not in existing_fields:
                     row["动态筛选属性"].append(attr)
                     existing_fields.add(attr["字段"])
+        # 同一子体同一字段只留最高优先级取值（避免同一子体出现 Black-p + Black 导致"颜色"个数虚高）
+        row["动态筛选属性"] = dedupe_filter_attributes(row["动态筛选属性"])
         usable.append((row, spec))
 
     parent_count = max(1, len({str(row.get("父体ASIN") or "") for row, _ in usable}))
@@ -504,23 +658,96 @@ def normalize_variant_catalog(summary: list[dict[str, Any]], product_payload: An
             "匹配置信度": "高" if all(row.get("型号匹配置信度") == "高" for row in rows) else "中（待确认）",
         })
     definitions: list[dict[str, Any]] = []
-    field_rows: dict[str, list[tuple[dict[str, Any], dict[str, str]]]] = {}
+    field_rows: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, str]]]] = {}
     for row, _ in usable:
+        parent_key = str(row.get("父体ASIN") or "").upper()
         for attribute in row.get("动态筛选属性") or []:
             if attribute.get("字段") and attribute.get("值"):
-                field_rows.setdefault(str(attribute["字段"]), []).append((row, attribute))
-    for field, entries in field_rows.items():
-        parents = {str(row.get("父体ASIN") or "") for row, _ in entries if row.get("父体ASIN")}
-        values = sorted({str(attribute.get("值") or "") for _, attribute in entries if attribute.get("值")})
-        coverage_ratio = len(entries) / max(1, len(usable))
-        comparable = len(entries) >= 2 and len(values) >= 2
+                field_rows.setdefault((parent_key, str(attribute["字段"])), []).append((row, attribute))
+    # 只影响展示/覆盖统计；原始供应商值仍保留在属性的“原始值”中。
+    _collapse_registered_suffixes([entry for entries in field_rows.values() for entry in entries])
+    source_rank = SOURCE_PRIORITY
+    # 覆盖率按"同一父体的子体数"算：跨家族（产品 + 竞品）并成一个列表会把两个 listing 的
+    # 取值混在一起（曾出现"颜色 39 个、覆盖率 1.0"），所以按父体拆开统计。
+    family_rows: Counter[str] = Counter(str(row.get("父体ASIN") or "").upper() for row, _ in usable)
+    global_field_values: dict[str, set[str]] = {}
+    for (_, field), entries in field_rows.items():
+        global_field_values.setdefault(field, set()).update(
+            str(attribute.get("值") or "") for _, attribute in entries if attribute.get("值")
+        )
+
+    def _origin(entries: list[tuple[dict[str, Any], dict[str, str]]]) -> str:
+        """字段来源按优先级展示：人工确认 > 模型判定 > MCP 变体字段 > 商品标题补充。"""
+        sources = {str(attribute.get("来源") or "") for _, attribute in entries}
+        for name in ("人工确认", "模型判定", "MCP变体字段"):
+            if name in sources:
+                return name
+        return "商品标题补充"
+
+    for (parent, field), entries in field_rows.items():
+        # 同一子体同一字段只保留最高优先级来源；低优先级值作为未注册写法，
+        # 不能再次计入覆盖率或正式筛选值。
+        by_asin: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
+        for row, attribute in entries:
+            asin = str(row.get("子ASIN") or row.get("ASIN") or "").upper()
+            if not asin:
+                continue
+            current = by_asin.get(asin)
+            rank = source_rank.get(str(attribute.get("来源") or ""), 0)
+            current_rank = source_rank.get(str(current[1].get("来源") or ""), 0) if current else -1
+            if current is None or rank > current_rank:
+                by_asin[asin] = (row, attribute)
+        unique_entries = list(by_asin.values())
+        parents = {str(row.get("父体ASIN") or "") for row, _ in unique_entries if row.get("父体ASIN")}
+        registered = {str(attribute.get("值") or "") for _, attribute in unique_entries if attribute.get("值") and str(attribute.get("来源") or "") != "商品标题补充"}
+        observed = {str(attribute.get("值") or "") for _, attribute in entries if attribute.get("值")}
+        unregistered = sorted(observed - registered) if registered else []
+        values = sorted(registered or observed)
+        coverage_ratio = len(unique_entries) / max(1, family_rows.get(parent, 1))
+        # 覆盖率仍按父体隔离；但字段是否有筛选价值可跨父体判断。
+        # 例如产品与竞品都返回容量值时，容量应标记为可筛选，不能因每个父体
+        # 内只有一个值而误判为不可筛选。
+        # 可筛选性按整个数据集判断：一个父体只有一个取值并不代表字段不可筛选，
+        # 只要同字段在不同 ASIN/父体中存在至少两个规范值，就应允许运营筛选。
+        comparable = len(global_field_values.get(field, set())) >= 2
         definitions.append({
-            "字段": field, "可选值": values, "覆盖子体数": len(entries), "覆盖父体数": len(parents),
-            "覆盖率": round(coverage_ratio, 4), "用于筛选": comparable,
-            "来源": "MCP变体字段" if any(attribute.get("来源") == "MCP变体字段" for _, attribute in entries) else "商品标题补充",
+            "父体ASIN": parent, "字段": field, "可选值": values, "未注册写法": unregistered,
+            "覆盖子体数": len(unique_entries), "覆盖父体数": len(parents),
+            "覆盖率": round(min(1.0, coverage_ratio), 4), "用于筛选": comparable,
+            "来源": _origin(unique_entries),
         })
-    definitions.sort(key=lambda item: (not item["用于筛选"], item["来源"] != "MCP变体字段", -item["覆盖父体数"], -item["覆盖率"], item["字段"]))
+    definitions.sort(key=lambda item: (item["父体ASIN"], not item["用于筛选"], item["来源"] not in {"人工确认", "模型判定", "MCP变体字段"}, -item["覆盖子体数"], -item["覆盖率"], item["字段"]))
     return {"子体分类概览": summary, "共同型号覆盖": coverage, "可比属性定义": definitions}
+
+
+def model_field_inputs(payload: Any) -> tuple[dict[str, VariantSpec], dict[str, list[dict[str, str]]]]:
+    """把大模型的字段判定转成"规格 + 可筛选属性"。
+
+    输入形如 ``{"字段": [{"名称": "颜色", "可区分": true, "取值": {"子ASIN": "取值", ...}}]}``，
+    字段名与取值全部来自模型输出，本函数不含任何品类/属性词表——只做结构转换，
+    这样供应商换字段名或换结构时不需要改代码。
+    """
+    specs: dict[str, VariantSpec] = {}
+    attributes: dict[str, list[dict[str, str]]] = {}
+    fields = payload.get("字段") if isinstance(payload, dict) else None
+    for item in fields or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("名称") or "").strip()
+        values = item.get("取值")
+        if not name or not isinstance(values, dict):
+            continue
+        for asin, value in values.items():
+            asin_key = str(asin).upper()
+            raw = str(value or "").strip()
+            if not raw:
+                continue
+            specs[asin_key] = _merge_specs(specs.get(asin_key, VariantSpec()), parse_variant_spec(f"{name}: {raw}"))
+            attributes.setdefault(asin_key, []).append({
+                "字段": name, "值": raw, "来源": "模型判定",
+                "置信度": "高" if item.get("可区分") else "中（该字段在各子体间取值相同）",
+            })
+    return specs, attributes
 
 
 def route_parent_csvs(
@@ -531,16 +758,21 @@ def route_parent_csvs(
     *,
     manual_specs: dict[str, VariantSpec] | None = None,
     manual_attributes: dict[str, list[dict[str, str]]] | None = None,
+    model_specs: dict[str, VariantSpec] | None = None,
+    model_attributes: dict[str, list[dict[str, str]]] | None = None,
 ) -> dict[str, Any]:
     """把父体评论唯一归属到子ASIN。
 
-    ``manual_specs`` / ``manual_attributes`` 是运营补充的“人工确认层”（可缺省）。
-    它们只提高该子体的匹配能力与可筛选字段，不覆盖任何供应商原始数据：
-    原始识别规格仍写入 ``原始识别规格``，原始动态筛选属性写入 ``原始动态筛选属性``。
+    ``manual_specs`` / ``manual_attributes`` 是运营补充的“人工确认层”（可缺省）；
+    ``model_specs`` / ``model_attributes`` 是大模型读供应商变体关系后给出的“模型判定层”（可缺省）。
+    优先级：人工 > 模型 > 规则。任何一层都不覆盖供应商原始数据：
+    原始识别规格写入 ``原始识别规格``，原始动态筛选属性写入 ``原始动态筛选属性``。
     """
     descriptors = product_descriptors(product_payload)
     manual_specs = {str(k).upper(): v for k, v in (manual_specs or {}).items()}
     manual_attributes = {str(k).upper(): v for k, v in (manual_attributes or {}).items()}
+    model_specs = {str(k).upper(): v for k, v in (model_specs or {}).items()}
+    model_attributes = {str(k).upper(): v for k, v in (model_attributes or {}).items()}
     output_dir.mkdir(parents=True, exist_ok=True)
     child_rows: dict[str, list[dict[str, str]]] = {}
     parent_only: dict[str, list[dict[str, str]]] = {}
@@ -549,8 +781,12 @@ def route_parent_csvs(
     for parent, input_path in parent_files.items():
         children = [asin.upper() for asin in groups.get(parent, [])]
         specs = {
-            asin: _merge_specs(manual_specs[asin], parse_variant_spec(descriptors.get(asin, {}).get("descriptor", "")))
-            if manual_specs.get(asin) else parse_variant_spec(descriptors.get(asin, {}).get("descriptor", ""))
+            asin: (
+                _merge_specs(manual_specs[asin], model_specs.get(asin) or parse_variant_spec(descriptors.get(asin, {}).get("descriptor", "")))
+                if manual_specs.get(asin)
+                else model_specs[asin] if model_specs.get(asin)
+                else parse_variant_spec(descriptors.get(asin, {}).get("descriptor", ""))
+            )
             for asin in children
         }
         counts: Counter[str] = Counter()
@@ -593,6 +829,7 @@ def route_parent_csvs(
             merged_spec = _merge_specs(mcp_spec, specs[child])
             provider_attributes = dynamic_filter_attributes(mcp_spec.raw, source="MCP变体字段") if mcp_spec.raw else dynamic_filter_attributes(merged_spec.raw, source="商品标题补充")
             manual = manual_attributes.get(child) or []
+            model = model_attributes.get(child) or []
             row = {
                 "父体ASIN": parent, "子ASIN": child, "商品标题": descriptors.get(child, {}).get("title", ""),
                 "识别规格": asdict(merged_spec), "归属评论数": len(routed_rows),
@@ -611,6 +848,19 @@ def route_parent_csvs(
                     *[dict(item) for item in manual],
                     *[dict(item) for item in provider_attributes if str(item.get("字段") or "") not in manual_fields],
                 ]
+            elif model:
+                # 模型判定层：大模型读供应商变体关系给出的可筛选字段，同名字段以模型值为准。
+                model_fields = {str(item.get("字段") or "") for item in model}
+                row["原始动态筛选属性"] = provider_attributes
+                row["原始识别规格"] = asdict(mcp_spec) if mcp_spec.known_count() else (
+                    asdict(parse_variant_spec(descriptors.get(child, {}).get("descriptor", "")))
+                )
+                row["模型判定字段"] = [dict(item) for item in model]
+                row["筛选字段来源"] = "模型判定（大模型读供应商变体关系）"
+                row["动态筛选属性"] = [
+                    *[dict(item) for item in model],
+                    *[dict(item) for item in provider_attributes if str(item.get("字段") or "") not in model_fields],
+                ]
             summary.append(row)
         for child in children:
             if child in manual_attributes and not any(row.get("子ASIN") == child for row in summary):
@@ -622,6 +872,15 @@ def route_parent_csvs(
                     "人工确认字段": [dict(item) for item in manual_attributes[child]],
                     "人工变体补充": True,
                 })
+            elif child in model_attributes and not any(row.get("子ASIN") == child for row in summary):
+                summary.append({
+                    "父体ASIN": parent, "子ASIN": child,
+                    "商品标题": descriptors.get(child, {}).get("title", ""),
+                    "识别规格": asdict(specs.get(child) or VariantSpec()), "归属评论数": 0,
+                    "动态筛选属性": [dict(item) for item in model_attributes[child]],
+                    "模型判定字段": [dict(item) for item in model_attributes[child]],
+                    "筛选字段来源": "模型判定（大模型读供应商变体关系）",
+                })
         kept_rows = parent_only.get(parent, [])
         if kept_rows:
             output = output_dir / f"mcp-{parent}.csv"
@@ -632,4 +891,15 @@ def route_parent_csvs(
             child_rows[parent] = kept_rows
         summary.append({"父体ASIN": parent, "子ASIN": "未归属", "商品标题": "", "识别规格": {}, "归属评论数": sum(counts[key] for key in ("unidentified", "ambiguous", "low_relevance")), "状态统计": dict(counts)})
     normalized = normalize_variant_catalog(summary, product_payload)
-    return {**normalized, "评论子体归属": audit, "输出文件": [str(output_dir / f"mcp-{asin}.csv") for asin in child_rows]}
+    result: dict[str, Any] = {**normalized, "评论子体归属": audit, "输出文件": [str(output_dir / f"mcp-{asin}.csv") for asin in child_rows]}
+    # 护栏：父体带 ≥2 个子体却没有任何"可用于筛选"的字段 → 明确告警，绝不静默（供应商换返回形态时能立刻看见）
+    multi_child = [parent for parent, members in groups.items() if len([asin for asin in members if asin]) >= 2]
+    usable_fields = [item for item in normalized.get("可比属性定义") or [] if item.get("用于筛选")]
+    if multi_child and not usable_fields:
+        result["变体字段告警"] = {
+            "级别": "warning",
+            "说明": "父体含多个子体，但没有任何可用于筛选的变体字段（供应商返回形态可能变化，或各子体属性完全相同）",
+            "父体": multi_child,
+            "建议": "核对供应商变体关系返回；必要时补人工变体覆盖",
+        }
+    return result

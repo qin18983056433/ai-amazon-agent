@@ -26,6 +26,8 @@ class ReviewRecord:
     video_urls: str = ""
     image_count: int = 0
     video_count: int = 0
+    # 市场细分归属用：子体评论文件里记录它来自哪个父体（细分条件按父体给出）。
+    parent_asin: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -63,7 +63,11 @@ def prepare_resume(state: dict[str, Any]) -> dict[str, Any]:
         if item.get("status") in {"running", "failed"}:
             # 续跑是一次新的有限重试窗口；不把上一次窗口的次数带过来，
             # 但仍由本轮 max_attempts=3 限制，避免无限调用。
+            # 同时丢掉上次的 Hermes run 断点：旧 run 即使状态是 completed，
+            # 内容也往往是失败报告（无答案），复用会让续跑 0 秒内原地失败。
             item.update(status="pending", attempts=0, error="")
+            item.pop("hermes_run_id", None)
+            item.pop("hermes_status", None)
     state.update(status="queued", message="正在从未完成问题继续采集", confirmed=True)
     return state
 

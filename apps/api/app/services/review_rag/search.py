@@ -74,7 +74,7 @@ def _scope_sql(req: SearchRequest, alias: str = "d") -> tuple[str, dict[str, Any
         conds.append(f"{alias}.parent_asin = :parent_asin")
         params["parent_asin"] = req.parent_asin
     if req.market:
-        conds.append(f"{alias}.market = :market")
+        conds.append(f"COALESCE({alias}.market, '') = :market")
         params["market"] = req.market
     if req.date_from:
         conds.append(f"{alias}.review_date >= :date_from")
@@ -82,10 +82,8 @@ def _scope_sql(req: SearchRequest, alias: str = "d") -> tuple[str, dict[str, Any
     if req.date_to:
         conds.append(f"{alias}.review_date <= :date_to")
         params["date_to"] = req.date_to
-    if req.workspace_id:
-        # 空 workspace 视为公共池：否则历史入库（workspace_id 为空）的评论在有 owner 的任务里会被静默过滤掉
-        conds.append(f"({alias}.workspace_id IS NULL OR {alias}.workspace_id = :workspace_id)")
-        params["workspace_id"] = req.workspace_id
+    # RAG 是全用户共享的评论事实库。workspace_id 仅保留作来源审计，
+    # 不参与评论召回隔离；任务/报告权限由上层接口负责。
     if req.min_rating is not None:
         conds.append(f"{alias}.review_rating >= :min_rating")
         params["min_rating"] = req.min_rating
@@ -269,9 +267,7 @@ def list_reviews_by_asin(
     """
     conds = ["d.asin = :asin"]
     params: dict[str, Any] = {"asin": str(asin).upper().strip()}
-    if workspace_id:
-        conds.append("d.workspace_id = :workspace_id")
-        params["workspace_id"] = workspace_id
+    # 共享 RAG 不按 workspace 过滤；参数保留以兼容既有调用方。
     scope_sql = " AND ".join(conds)
     sql = text(
         f"""

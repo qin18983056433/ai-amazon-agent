@@ -475,6 +475,9 @@ class InternalLLMProvider(LLMProvider):
         seen: set[tuple[str, str]] = set()
         normalized_rows: list[dict[str, Any]] = []
         rejected_evidence_items = 0
+        rejected_references = 0
+        rejected_dimension_items = 0
+        reference_tolerance = max(2, len(rows) // 2)
         for row in rows:
             if not isinstance(row, dict):
                 raise ProviderProtocolError("output review must be an object")
@@ -490,6 +493,11 @@ class InternalLLMProvider(LLMProvider):
                     if repaired is not None:
                         key = repaired
             if key not in expected or key in seen:
+                # 模型偶发多写/重复引用（如把 5 条评论写成 R001–R025）：重试通道允许丢弃并计数，
+                # 只保留能对上输入的引用；超出容忍阈值（超过一半或 >2 条）仍判整批失败，避免放行跑偏的输出。
+                if allow_partial and rejected_references < reference_tolerance:
+                    rejected_references += 1
+                    continue
                 raise ProviderProtocolError("output contains unknown or duplicate review")
             seen.add(key)
             items = row.get("items")
@@ -529,8 +537,10 @@ class InternalLLMProvider(LLMProvider):
                 if dimension_code:
                     try:
                         validate_dimension(item_type, dimension_code, non_product_factor)
-                    except ValueError as exc:
-                        raise ProviderProtocolError(str(exc)) from exc
+                    except ValueError:
+                        # 与"非产品因素缺失"同策略：单条维度/VOC 不匹配就丢弃并计数，不拖垮整批。
+                        rejected_dimension_items += 1
+                        continue
                 if _normalize_evidence(evidence) not in content:
                     rejected_evidence_items += 1
                     continue
@@ -562,6 +572,8 @@ class InternalLLMProvider(LLMProvider):
             "provider": "internal_llm",
             "semantic_analysis": True,
             "rejected_evidence_items": rejected_evidence_items,
+            "rejected_reference_items": rejected_references,
+            "rejected_dimension_items": rejected_dimension_items,
             "reviews": normalized_rows,
         }
         if missing:

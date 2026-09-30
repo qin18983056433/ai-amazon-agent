@@ -24,7 +24,7 @@ from typing import Any, Iterable
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from app.models.review_rag import ReviewChunk, ReviewDocument, ReviewFetchBatch
+from app.models.review_rag import AsinVariant, ReviewChunk, ReviewDocument, ReviewFetchBatch
 from app.services.review_rag import embedder
 
 logger = logging.getLogger(__name__)
@@ -193,6 +193,7 @@ def _upsert_document(db: Session, row: dict[str, Any], now: datetime) -> ReviewD
         review_date=_parse_date(row.get("review_date")),
         verified_purchase=row.get("verified_purchase"),
         raw_payload=row.get("raw_payload"),
+        market=(row.get("market") or "").strip() or None,
         content_hash=_content_hash(row.get("review_title"), row.get("review_body") or ""),
         first_seen_at=now,
         last_seen_at=now,
@@ -202,6 +203,44 @@ def _upsert_document(db: Session, row: dict[str, Any], now: datetime) -> ReviewD
     db.add(doc)
     db.flush()
     return doc
+
+
+def _upsert_variant_fact(db: Session, row: dict[str, Any], now: datetime) -> None:
+    """Persist structured variant facts when the fetcher supplies them.
+
+    This is deliberately schema-agnostic: known convenience columns are filled
+    when present, while all other category-specific fields stay in
+    ``dynamic_attributes``.  No category or attribute names are hard-coded.
+    """
+    asin = str(row.get("asin") or "").strip().upper()
+    if not asin:
+        return
+    attrs = row.get("dynamic_attributes") or row.get("variant_attributes") or {}
+    if not isinstance(attrs, dict):
+        attrs = {}
+    known = {name: row.get(name) for name in ("shape", "length", "thickness", "pack_count", "color", "raw_size_text")}
+    known = {key: value for key, value in known.items() if value not in (None, "")}
+    if not known and not attrs and not row.get("parent_asin"):
+        return
+    variant = db.execute(
+        select(AsinVariant).where(AsinVariant.asin == asin).limit(1)
+    ).scalars().first()
+    if variant is None:
+        variant = AsinVariant(asin=asin)
+        db.add(variant)
+    if row.get("parent_asin"):
+        variant.parent_asin = str(row["parent_asin"]).strip().upper()
+    for key, value in known.items():
+        setattr(variant, key, str(value))
+    if attrs:
+        existing = variant.dynamic_attributes if isinstance(variant.dynamic_attributes, dict) else {}
+        variant.dynamic_attributes = {**existing, **attrs}
+    variant.attribute_source = row.get("attribute_source") or variant.attribute_source or "mcp"
+    variant.attribute_confidence = row.get("attribute_confidence") or variant.attribute_confidence
+    if row.get("raw_payload") is not None:
+        variant.source_payload = row.get("raw_payload")
+    variant.updated_at = now
+    db.flush()
 
 
 def _write_chunk(db: Session, doc: ReviewDocument, embeddings: list[list[float]] | None) -> None:
@@ -325,6 +364,7 @@ def ingest_reviews(
             # 整个 ASIN 的评论会静默一条都入不了库。
             with db.begin_nested():
                 existed = _find_existing(db, row)
+                _upsert_variant_fact(db, row, now)
                 doc = _upsert_document(db, row, now)
                 if existed is not None:
                     result.updated_count += 1

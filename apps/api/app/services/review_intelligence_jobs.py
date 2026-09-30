@@ -4,6 +4,7 @@ import contextlib
 import difflib
 import html
 import json
+import logging
 import csv
 import hashlib
 import io
@@ -27,6 +28,10 @@ except ImportError:  # pragma: no cover - non-Windows
     msvcrt = None  # type: ignore[assignment]
 
 from fastapi import UploadFile
+
+# 模块级 logger：下面两处 except 分支原本直接调 logger.warning，但本模块从未定义 logger，
+# 一旦触发就会抛 NameError 把原始异常盖掉（工作簿自检转储清理、Rufus原始问答读取失败）。
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -1540,7 +1545,7 @@ async def create_job(options: ReviewJobOptions, files: list[UploadFile], owner_i
         options = options.model_copy(update={"hermes_rescue": True})
     if options.cache_ttl_hours < 720:
         options = options.model_copy(update={"cache_ttl_hours": 720})
-    if options.source_mode in {"xlsx", "mixed"} and not files:
+    if options.source_mode == "xlsx" and not files:
         raise ValueError("XLSX模式至少需要上传一个文件")
     if options.source_mode in {"mcp", "mixed"} and not get_settings().sellersprite_mcp_url and get_settings().review_intelligence_executor != "manual_codex":
         raise ValueError("后端尚未配置SELLERSPRITE_MCP_URL")
@@ -2877,6 +2882,125 @@ def _write_raw_review_payload(path: Path, result_payload: dict[str, Any], saved_
     })
 
 
+def _model_variant_field_judgement(
+    job_id: str,
+    directory: Path,
+    parents: list[str],
+) -> Path | None:
+    """让本地大模型读"供应商变体关系原文"，判断哪些字段可用于区分各子体。
+
+    输出写入 ``enrichment/变体字段_模型.json``（含每个父体的输入哈希，同家族重跑直接复用）。
+    模型不可用/返回不可解析 → 返回 None，调用方退回规则解析（不阻断任务）。
+    字段名与取值完全来自模型输出，代码里不写任何品类/属性词表。
+    """
+    if os.environ.get("REVIEW_INTELLIGENCE_VARIANT_FIELDS_MODEL", "1") == "0":
+        return None
+    settings = get_settings()
+    import requests  # 与本模块其它模型调用一致，函数内导入
+
+    cache_path = directory / "enrichment" / "变体字段_模型.json"
+    cache: dict[str, Any] = {}
+    if cache_path.is_file():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 缓存坏了就重算
+            cache = {}
+    cached_parents = cache.get("父体") if isinstance(cache.get("父体"), dict) else {}
+    fields: list[dict[str, Any]] = []
+    per_parent: dict[str, Any] = {}
+    model_id = str(getattr(settings, "review_intelligence_model_id", "") or "")
+    # 商品标题是跨品类的补充事实来源：只把当前父体及其子体的原始标题传给模型，
+    # 不在代码中预设“尺寸/颜色/形状”等字段名。
+    title_source = directory / "enrichment" / "商品数据.json"
+    title_by_asin: dict[str, str] = {}
+    if title_source.is_file():
+        try:
+            title_doc = json.loads(title_source.read_text(encoding="utf-8"))
+            def collect_titles(value: Any) -> None:
+                if isinstance(value, dict):
+                    asin = str(value.get("asin") or value.get("ASIN") or "").strip().upper()
+                    title = str(value.get("title") or value.get("标题") or value.get("商品标题") or "").strip()
+                    if asin and title:
+                        title_by_asin[asin] = title[:300]
+                    for child in value.values():
+                        collect_titles(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        collect_titles(child)
+            collect_titles(title_doc)
+        except Exception:  # noqa: BLE001 - 标题读取失败仍可使用关系原文
+            title_by_asin = {}
+
+    for parent in parents:
+        source = directory / "xydc-raw" / f"{parent.upper()}-变体关系.json"
+        if not source.is_file():
+            continue
+        try:
+            document = json.loads(source.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        payload = document.get("payload") if isinstance(document, dict) else None
+        payload = payload if payload is not None else document
+        title_context = {
+            asin: title_by_asin[asin]
+            for asin in sorted(title_by_asin)
+            if asin == parent.upper() or asin in {str(x).upper() for x in re.findall(r"[A-Z0-9]{10}", json.dumps(payload))}
+        }
+        model_input = {"变体关系原文": payload, "商品标题原文": title_context}
+        digest = hashlib.sha256(json.dumps(model_input, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+        cached = cached_parents.get(parent.upper())
+        if isinstance(cached, dict) and cached.get("输入哈希") == digest and cached.get("字段") is not None:
+            per_parent[parent.upper()] = cached
+            fields.extend(cached.get("字段") or [])
+            continue
+        prompt = (
+            "下面是亚马逊一个父体商品及其子体的【供应商原始变体关系】和【商品标题原文】。\n"
+            "请判断：其中哪些字段可以用来区分不同子体（即各子体取值不完全相同），并给出每个子体在该字段上的取值。\n"
+            "只输出 JSON，不要任何解释。格式：\n"
+            '{"字段": [{"名称": "字段名", "可区分": true, "取值": {"子ASIN": "取值"}}]}\n'
+            "要求：字段名与取值都用原文；不可区分的字段也要列出并把可区分写成 false；取不到的子体不要编造。\n\n"
+            + json.dumps(model_input, ensure_ascii=False)
+        )
+        try:
+            response = requests.post(
+                settings.review_intelligence_model_endpoint,
+                json={
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": False,
+                    "think": False,
+                    "options": {"temperature": 0, "num_predict": 1200},
+                },
+                timeout=180,
+            )
+            envelope = response.json()
+        except Exception as exc:  # noqa: BLE001 - 模型不可用则退回规则层
+            _append_audit_event(job_id, "variant_fields_model_failed", {"parent": parent, "error": f"{type(exc).__name__}: {exc}"[:200]})
+            continue
+        content = ""
+        if isinstance(envelope, dict):
+            message = envelope.get("message") if isinstance(envelope.get("message"), dict) else {}
+            content = str(message.get("content") or envelope.get("response") or "")
+        cleaned = content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        try:
+            parsed = json.loads(cleaned)
+        except Exception:  # noqa: BLE001 - 解析不了同样退回规则层
+            _append_audit_event(job_id, "variant_fields_model_unparsed", {"parent": parent, "preview": cleaned[:160]})
+            continue
+        family_fields = parsed.get("字段") if isinstance(parsed, dict) else None
+        if not isinstance(family_fields, list) or not family_fields:
+            _append_audit_event(job_id, "variant_fields_model_empty", {"parent": parent})
+            continue
+        per_parent[parent.upper()] = {"输入哈希": digest, "字段": family_fields}
+        fields.extend(family_fields)
+    if not per_parent:
+        return None
+    merged: dict[str, Any] = {"父体": per_parent, "字段": fields, "模型": model_id}
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cache_path
+
+
 def _route_variant_review_inputs(
     job_id: str,
     skill: Path,
@@ -2909,11 +3033,43 @@ def _route_variant_review_inputs(
     manual_override = directory / "enrichment" / _VARIANT_OVERRIDE_FILE
     if manual_override.is_file():
         command += ["--manual-override", str(manual_override)]
+    # 模型判定层：把供应商变体关系原文交给大模型判断可筛选字段（1 个父体 1 次调用，按输入哈希缓存）。
+    model_fields_path = _model_variant_field_judgement(job_id, directory, list(parent_inputs))
+    if model_fields_path is not None:
+        command += ["--model-fields", str(model_fields_path)]
     _run(command)
     routed = json.loads(output.read_text(encoding="utf-8"))
     output_files = [str(Path(value)) for value in routed.get("输出文件", []) if Path(value).is_file()]
     if not output_files:
         raise RuntimeError("父体评论中没有可唯一归属到子ASIN的评论；已保存归属审计数据")
+    # 归属结果按子 ASIN 再记一份索引（父体那份保留、不改表结构）：下次按子 ASIN 查库即可命中，
+    # 不会再为已入库的评论重复抓取。指纹/去重完全复用 ingest_reviews，重复的只计数不重写。
+    try:
+        from app.db.rag_session import SessionLocal as _rag_session_local
+        from app.services.review_rag.bridge import ingest_attributed_child_rows as _rag_child_ingest
+        attributed_rows: list[dict[str, Any]] = []
+        for value in output_files:
+            path = Path(value)
+            if not path.is_file():
+                continue
+            with path.open("r", newline="", encoding="utf-8-sig") as stream:
+                attributed_rows.extend(list(csv.DictReader(stream)))
+        if attributed_rows:
+            _rag_db = _rag_session_local()
+            try:
+                child_stats = _rag_child_ingest(
+                    _rag_db, attributed_rows,
+                    parent_asin=",".join(sorted(parent_inputs)),
+                )
+            finally:
+                _rag_db.close()
+            _append_audit_event(job_id, "child_asin_index_ingested", {
+                "inserted": child_stats.get("inserted_count"),
+                "duplicate": child_stats.get("duplicate_count"),
+                "children": len(child_stats.get("children") or {}),
+            })
+    except Exception as exc:  # noqa: BLE001 - 索引写入失败不影响归属与后续分析
+        _append_audit_event(job_id, "child_asin_index_failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
     parent_names = {filename.name.lower() for filename in parent_inputs.values()}
     preserved = [value for value in saved_files if Path(value).name.lower() not in parent_names]
     counts = {
@@ -2924,10 +3080,39 @@ def _route_variant_review_inputs(
         status = str(row.get("归属状态") or "unknown")
         counts[status] = counts.get(status, 0) + 1
     metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+    # 子体拆分状态：拆不出来时在报表/状态里明确标注，避免看着像"已按子体分析"。
+    sibling_rows = [
+        row for row in routed.get("子体分类概览", [])
+        if str(row.get("子ASIN") or "") not in {"", "未归属"}
+        and str(row.get("子ASIN")) != str(row.get("父体ASIN"))
+        and int(row.get("归属评论数") or 0) > 0
+    ]
+    ambiguous_count = int(counts.get("ambiguous") or 0)
+    if sibling_rows:
+        variant_split: dict[str, Any] = {"拆分状态": "已拆分", "可归属子体数": len(sibling_rows)}
+    elif ambiguous_count:
+        variant_split = {
+            "拆分状态": "未拆分",
+            "原因": "子体识别规格不可区分（评论型号只包含多个子体共有属性），已按父体整池分析",
+            "未归属条数": ambiguous_count,
+        }
+    else:
+        variant_split = {"拆分状态": "单变体或无子体"}
     _update(
         job_id,
-        metrics={**metrics, "variant_routing": counts, "variant_child_inputs": len(output_files)},
-        message=f"子体评论归属完成：生成 {len(output_files)} 个独立子ASIN评论集",
+        metrics={
+            **metrics,
+            "variant_routing": counts,
+            "variant_child_inputs": len(output_files),
+            "variant_split": variant_split,
+            "variant_fields_source": "模型判定（大模型读供应商变体关系）" if model_fields_path is not None else "规则解析",
+            **({"variant_field_warning": routed.get("变体字段告警")} if routed.get("变体字段告警") else {}),
+        },
+        message=(
+            f"子体评论归属完成：生成 {len(output_files)} 个独立子ASIN评论集"
+            if variant_split["拆分状态"] == "已拆分"
+            else f"子体评论归属完成：{variant_split['拆分状态']}（{'未归属 ' + str(ambiguous_count) + ' 条，按父体整池分析' if ambiguous_count else '无需拆分'}）"
+        ),
     )
     return list(dict.fromkeys([*preserved, *output_files]))
 
@@ -2994,6 +3179,18 @@ def _normalize_variant_catalog_artifact(
         # 让 skill 用评论自带的型号字段补成可筛选属性（与首跑同一套抽取函数）。
         "--inputs-dir", str(directory / "inputs"),
     ]
+    options = _job_options(directory)
+    segment = str(getattr(options, "market_segment", "") or "").strip()
+    market_job = str(getattr(options, "market_job_id", "") or "").strip()
+    category_key = f"market:{market_job}:{segment}" if market_job and segment else ""
+    if not category_key:
+        # Manual ASIN jobs must never be merged into an unknown category by guesswork.
+        category_key = f"asin:{str(getattr(options, 'product_asin', '') or '').strip().upper()}"
+    catalog_path = Path(get_settings().review_intelligence_workspace).resolve() / "knowledge" / "category-attribute-catalog.json"
+    command += ["--category-key", category_key, "--attribute-catalog", str(catalog_path)]
+    conditions_path = directory / "enrichment" / "细分目标条件.json"
+    if conditions_path.is_file():
+        command += ["--conditions", str(conditions_path)]
     if endpoint and model_id:
         command += [
             "--endpoint", endpoint, "--model", model_id, "--transport", transport,
@@ -3002,6 +3199,50 @@ def _normalize_variant_catalog_artifact(
         if api_key_env:
             command += ["--api-key-env", api_key_env]
     _run(command, env_overrides=env_overrides)
+
+
+def _write_segment_variant_conditions(job_id: str, options: ReviewJobOptions) -> tuple[Path | None, str]:
+    """把「细分市场里每个 ASIN 自身的形状/尺寸」写成目标条件文件，交给 skill 做评论级分流。
+
+    只有市场调研导入（market/mixed）才写；人工输入 ASIN 的任务不写条件文件，评论分析
+    流程与统计口径保持原样。写入失败不阻断任务，只记录一条告警。
+    """
+    if options.market_analysis_mode not in {"market", "mixed"}:
+        return None, ""
+    if not options.market_job_id or not options.market_segment:
+        return None, ""
+    try:
+        rows = get_segment_asins(options.market_job_id, options.market_segment)
+    except Exception as exc:  # noqa: BLE001  读不到细分条件时按原流程继续
+        return None, f"读取细分市场条件失败：{exc}"
+    targets: dict[str, Any] = {}
+    relation_groups: dict[str, list[str]] = {}
+    relation_path = _job_dir(job_id) / "enrichment" / "ASIN关系.json"
+    if relation_path.is_file():
+        try:
+            relation_groups = json.loads(relation_path.read_text(encoding="utf-8")).get("groups") or {}
+        except (OSError, ValueError):
+            relation_groups = {}
+    for item in rows:
+        asin = str(item.get("asin") or "").upper().strip()
+        attributes = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+        if len(asin) != 10 or not attributes:
+            continue
+        family = next((members for members in relation_groups.values() if asin in [str(value).upper() for value in members]), None)
+        targets[asin] = {
+            "asin": asin, "attributes": attributes,
+            "single_asin": bool(family is not None and len(set(family)) <= 1),
+        }
+    if not targets:
+        return None, "细分市场未提供可用的形状/尺寸字段，本次未启用细分条件过滤"
+    path = _job_dir(job_id) / "enrichment" / "细分目标条件.json"
+    _write_json(path, {
+        "segment": options.market_segment,
+        "market_job_id": options.market_job_id,
+        "source": "market-research:asin_segments",
+        "targets": targets,
+    })
+    return path, ""
 
 
 def _fetch_xydc(job_id: str, options: ReviewJobOptions) -> dict[str, list[str]]:
@@ -3031,7 +3272,10 @@ def _fetch_xydc(job_id: str, options: ReviewJobOptions) -> dict[str, list[str]]:
     cache_hits = 0
     for asin in parents:
         _raise_if_pause_requested(job_id)
-        if options.variant_mode == "separate_children" and (options.competitor_children or asin.upper() == options.product_asin.upper()):
+        # 子体关系是 ASIN 归属的基础，不应只对主产品查询。
+        # 人工输入/竞品 ASIN 也可能是父体（例如 B07F2YJRN2），
+        # 因此 separate_children 模式下所有输入 ASIN 都必须先走西柚变体关系；
+        if options.variant_mode == "separate_children":
             payload, hit = _xydc_cached_call(
                 options, "get_asin_variations", {"asin": asin.upper()},
                 lambda asin=asin: client.call_asin_tool(tools, "get_asin_variations", asin, options.marketplace),
@@ -3253,6 +3497,25 @@ def _fetch_sales_trends(job_id: str, options: ReviewJobOptions, asins: list[str]
 
 
 
+def _variant_label_from_payload(payload: Any) -> str:
+    """从 RAG 里保存的卖家精灵原始行恢复「型号」（skus/型号/variant）。
+
+    RAG 输入源以前把型号列写成空，导致按型号判定细分归属时全部落空。原始行完整存在
+    raw_payload 里，这里原样取回（列表用「 | 」拼接，与 MCP CSV 的型号列格式一致）。
+    """
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (ValueError, TypeError):
+            return ""
+    if not isinstance(payload, dict):
+        return ""
+    raw = payload.get("skus") or payload.get("型号") or payload.get("variant") or payload.get("variant_label")
+    if isinstance(raw, (list, tuple)):
+        return " | ".join(str(item).strip() for item in raw if str(item).strip())
+    return str(raw).strip() if raw else ""
+
+
 def _ensure_rag_review_input(job_id: str, options: ReviewJobOptions, saved_files: list[str], directory: Path) -> list[str]:
     """分析前按 ASIN 从 RAG 知识库取全部评论生成 CSV；RAG 无数据时保留原 CSV。
 
@@ -3290,13 +3553,26 @@ def _ensure_rag_review_input(job_id: str, options: ReviewJobOptions, saved_files
                     continue
                 rag_csv = directory / "inputs" / f"rag-{asin}.csv"
                 import csv as _csv
+                fallback_labels: dict[tuple[str, str], str] = {}
+                try:
+                    with Path(filename).open("r", newline="", encoding="utf-8-sig") as original_stream:
+                        for original in _csv.DictReader(original_stream):
+                            label = str(original.get("型号") or original.get("变体") or original.get("variant") or "").strip()
+                            if label:
+                                key = (str(original.get("评论ID") or original.get("review_id") or original.get("id") or "").strip(), str(original.get("内容") or original.get("评论内容") or original.get("body") or "").strip())
+                                fallback_labels[key] = label
+                except (OSError, UnicodeError):
+                    fallback_labels = {}
                 _rag_csv_written = 0
                 with rag_csv.open("w", newline="", encoding="utf-8-sig") as stream:
                     writer = _csv.DictWriter(stream, fieldnames=[
-                        "ASIN", "评论ID", "评论时间", "星级", "标题", "内容", "型号",
+                        "ASIN", "评论ID", "评论时间", "星级", "标题", "内容", "型号", "父体ASIN",
                     ])
                     writer.writeheader()
                     for row in rows:
+                        variant_label = _variant_label_from_payload(row.raw_payload)
+                        if not variant_label:
+                            variant_label = fallback_labels.get((str(row.source_review_id or "").strip(), str(row.review_body or "").strip()), "")
                         writer.writerow({
                             "ASIN": row.asin,
                             "评论ID": row.source_review_id or "",
@@ -3304,7 +3580,9 @@ def _ensure_rag_review_input(job_id: str, options: ReviewJobOptions, saved_files
                             "星级": str(row.review_rating) if row.review_rating is not None else "",
                             "标题": row.review_title or "",
                             "内容": row.review_body or "",
-                            "型号": "",
+                            # 型号从库里保存的原始行恢复；细分市场归属判定要用它，缺了就整片判不了。
+                            "型号": variant_label,
+                            "父体ASIN": row.parent_asin or "",
                         })
                         _rag_csv_written += 1
                 rag_load_audit[asin] = {
@@ -3402,14 +3680,9 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                         asin_groups[asin] = [str(member).upper() for member in members if member]
         elif not can_resume:
             asin_groups = _fetch_xydc(job_id, options)
-        if not options.competitor_children:
-            competitor_keys = {p.upper() for p in options.competitor_asins}
-            for key in list(asin_groups.keys()):
-                if key.upper() in competitor_keys:
-                    asin_groups[key] = [key]
         requested_asins = list(dict.fromkeys(member for parent in parent_asins for member in asin_groups[parent]))
         client = None
-        variant_fetch_strategies = {parent: "input_asin" for parent in parent_asins}
+        variant_fetch_strategies = {parent: "pending" for parent in parent_asins}
         variant_probe_metrics: dict[str, Any] = {}
         if (
             options.variant_mode == "separate_children"
@@ -3422,6 +3695,21 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                 strategy, probe_metrics = _detect_variant_fetch_strategy(
                     job_id, options, client, parent, asin_groups[parent],
                 )
+                # 关系文件是西柚返回的权威家族事实。若缓存的探测结果仍把
+                # 一个已知多子体家族判成 single_child，不能把整个评论池
+                # 当成某一个 ASIN 的独立评论；降级到父体池路由，保留未归属审计。
+                if len(asin_groups[parent]) > 1 and strategy == "child_direct" and probe_metrics.get("reason") == "single_child":
+                    probe_metrics = {
+                        **probe_metrics,
+                        "reason": "relation_has_children_probe_stale",
+                        "previous_strategy": strategy,
+                    }
+                    strategy = "parent_route"
+                    _append_audit_event(job_id, "variant_probe_relation_conflict", {
+                        "parent": parent,
+                        "child_count": len(asin_groups[parent]),
+                        "action": "parent_route",
+                    })
                 variant_fetch_strategies[parent] = strategy
                 variant_probe_metrics[parent] = probe_metrics
             metrics = dict((get_job(job_id) or {}).get("metrics", {}))
@@ -3528,7 +3816,8 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                     page_size = min(REVIEW_PAGE_SIZE, options.max_reviews_per_asin - len(rows))
                     payload: Any = {}
                     batch: list[dict[str, Any]] = []
-                    empty_page_attempts = max(options.max_attempts, 6)
+                    # 空页同页只重试 2 次；随后探测第 2、3 页，避免对同一空页重复消耗 MCP。
+                    empty_page_attempts = 2
                     for empty_attempt in range(1, empty_page_attempts + 1):
                         _raise_if_pause_requested(job_id)
                         wait_seconds = minimum_interval - (time.monotonic() - last_request_at)
@@ -3555,37 +3844,64 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                             )
                             time.sleep(min(2 ** (empty_attempt - 1), 15))
                     if not batch:
-                        asin_incomplete = _review_fetch_incomplete(
-                            row_count=len(rows), total_available=total_available,
-                            limit=options.max_reviews_per_asin,
-                        ) or len(rows) == 0
-                        if asin_incomplete:
-                            expected = min(total_available, options.max_reviews_per_asin) if total_available is not None else None
-                            if deferred_attempts[asin.upper()] < 2:
-                                deferred_attempts[asin.upper()] += 1
-                                defer_retry = True
+                        # 空页不一定表示没有评论：部分 MCP 响应会短暂丢失当前页。
+                        # 同页重试耗尽后，有限探测后续两页；命中后从实际页码继续，
+                        # 避免把“第一页空”误判成整个 ASIN 无数据。
+                        for page_offset in (1, 2):
+                            probe_page = page + page_offset
+                            wait_seconds = minimum_interval - (time.monotonic() - last_request_at)
+                            if wait_seconds > 0:
+                                time.sleep(wait_seconds)
+                            _raise_if_pause_requested(job_id)
+                            probe_payload = client.call_tool(
+                                "review", {"asin": asin, "marketplace": options.marketplace, "page": probe_page, "size": page_size}
+                            )
+                            last_request_at = time.monotonic()
+                            probe_batch = extract_rows(probe_payload)
+                            probe_total = extract_total(probe_payload)
+                            if probe_total is not None:
+                                total_available = probe_total
+                            if probe_batch:
+                                payload, batch, page = probe_payload, probe_batch, probe_page
                                 _update(
                                     job_id, status="running", stage="fetching_mcp",
-                                    message=(
-                                        f"{asin.upper()} 第 {page} 页连续返回空数据，已保存 {len(rows)} 条；"
-                                        f"先处理其他ASIN，稍后自动回到该页重试（延迟轮次 "
-                                        f"{deferred_attempts[asin.upper()]} / 2）"
-                                    ),
+                                    message=f"{asin.upper()} 第 {page - page_offset} 页为空，已从第 {page} 页恢复，已缓存 {len(rows)} 条",
                                 )
-                            else:
-                                mcp_degraded_asins.append({
-                                    "asin": asin.upper(), "fetched": len(rows),
-                                    "expected": expected, "empty_page": page,
-                                    "reason": "三轮连续空页",
-                                })
-                                _update(
-                                    job_id, status="running", stage="fetching_mcp",
-                                    message=(
-                                        f"{asin.upper()} 三轮重试仍为空，保留实际取得的 {len(rows)} 条；"
-                                        "继续后续流程并在报告中标注数据不完整"
-                                    ),
-                                )
-                        break
+                                break
+                        if batch:
+                            pass
+                        else:
+                            asin_incomplete = _review_fetch_incomplete(
+                                row_count=len(rows), total_available=total_available,
+                                limit=options.max_reviews_per_asin,
+                            ) or len(rows) == 0
+                            if asin_incomplete:
+                                expected = min(total_available, options.max_reviews_per_asin) if total_available is not None else None
+                                if deferred_attempts[asin.upper()] < 2:
+                                    deferred_attempts[asin.upper()] += 1
+                                    defer_retry = True
+                                    _update(
+                                        job_id, status="running", stage="fetching_mcp",
+                                        message=(
+                                            f"{asin.upper()} 第 {page} 页及后续探测页均为空，已保存 {len(rows)} 条；"
+                                            f"先处理其他ASIN，稍后自动回到该页重试（延迟轮次 "
+                                            f"{deferred_attempts[asin.upper()]} / 2）"
+                                        ),
+                                    )
+                                else:
+                                    mcp_degraded_asins.append({
+                                        "asin": asin.upper(), "fetched": len(rows),
+                                        "expected": expected, "empty_page": page,
+                                        "reason": "同页重试及后续页探测均为空",
+                                    })
+                                    _update(
+                                        job_id, status="running", stage="fetching_mcp",
+                                        message=(
+                                            f"{asin.upper()} 重试及后续页探测仍为空，保留实际取得的 {len(rows)} 条；"
+                                            "继续后续流程并在报告中标注数据不完整"
+                                        ),
+                                    )
+                            break
                     with ndjson_path.open("a", encoding="utf-8") as stream:
                         stream.write(json.dumps({"page": page, "row_count": len(batch), "payload": payload}, ensure_ascii=False, separators=(",", ":")) + "\n")
                     rows.extend(batch)
@@ -3728,14 +4044,31 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             for index, filename in enumerate(saved_files):
                 command += ["--input", filename]
                 input_name = Path(filename).name
+                # mcp-/rag- 前缀文件都按文件名里的 ASIN 取（以前 rag-* 走位置索引，
+                # 文件顺序与 file_asins 不一致时会把评论挂到别的 ASIN 上）
+                stem = Path(input_name).stem.upper()
                 if input_name.startswith("mcp-"):
-                    asin = Path(input_name.removeprefix("mcp-")).stem.upper()
+                    asin = stem.removeprefix("MCP-")
+                elif input_name.startswith("rag-"):
+                    asin = stem.removeprefix("RAG-")
                 else:
                     asin = file_asins[index] if index < len(file_asins) else options.product_asin
                 command += ["--asin", asin]
             command += ["--workspace", str(workspace), "--max-batch-tokens", str(options.max_batch_tokens), "--max-reviews-per-batch", str(effective_batch_size), "--max-reviews-per-asin", str(options.max_reviews_per_asin), "--mode", options.analysis_mode, "--time-window", options.time_window, "--model-id", model_id, "--model-version", model_version, "--prompt-version", settings.review_intelligence_prompt_version, "--node", settings.review_intelligence_node]
             if settings.review_intelligence_node_modules:
                 command += ["--node-modules", settings.review_intelligence_node_modules]
+            # 市场调研导入：传入细分目标条件（该细分里每个 ASIN 自身的形状/尺寸），
+            # 让不匹配型号的评论留在原始评论里但不进五维/15维统计。人工输入 ASIN 不传。
+            segment_conditions_path, segment_conditions_warning = _write_segment_variant_conditions(job_id, options)
+            if segment_conditions_path is not None:
+                command += ["--variant-conditions", str(segment_conditions_path)]
+            if segment_conditions_warning:
+                warnings = list(((get_job(job_id) or {}).get("metrics") or {}).get("warnings") or [])
+                warnings.append({"stage": "planning", "code": "segment_conditions", "message": segment_conditions_warning})
+                _update(
+                    job_id,
+                    metrics={**((get_job(job_id) or {}).get("metrics") or {}), "warnings": warnings},
+                )
             if options.start_date: command += ["--start-date", options.start_date]
             if options.end_date: command += ["--end-date", options.end_date]
             if not options.include_missing_dates: command += ["--exclude-missing-dates"]
@@ -3777,6 +4110,11 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         _update(job_id, stage="model", progress=min(77, initial_progress), processed=completed_reviews, total=total_reviews, metrics={
             **existing_metrics,
             **funnel,
+            **(
+                {"segment_variant_conditions": manifest.get("segment_variant_conditions")}
+                if manifest.get("segment_variant_conditions")
+                else {}
+            ),
             "time_window": time_filter.get("window", options.time_window),
             "time_start": time_filter.get("start_date"),
             "time_end": time_filter.get("end_date"),
@@ -3812,7 +4150,12 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             # caused by a small local model losing alignment inside a batch.
             # Preserve the raw failed response for audit, split only that failed
             # batch, and retry it; never relax evidence coverage validation.
-            if not circuit_breaker_triggered and options.dynamic_scheduling and _split_failed_batches(run_dir, max(1, effective_batch_size // 2)):
+            # Protocol errors are alignment failures, not ordinary load
+            # failures. Splitting only in half can leave the same duplicate
+            # review/dimension mistake inside a large batch, so isolate each
+            # failed review immediately. Completed batches remain untouched.
+            split_target = 1 if protocol_failure else max(1, effective_batch_size // 2)
+            if not circuit_breaker_triggered and options.dynamic_scheduling and _split_failed_batches(run_dir, split_target):
                 retry_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
                 _update(job_id, metrics={
                     **retry_metrics,
@@ -3836,7 +4179,8 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                     circuit_breaker_triggered = _is_model_circuit_breaker_error(retry_error)
         if circuit_breaker_triggered and not options.hermes_rescue:
             protocol_failure = _has_model_protocol_failure(run_dir)
-            split_count = _split_failed_batches(run_dir, max(1, effective_batch_size // 2)) if options.dynamic_scheduling else 0
+            split_target = 1 if protocol_failure else max(1, effective_batch_size // 2)
+            split_count = _split_failed_batches(run_dir, split_target) if options.dynamic_scheduling else 0
             local_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
             _update(
                 job_id,
@@ -3876,6 +4220,13 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             raise RuntimeError("模型连续两批失败，已触发熔断并保存断点")
         execution_summary = _batch_execution_summary(run_dir)
         if execution_summary["completed_batches"] == 0:
+            current_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
+            if int(current_metrics.get("selected_reviews") or 0) == 0 and int(current_metrics.get("segment_excluded") or 0) > 0:
+                raise RuntimeError(
+                    "细分市场变体筛选后没有可分析评论："
+                    f"共排除 {current_metrics.get('segment_excluded')} 条。"
+                    "请检查评论型号字段、RAG 回填和细分市场条件；未调用模型，也未生成部分报告。"
+                )
             raise RuntimeError(model_error or "模型没有成功完成任何批次，无法生成可靠分析")
         coverage = execution_summary["completed_reviews"] / total_reviews if total_reviews else 0.0
         if execution_summary["pending_batches"]:
@@ -5634,6 +5985,10 @@ def refresh_variant_attribution_and_reports(job_id: str) -> dict[str, Any]:
         override_path = directory / "enrichment" / _VARIANT_OVERRIDE_FILE
         if override_path.is_file():
             command += ["--manual-override", str(override_path)]
+        # 与首跑同源：带上"大模型判定字段"，否则刷新会把注册色名（Black-p）退化成基础色名（Black）
+        model_fields_path = _model_variant_field_judgement(job_id, directory, list(shared))
+        if model_fields_path is not None:
+            command += ["--model-fields", str(model_fields_path)]
         _run(command)
         routed = json.loads((staging / "子体归属数据.json").read_text(encoding="utf-8"))
         losses = _routed_child_losses(directory, routed)
@@ -6531,15 +6886,21 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
             agg_by_zh[zh_lab] = a
 
     def insight_fines(item: dict[str, Any], limit: int = 5) -> str:
-        """该结论自己那些评论里的细标签（按证据编号取，不靠标签名匹配，避免一片"暂无"）。"""
-        out: list[str] = []
-        for one in _ids_of(item):
-            fl = clean((ev_by_id.get(one) or {}).get("fine_label_zh", ""))
-            if fl and fl not in out:
-                out.append(fl)
-            if len(out) >= limit:
-                break
-        return "、".join(out)
+        """该结论引用评论里的主要细标签：按出现频次排序取前 N 个。
+
+        原来按证据编号出现顺序取前 5 个，不同的评论集合很容易显示出同一串细标签，
+        看起来就像"细标签一样却分成多条母标签"；按频次取能把各自的侧重区分开。
+        """
+        counts: dict[str, int] = {}
+        first_seen: dict[str, int] = {}
+        for position, one in enumerate(_ids_of(item)):
+            fine = clean((ev_by_id.get(one) or {}).get("fine_label_zh", ""))
+            if not fine:
+                continue
+            counts[fine] = counts.get(fine, 0) + 1
+            first_seen.setdefault(fine, position)
+        ranked = sorted(counts, key=lambda name: (-counts[name], first_seen[name]))
+        return "、".join(ranked[:limit])
 
     def label_pair(item: dict[str, Any]) -> tuple[str, str]:
         """(英文, 中文)：用该结论关联的"评论侧标签摘要"（negative/positive_review_summary 里写的就是
@@ -6569,7 +6930,39 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
             zh_labels = [fallback]
         return "、".join(en_labels[:3]), "、".join(zh_labels[:3])
 
-    # 表1：交叉验证，每个洞察单独一行，不合并
+    # ---- 跨问答归并（修复：同一批评论被不同问答应答出多个近义母标签）----
+    # 问答侧模型对每个问题独立命名需求，同一簇评论会被追问出 5 个近义母标签，
+    # 表里看起来就是"细标签一模一样、母标签好几行"。这里按"引用的评论集合"归并：
+    # 同一五维类型、引用同一批评论的结论合成一行；母标签优先采用评论侧规范词表里
+    # 已有的名字（评论侧做过全局归并，问答侧没有），否则沿用模型给的名字。
+    canonical_labels: set[str] = {clean(a.get("canonical_zh", "")) for a in aggregates if clean(a.get("canonical_zh", ""))}
+    canonical_labels |= {clean(e.get("canonical_zh", "")) for e in evidence if clean(e.get("canonical_zh", ""))}
+    merged: list[dict[str, Any]] = []
+    merged_index: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+    for one_insight in insights:
+        identifier = tuple(sorted(set(_ids_of(one_insight))))
+        if not identifier:  # 问答侧结论（无评论证据）不参与归并，各自保留
+            merged.append(dict(one_insight))
+            continue
+        key = (clean(one_insight.get("demand_type", "")), identifier)
+        slot = merged_index.get(key)
+        if slot is None:
+            slot = dict(one_insight)
+            slot["_source_questions"] = [clean(one_insight.get("representative_question", ""))]
+            merged_index[key] = slot
+            merged.append(slot)
+            continue
+        question = clean(one_insight.get("representative_question", ""))
+        if question and question not in slot["_source_questions"]:
+            slot["_source_questions"].append(question)
+        old_label = clean(slot.get("demand_label", ""))
+        new_label = clean(one_insight.get("demand_label", ""))
+        if old_label not in canonical_labels and new_label in canonical_labels:
+            slot["demand_label"] = new_label
+    raw_insight_count = len(insights)
+    insights = merged
+
+    # 表1：交叉验证，每个洞察（已按引用评论归并）单独一行，不合并
     s1 = []
     f1 = {}
     order = {"痛点":0,"爽点":1,"痒点":2}
@@ -6607,8 +7000,13 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
                     bucket.append(one)
         five = "痛点" if dt=="痛点" else ("卖点" if dt=="爽点" else "未满足需求")
         fine = insight_fines(it) or get_fine(lab, dt, it)
-        # 来源问题：同一个 Rufus/Alex 问题会派生出痛点/爽点/痒点多个需求，标注来源问题后才看得出不是重复 bug
-        src_q = clean(it.get("representative_question", ""))[:60]
+        # 来源问题：同一批评论会被多个问题同时问到，归并后把来源问题都列出来，
+        # 让人看得出这行是几条问答结论合成的，而不是重复 bug。
+        questions = [q for q in (it.get("_source_questions") or [clean(it.get("representative_question", ""))]) if q]
+        src_q = "、".join(q[:40] for q in questions[:2])
+        if len(questions) > 2:
+            src_q += f" 等 {len(questions)} 个来源问题"
+        src_q = src_q[:160]
         row = [dt, en, zh, five, lab, fine, cnt, "评论", src_q, f"查看 {cnt} 条证据"]
         s1.append(row)
         if dt=="痛点": f1[len(s1)-1] = pain_fill
@@ -6623,7 +7021,7 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
         s1, [10,50,35,12,25,45,12,10,40,20], f1)
     evidence_covered_insights = sum(1 for item in insights if _ids_of(item))
     evidence_coverage = (evidence_covered_insights / max(1, len(insights))) if insights else 0
-    cross_sheet["A3"] = f"原始材料 {len(qa_items)} 条｜拆分主题 {len(insights)} 个｜证据覆盖率 {evidence_coverage:.1%}"
+    cross_sheet["A3"] = f"原始材料 {len(qa_items)} 条｜问答拆分主题 {raw_insight_count} 个 → 按引用评论归并后 {len(insights)} 条｜证据覆盖率 {evidence_coverage:.1%}｜评论提及数=该条实际引用的独立评论数（与证据索引块一致）"
     cross_sheet["A3"].font = Font(name="微软雅黑", size=10, color="FF475569")
 
     # 表2：评论总结，每个条目单独一行，不合并
@@ -6714,86 +7112,132 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
                     persona_info[lab] = sent.strip()[:150]
                     break
 
-    # 人物画像：标准来源是问答答案里的"人物画像"段落（QA0003「不同场景的人物画像」给了 10 类人物特征块，
-    # 每块含占比/年龄/购买目的/最在意）。之前拿英文 profile_evidence 顶替，等于自己编，已改掉。
+    # 人物画像：来源只认问答答案里带「占比」的画像块，不写死任何品类词/后缀词表（换品类也能用）。
+    # 取不到就明确标注"问答未覆盖"，绝不用英文 profile_evidence 顶替（用户口径：那不是人物画像）。
+    def _clean_persona_name(text: str) -> str:
+        t = re.sub(r'^[^\u4e00-\u9fffA-Za-z]+', '', str(text or ''))
+        t = re.sub(r'^(?:人物画像|用户画像|画像|人群|类型|分组|第[一二三四五六七八九十]+[类个种]?|[一二三四五六七八九十\d]+\s*[\.、)）:：]?)\s*[：:、\.]?\s*', '', t)
+        t = re.sub(r'[\s:：、\.\-—]+$', '', t).strip()
+        return t[:16] if 0 < len(t) <= 20 else ""
+
+    # 画像块锚点：① 显式标记「人物画像 N：xxx」；② 任意「…画像名 占比 NN%」。
+    # 块内必须出现人物维度词（年龄/性别/职业/身份/穿搭/诉求/预算…），否则不算画像块——
+    # 这样场景型问答（QA 里"场景 N：xxx 占比"）不会被误当人物画像。
+    _PERSONA_DIM = ("年龄", "性别", "职业", "身份", "穿搭", "诉求", "预算", "核心场景", "购买目的", "最在意")
     persona_blocks: list[tuple[str, str]] = []
     for item in qa_items:
         ans = str(item.get("answer") or "")
-        hits = list(re.finditer(r'([\u4e00-\u9fffA-Za-z/·]{2,16}(?:族|管理者|爱好者|装修族|布置族|施工队|承包商))\s*[（(]\s*占比', ans))
-        for idx, m in enumerate(hits):
-            end = hits[idx + 1].start() if idx + 1 < len(hits) else len(ans)
-            block = ans[m.start():end]
-            name = m.group(1)
-            if ("年龄" in block or "购买目的" in block) and name not in {n for n, _ in persona_blocks}:
+        if not ans:
+            continue
+        anchors: list[tuple[int, str]] = []
+        for m in re.finditer(r'(?:人物画像|用户画像|人群|画像|类型|分组)\s*[0-9一二三四五六七八九十]*\s*[：:]\s*([^\n：:，,。；;占比]{2,18})', ans):
+            name = _clean_persona_name(m.group(1))
+            if name and (name, 0) not in [(n, 0) for n, _ in persona_blocks]:
+                anchors.append((m.start(1), name))
+        for m in re.finditer(r'占比\s*[≈约]?\s*[\d.]+', ans):
+            head = ans[max(0, m.start() - 40):m.start()]
+            mm = re.search(r'([\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9/·]{1,15})\s*[（(]?[^（()）\n]{0,12}$', head)
+            if mm:
+                name = _clean_persona_name(mm.group(1))
+                if name:
+                    anchors.append((mm.start(1), name))
+        anchors.sort()
+        seen_names: set[str] = set()
+        for pos, (start, name) in enumerate(anchors):
+            if name in seen_names:
+                continue
+            end = next((anchors[k][0] for k in range(pos + 1, len(anchors)) if anchors[k][0] > start), len(ans))
+            block = ans[start:end][:600]
+            if any(dim in block for dim in _PERSONA_DIM):
                 persona_blocks.append((name, block))
-
-    PERSONA_RULES: list[tuple[str, tuple[str, ...]]] = [
-        # 关键词只取"能区分场景"的词：泛词（家庭/户外/装饰/庭院）会让不同场景命中同一画像，
-        # 用户反馈"两个场景人物画像一样"就是这个原因。
-        ("宠物主人族", ("宠物", "狗", "犬", "哈士奇", "拴绳", "防挖掘", "鸡舍", "幼犬", "圈住狗", "宠物围栏", "狗钻")),
-        ("园艺爱好者族", ("园艺", "花园", "种菜", "蔬菜", "番茄", "果树", "灌木", "温室", "景观", "防草布", "植物", "护根", "拱架", "种植")),
-        ("季节性装饰族", ("万圣", "圣诞", "节日", "灯串", "彩灯", "充气物品", "动画道具", "户外装饰", "展示")),
-        ("露营探险族", ("露营", "帐篷", "天幕", "野营", "营地", "登山")),
-        ("家庭庭院族", ("蹦床", "雨棚", "凉亭", "车棚", "泳池", "天篷", "秋千", "防风布", "游乐", "院子")),
-        ("DIY施工/围栏安装族", ("施工", "安装", "围栏", "链式", "木材", "楼梯", "焊接", "原木", "石材垫", "地板")),
-        ("农场/牧场管理者", ("农场", "牧场", "畜牧", "牲畜", "马", "羊群")),
-        ("商业/活动布置族", ("展会", "商业", "舞台", "广告牌", "活动布置")),
-        ("新房装修族", ("新房", "装修", "首次装修", "翻新")),
-    ]
+                seen_names.add(name)
 
     def _pfield(block: str, label: str) -> str:
-        m = re.search(label + r'[：:]\s*([^•\n。]{1,60})', block)
+        m = re.search(label + r'[^：:\n]{0,4}[：:]\s*([^\n。；;•]{1,40})', block)
+        if m:
+            return m.group(1).strip().strip("，,、;；")
+        m = re.search(label + r'\s*([0-9][^\n。；;•]{0,30})', block)
         return m.group(1).strip().strip("，,、;；") if m else ""
+
+    # 总表字段：问答行内不带换行，值一律在下一个字段标签处截断；标签兼容「偏好规格/购买规格」等写法
+    _stop = r'(?=年龄|性别|职业|身份|穿搭|偏好|核心|购买|最在意|预算|价格|代表|典型|占比|维度|规格|满意度|$|；|;|。|\n)'
+
+    def _tfield(block: str, *labels: str) -> str:
+        for label in labels:
+            m = re.search(label + r'[^：:\n\d]{0,4}[：:]?\s*[≈约]?\s*([^\n]{1,40}?)' + _stop, block)
+            if m:
+                value = m.group(1).strip().strip("，,、;；：: ")
+                if value:
+                    return value
+        return ""
 
     persona_table: list[dict[str, str]] = []
     for name, block in persona_blocks:
-        share_m = re.search(r'占比\s*≈?\s*([\d.]+%)', block)
         persona_table.append({
             "name": name,
-            "share": share_m.group(1) if share_m else "",
-            "age": _pfield(block, "年龄"),
-            "purpose": _pfield(block, "购买目的"),
-            "spec": _pfield(block, "购买规格"),
-            "cares": _pfield(block, "最在意"),
-            "satisfaction": _pfield(block, "满意度指标"),
+            "share": _tfield(block, "占比"),
+            "age": _tfield(block, "年龄"),
+            "purpose": _tfield(block, "购买目的", "核心购买诉求", "核心诉求"),
+            "spec": _tfield(block, "偏好购买规格", "购买规格"),
+            "cares": _tfield(block, "最在意", "偏好购买规格"),
+            "satisfaction": _tfield(block, "满意度指标"),
             "comments": "；".join(re.findall(r'"([^"]{4,60})"', block))[:130],
         })
 
+    def _grams(text: str) -> set[str]:
+        t = re.sub(r'[^\u4e00-\u9fff]', '', str(text or ''))
+        return {t[i:i + 2] for i in range(len(t) - 1)}
+
+    def _pfield2(block: str, *labels: str) -> str:
+        """取画像块字段值；标签允许带后缀（年龄/年龄区间、购买规格/偏好规格），值在下一个字段标签处截断。"""
+        stop = r'(?=年龄|性别|职业|身份|穿搭|偏好|核心|购买|最在意|预算|价格|代表|典型|占比|维度|规格|$|；|;|。)'
+        for label in labels:
+            for pattern in (label + r'[^：:\n\d]{0,4}[：:]\s*[≈约]?\s*([^\n]{1,40}?)' + stop,
+                            label + r'[^：:\n\d]{0,4}\s*([^\n]{1,30}?)' + stop):
+                m = re.search(pattern, block)
+                if m:
+                    value = m.group(1).strip().strip("，,、;；：: ")
+                    if value:
+                        return value
+        return ""
+
     def persona_names(lab: str, v: dict[str, Any]) -> list[str]:
-        """按场景自己的中文内容命中问答里的标准画像（中文命中 >=2 分才算），按相关度返回前 2 个。"""
-        zh_hay = " ".join([lab, " ".join(v.get("fines", [])[:8]), v.get("visual", "")]).lower()
-        other_hay = " ".join([v.get("en", ""), v.get("audience", "")]).lower()
-        known = {n for n, _ in persona_blocks}
-        scored: list[tuple[int, int, str]] = []
-        for order, (name, keys) in enumerate(PERSONA_RULES):
-            if name not in known:
-                continue
-            score = sum(2 if k.lower() in zh_hay else (1 if k.lower() in other_hay else 0) for k in keys)
-            if score >= 2:
-                scored.append((-score, order, name))
-        return [name for _s, _o, name in sorted(scored)[:2]]
+        """只返回原问答画像中经语义匹配确认的画像名。
+
+        不能调用模型或模型返回不可解析时，宁可留空并标记未覆盖，也不使用评论侧
+        词面重合兜底；后者会把相同的通用场景词错误映射到无关人群。
+        """
+        if lab in _semantic_map:
+            known = {n for n, _ in persona_blocks}
+            picked = [n for n in _semantic_map[lab] if n in known]
+            if picked:
+                return picked[:2]
+        return []
 
     def persona_cell(lab: str, v: dict[str, Any], own: str | None = None) -> str:
-        """人群画像：① 命中问答里的标准画像（带占比/年龄/购买规格/最在意）；② 追加该场景自己的评论画像证据，
-        保证不同场景不会出现一模一样的画像。"""
+        """人群画像：只取问答里的画像块（占比/年龄/偏好规格/核心诉求），逐字来自问答。
+
+        明确不追加英文 profile_evidence —— 那是评论侧证据、不是人物画像（用户口径）。
+        没命中就返回空串，由调用方标注"问答未覆盖该场景"。
+        """
         cells: list[str] = []
         for name in persona_names(lab, v):
             block = next(b for n, b in persona_blocks if n == name)
-            share = re.search(r'占比\s*≈?\s*([\d.]+%)', block)
-            age = re.search(r'年龄[：:]\s*([^•\n。]{2,26})', block)
-            spec = re.search(r'购买规格[：:]\s*([^•\n。]{2,30})', block)
-            cares = re.search(r'最在意[：:]\s*([^•\n。]{2,30})', block)
-            bits = [x.group(1).strip().strip("，,、;；") for x in (share, age, spec, cares) if x]
+            bits = [
+                _pfield2(block, "占比"),
+                _pfield2(block, "年龄"),
+                _pfield2(block, "偏好购买规格", "购买规格"),
+                _pfield2(block, "核心购买诉求", "核心诉求", "购买目的", "最在意"),
+            ]
             bits = [b for b in bits if b]
-            cells.append(f"{name}（{'，'.join(bits)[:110]}）" if bits else name)
-        # 场景自己的画像证据（该场景评论里的人物描述），用来区分同属"户外"的不同场景
-        own_text = own if own is not None else clean(v.get("profile", ""))
-        if own_text:
-            cells.append(f"该场景评论画像证据：{own_text[:80]}")
+            cells.append(f"{name}（{'，'.join(bits)[:120]}）" if bits else name)
         return "；".join(cells)
 
     def persona_fallback(v: dict[str, Any]) -> str:
-        """问答没覆盖这个场景时，明确标注数据来源，不假装是人物画像。"""
+        """问答没覆盖时使用评论分析已产出的画像/受众字段，并明确标注来源。"""
+        persona_value = str(v.get("persona") or "").strip()
+        if persona_value and not persona_value.startswith("该场景评论画像证据"):
+            return f"（评论分析人群画像：{persona_value[:120]}）"
         if v.get("audience"):
             return f"（问答未覆盖该场景，评论侧人群受众：{v['audience'][:60]}）"
         return "（问答未覆盖该场景，评论侧未标人群）"
@@ -6838,12 +7282,33 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
             entry["reason"] = clean(a.get("ranking_reason",""))
     scenes = {k:v for k,v in scenes.items() if v["cnt"]>0}
 
+    # 语义匹配（一次模型调用）：把评论侧场景对准问答画像，避免中文撞词误配（如花园场景配到"动物饲养者"）。
+    # 结果缓存进报告（Alex语义画像映射）；模型不可用/解析失败就退回中文二元词重合度匹配，不阻断出表。
+    _semantic_map: dict[str, list[str]] = {}
+    _cached_map = report.get("Alex语义画像映射")
+    if isinstance(_cached_map, dict) and _cached_map:
+        _semantic_map = {str(k): [str(x) for x in (v or [])] for k, v in _cached_map.items()}
+    elif persona_blocks and scenes:
+        try:
+            _semantic_map = _semantic_persona_match(
+                [(lab, "、".join(list(v.get("fines") or [])[:6]) or str(v.get("en") or lab)) for lab, v in scenes.items()],
+                persona_blocks,
+                str((report.get("Alex筛选口径") or {}).get("model_choice") or "local_qwen"),
+            )
+        except Exception as exc:
+            _semantic_map = {}
+            report["Alex语义画像映射错误"] = f"{type(exc).__name__}: {exc}"[:220]
+        if _semantic_map:
+            report["Alex语义画像映射"] = _semantic_map
+        elif "Alex语义画像映射错误" not in report:
+            report["Alex语义画像映射错误"] = "模型返回无可解析的 场景序号<TAB>画像名 行"
+
     def scene_row(lab, v):
         """场景行：场景英文/视觉关键词/人群画像/核心搜索词各取该场景自己的字段。"""
         fine = "、".join(v["fines"][:5]) or get_fine(lab, "场景")
         # 人群画像：优先问答里提取的中文；否则用聚合项的人群证据（英文原文）；再否则用人群受众
         # 人群画像：优先用问答里的标准人物画像（占比/年龄/购买目的/最在意），再退到别处
-        persona = persona_cell(lab, v) or persona_info.get(lab) or persona_fallback(v) or "未提及"
+        persona = persona_cell(lab, v) or persona_fallback(v)
         # 视觉关键词：聚合项的 visual_keywords（真数据），没有再退到细标签英文
         visual = v["visual"] or "、".join(v["fines_en"][:8]) or "、".join(v["fines"][:8])
         search_term = v["fines_en"][0] if v["fines_en"] else (v["en"] or lab)
@@ -6906,7 +7371,7 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
             own = clean(row_ev.get("profile_evidence") or row_ev.get("audience") or "")
             if own:
                 break
-        persona = persona_cell(h["base"], base, own or None) or persona_info.get(h["base"]) or persona_fallback(base)
+        persona = persona_cell(h["base"], base) or persona_fallback(base)
         aud = (base.get("audience") or "").strip()
         if not aud:
             qa_names = persona_names(h["base"], base)
@@ -6932,7 +7397,12 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
         s3.append([""] * 13)
         s3.append([f"三、人物画像（问答原文，共 {len(persona_table)} 类）"] + [""] * 12)
         s3.append(["画像名称", "占比", "年龄", "购买目的", "购买规格", "最在意", "满意度指标", "典型评论"] + [""] * 5)
-        for p in sorted(persona_table, key=lambda x: -float(x["share"].rstrip("%") or 0)):
+        def _share_num(row: dict[str, str]) -> float:
+            """占比可能带注释（如「32%（最大群体）」），只取数字排序；取不到排最后。"""
+            m = re.search(r'([\d.]+)', str(row.get("share") or ""))
+            return -float(m.group(1)) if m else 0.0
+
+        for p in sorted(persona_table, key=_share_num):
             s3.append([p["name"], p["share"], p["age"], p["purpose"], p["spec"], p["cares"], p["satisfaction"], p["comments"]] + [""] * 5)
     if len(scenes) == 0:
         s3.append(["暂无场景数据"] + [""] * 12)
@@ -6975,12 +7445,55 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
     # 表5：证据索引
     s5 = []
     groups = {}
-    # 先把现有证据按母标签分组
+
+    def _merge_evidence_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """同一母标签块内，同一条评论只占一行（细标签不同的合并进同一行）。
+
+        实测同一条评论会在同一母标签下重复出现（最多 6 次，且细标签各不相同），
+        直接铺开会让块内条数大于真实独立评论数（如 户外结构与设备锚固 395 vs 386），
+        和场景表的评论数、表1的"查看 N 条证据"对不上。
+        """
+        kept_rows: list[dict[str, Any]] = []
+        position_of: dict[str, int] = {}
+        for row in rows:
+            key = next((clean(row.get(k)) for k in ("stable_evidence_id", "display_evidence_id", "evidence_id") if clean(row.get(k))), "")
+            if not key:
+                kept_rows.append(row)
+                continue
+            position = position_of.get(key)
+            if position is None:
+                position_of[key] = len(kept_rows)
+                kept_rows.append(dict(row))
+                continue
+            kept = kept_rows[position]
+            fine = clean(row.get("fine_label_zh") or row.get("fine_label"))
+            if fine:
+                parts = [part for part in clean(kept.get("fine_label_zh") or kept.get("fine_label")).split("、") if part]
+                if fine not in parts:
+                    kept["fine_label_zh"] = "、".join([*parts, fine])
+        return kept_rows
+
+    # 结论实际引用的评论优先成组：跳转后必须就是这条结论引用的那批评论，
+    # 与"评论提及数"同口径（否则会出现"提及 544 条、证据只有 185 条"这种对不上）。
+    cited_labels: set[str] = set()
+    for lab, ids in insight_ids.items():
+        rows: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for one in ids:
+            row = ev_by_id.get(one)
+            if row is None or one in seen_ids:
+                continue
+            seen_ids.add(one)
+            rows.append(row)
+        if rows:
+            groups[lab] = rows
+            cited_labels.add(lab)
+    # 其余母标签（场景/人群等聚合项，没有结论引用编号）仍按标签名收全量证据
     for e in evidence:
         lab = clean(e.get("canonical_zh","") or e.get("mother_label","") or "其他")
-        if lab not in groups:
-            groups[lab] = []
-        groups[lab].append(e)
+        if lab in cited_labels:
+            continue
+        groups.setdefault(lab, []).append(e)
     # 确保所有有提及数的母标签都在证据索引里有组，不会有数字没跳转
     for it in insights:
         lab = clean(it.get("demand_label","") or it.get("label",""))
@@ -7024,7 +7537,7 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
             node_rows = [ev_by_id[k] for k in sorted(h["keys"]) if k in ev_by_id]
             if node_rows:
                 groups[node] = node_rows
-    groups = {lab: evs for lab, evs in groups.items() if evs}  # 去掉空组，避免跳转串组
+    groups = {lab: _merge_evidence_rows(evs) for lab, evs in groups.items() if evs}  # 去掉空组并去重，避免跳转串组/块内重复占行
     group_header_rows = {}  # 组头行号，用来涂黄色
     group_jump_rows = {}    # 第一条证据行号，用来做跳转
     for lab, evs in groups.items():
@@ -7044,7 +7557,7 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
                 lab,
                 clean(e.get("fine_label_zh","") or e.get("fine_label",""))
             ])
-    ev_sheet = add_sheet("证据索引", "所有原评论，按母标签分块（空列已去掉，只保留有真实数据的字段）",
+    ev_sheet = add_sheet("证据索引", "结论引用的原评论，按结论母标签分块（块内每行仍保留该评论自己的母标签/细标签）",
         ["证据编号","ASIN","评分","评论日期","评论原文（英文）","评论中文翻译","引用摘录","母标签","细标签"],
         s5, [20,16,8,14,70,60,45,25,25])
     for lab,r in group_header_rows.items():
@@ -7094,9 +7607,16 @@ def _write_rufus_alex_workbook(path: Path, report: dict[str, Any], job_id: str =
 def _refresh_alex_reports(job_id: str, report: dict[str, Any]) -> dict[str, str]:
     """保留独立 Rufus/Alex 文件，兼容旧下载入口。"""
     directory = _job_dir(job_id)
-    _write_rufus_alex_workbook(directory / _DOWNLOADS["qa_xlsx"][0], report, job_id=job_id)
+    output = directory / _DOWNLOADS["qa_xlsx"][0]
+    temp = directory / (output.name + ".refreshing")
+    _write_rufus_alex_workbook(temp, report, job_id=job_id)
+    if not temp.is_file() or temp.stat().st_size <= 0:
+        temp.unlink(missing_ok=True)
+        raise ValueError("Rufus/Alex 最终文件生成失败，未覆盖旧文件")
+    temp.replace(output)
+    version = str(output.stat().st_mtime_ns)
     return {
-        kind: f"/api/v1/review-intelligence/jobs/{job_id}/downloads/{kind}"
+        kind: f"/api/v1/review-intelligence/jobs/{job_id}/downloads/{kind}?v={version}"
         for kind, (filename, _) in _DOWNLOADS.items() if (directory / filename).is_file()
     }
 
@@ -7130,6 +7650,80 @@ def _refresh_main_report_with_alex(job_id: str, report: dict[str, Any]) -> None:
     finally:
         temp_json.unlink(missing_ok=True)
         temp_report.unlink(missing_ok=True)
+
+
+def _semantic_persona_match(
+    scene_items: list[tuple[str, str]],
+    persona_blocks: list[tuple[str, str]],
+    model_choice: str = "",
+) -> dict[str, list[str]]:
+    """一次模型调用：把评论侧场景语义匹配到问答画像名（每个场景最多 2 个，无匹配给空）。
+
+    只在调用方把它接进来时才跑；任何异常由调用方捕获并退回中文二元词重合度匹配。
+    返回 {"场景标签": ["画像名", ...]}。
+    """
+    if not scene_items or not persona_blocks:
+        return {}
+    settings = get_settings()
+    import requests  # 与本模块其它模型调用一致，函数内导入
+    is_deepseek = model_choice in {"deepseek_v4_1_flash", "deepseek_v4_flash"}
+    if is_deepseek:
+        endpoint = settings.deepseek_base_url
+        model_id = settings.deepseek_flash_model_id
+        api_key = settings.deepseek_api_key
+        if not api_key:
+            raise ValueError("云端模型未配置：后端缺少 DEEPSEEK_API_KEY")
+        headers = {"Authorization": f"Bearer {api_key}"}
+    else:
+        endpoint = settings.review_intelligence_model_endpoint
+        model_id = settings.review_intelligence_model_id
+        headers = {}
+
+    persona_lines = [
+        f"{idx}. {name}：{' '.join(str(block).split())[:120]}"
+        for idx, (name, block) in enumerate(persona_blocks, 1)
+    ]
+    scene_lines = [f"{idx}. {lab}｜场景词：{keys}" for idx, (lab, keys) in enumerate(scene_items, 1)]
+
+    prompt = (
+        "你在做电商评论分析的表口径校对。下面是【问答画像清单】和【评论场景清单】，"
+        "请为每个场景挑选语义上最匹配的画像（最多 2 个；一个都不匹配写 NONE）。\n"
+        "判断依据是画像的使用场景/购买动机与场景描述是否真的对应，不要因为共用一两个泛词就配。\n"
+        "只输出 场景序号<TAB>画像名1|画像名2 的行，不要输出解释、JSON、编号前缀或代码块。\n\n"
+        "【问答画像清单】\n" + "\n".join(persona_lines) + "\n\n【评论场景清单】\n" + "\n".join(scene_lines)
+    )
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+    }
+    if is_deepseek:
+        payload.update({"temperature": 0.1, "max_tokens": 1500})
+    else:
+        # 本地 Qwen：给足输出预算，并要求关闭思考（思考会吃光预算导致内容为空）
+        payload.update({"think": False, "options": {"temperature": 0.1, "num_predict": 2500}})
+
+    response = requests.post(endpoint, json=payload, headers=headers, timeout=180)
+    response.raise_for_status()
+    content = _model_message_text(response.json(), is_deepseek=is_deepseek)
+
+    known = {name for name, _ in persona_blocks}
+    mapping: dict[str, list[str]] = {}
+    for line in str(content or "").splitlines():
+        line = line.strip().strip("|").strip()
+        if not line or "\t" not in line:
+            continue
+        head, _, rest = line.partition("\t")
+        idx_match = re.search(r'\d+', head)
+        if not idx_match:
+            continue
+        position = int(idx_match.group(0))
+        if not (1 <= position <= len(scene_items)):
+            continue
+        picked = [n.strip() for n in re.split(r'[|｜,，、]', rest) if n.strip()]
+        picked = [n for n in picked if n in known]
+        mapping[scene_items[position - 1][0]] = picked[:2]
+    return mapping
 
 
 def analyze_alex_qa_and_refresh_report(job_id: str, scope_mode: str = "product", filter_query: str = "", model_choice: str = "") -> dict[str, Any]:

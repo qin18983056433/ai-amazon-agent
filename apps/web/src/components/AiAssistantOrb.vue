@@ -468,6 +468,7 @@ async function send(text?: string) {
       role: 'assistant',
       content: '请输入需要补充的子 ASIN 和真实变体信息。我会先识别为结构化字段并让你确认，不会直接覆盖 MCP 原始数据。\n\n示例：\nB0XXXXXXXX：容量 750ml，材质不锈钢，颜色黑色，包装数量2件\n\n也可以一次输入多个 ASIN，每行一个。',
     })
+    inputMode.value = 'chat'
     variantOverrideMode.value = true
     pendingVariantOverride.value = null
     scrollBottom()
@@ -788,8 +789,8 @@ onBeforeUnmount(() => {
 
       <footer class="panel-foot">
         <div class="input-mode" role="group" aria-label="输入类型">
-          <button type="button" :class="{ active: inputMode === 'chat' }" @click="inputMode = 'chat'">正常聊天</button>
-          <button type="button" :class="{ active: inputMode === 'material' }" @click="inputMode = 'material'">导入问答</button>
+          <button type="button" :class="{ active: inputMode === 'chat' }" @click="inputMode = 'chat'; variantOverrideMode = false; pendingVariantOverride = null">正常聊天</button>
+          <button type="button" :class="{ active: inputMode === 'material' }" @click="inputMode = 'material'; variantOverrideMode = false; pendingVariantOverride = null">导入问答</button>
           <button type="button" class="model-switch" @click="modelChoice = modelChoice === 'local_qwen' ? 'deepseek_v4_1_flash' : 'local_qwen'">{{ modelChoice === 'local_qwen' ? 'Qwen' : '4.1 Flash' }}</button>
           <span>{{ inputMode === 'chat' ? '基于当前任务数据回答' : '保存为待验证材料' }}</span>
         </div>

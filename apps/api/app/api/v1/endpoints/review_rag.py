@@ -29,6 +29,7 @@ class IngestItem(BaseModel):
     review_date: str | None = None
     verified_purchase: bool | None = None
     raw_payload: dict | None = None
+    market: str | None = None
 
 
 class IngestRequest(BaseModel):

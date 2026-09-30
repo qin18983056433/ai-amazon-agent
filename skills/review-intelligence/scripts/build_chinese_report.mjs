@@ -9,6 +9,7 @@ if (!modules) throw new Error("--node-modules is required");
 const require = createRequire(path.join(modules, "package.json"));
 const { SpreadsheetFile, Workbook } = require("@oai/artifact-tool");
 const data = JSON.parse(await fs.readFile(get("input"), "utf8"));
+const evidenceId = row => String(row?.display_evidence_id || row?.stable_evidence_id || "");
 const confidenceForInsight = (type, count, rate) => {
   const mentions = Number(count || 0), share = Number(rate || 0);
   if (["scenario", "persona"].includes(String(type || ""))) {
@@ -16,8 +17,59 @@ const confidenceForInsight = (type, count, rate) => {
   }
   return mentions >= 10 && share >= 0.02 ? "高" : mentions >= 3 && share >= 0.01 ? "中（待确认）" : "低（风险提示）";
 };
-const aggregates = (data.aggregates || []).map(item => ({...item, confidence: confidenceForInsight(item.type, item.mention_count, item.mention_rate)}));
-const evidenceId = row => String(row?.display_evidence_id || row?.stable_evidence_id || "");
+// 归属审计发生在评论模型分析之后；结构化结果中的 aggregates 仍可能按父体汇总。
+// 这里依据证据行的 source_file/source_row 回接子体归属，把报表统计拆回真实子 ASIN。
+const assignmentRows = Array.isArray(data.评论子体归属) ? data.评论子体归属 : [];
+const assignmentBySourceRow = new Map(assignmentRows.map(row => [
+  `${String(row?.父体ASIN || "").toUpperCase()}|${String(row?.原始行号 || "")}`,
+  row,
+]));
+const evidenceById = new Map((data.evidence || []).map(row => [evidenceId(row), row]));
+const assignedChildForEvidence = row => {
+  const parent = String(row?.asin || "").toUpperCase();
+  const sourceRow = String(row?.source_row || "");
+  const audit = assignmentBySourceRow.get(`${parent}|${sourceRow}`);
+  const child = String(audit?.归属子ASIN || "").trim();
+  return child && ["未归属", "", "null"].indexOf(child) < 0 ? child : parent;
+};
+const childReviewTotals = new Map();
+for (const row of (data.原始评论 || [])) {
+  const child = assignedChildForEvidence(row);
+  if (child) childReviewTotals.set(child, Number(childReviewTotals.get(child) || 0) + 1);
+}
+const splitAggregateByChild = item => {
+  const keys = Array.isArray(item?.evidence_review_keys) ? item.evidence_review_keys : [];
+  const groups = new Map();
+  for (const key of keys) {
+    const evidence = evidenceById.get(String(key));
+    const child = assignedChildForEvidence(evidence || {asin: item?.asin});
+    if (!groups.has(child)) groups.set(child, []);
+    groups.get(child).push(evidence);
+  }
+  if (groups.size <= 1) return [{...item, confidence: confidenceForInsight(item.type, item.mention_count, item.mention_rate)}];
+  return [...groups.entries()].map(([child, rows]) => {
+    const fine = new Map();
+    for (const row of rows) {
+      const label = String(row?.fine_label_zh || "").trim();
+      if (label) fine.set(label, (fine.get(label) || 0) + 1);
+    }
+    const total = Number(childReviewTotals.get(child) || item.review_total || 0);
+    const count = rows.length;
+    return {
+      ...item,
+      asin: child,
+      mention_count: count,
+      original_mention_count: count,
+      mention_rate: total ? count / total : 0,
+      review_total: total,
+      fine_labels: [...fine.entries()].map(([fine_label_zh, mention_count]) => ({fine_label_zh, mention_count})),
+      evidence_review_keys: rows.map(row => evidenceId(row)).filter(Boolean),
+      evidence_samples: rows.map(row => row?.evidence_quote || row?.original_review || "").filter(Boolean).slice(0, 5),
+      confidence: confidenceForInsight(item.type, count, total ? count / total : 0),
+    };
+  });
+};
+const aggregates = (data.aggregates || []).flatMap(splitAggregateByChild);
 const evidenceCanonical = row => String(row?.canonical_en || row?.canonical_zh || "");
 const evidenceRows = [...(data.evidence || [])].sort((a,b)=>(
   String(a.type || a.type_zh || "").localeCompare(String(b.type || b.type_zh || "")) ||

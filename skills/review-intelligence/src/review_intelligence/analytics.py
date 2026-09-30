@@ -511,6 +511,14 @@ def build_report_payload(*, run_dirs: list[str | Path], taxonomy_path: str | Pat
         "selected_reviews": sum(int(item.get("review_funnel", {}).get("selected_reviews", item.get("selected_reviews", 0))) for item in manifests),
         "analyzed_reviews": sum(int(item.get("analyzed_reviews", 0)) for item in manifests),
     }
+    # 市场细分导入任务：把目标条件与纳入/排除/待确认三分类数量带进报表口径说明。
+    segment_conditions = next(
+        (item.get("segment_variant_conditions") for item in manifests if item.get("segment_variant_conditions")),
+        None,
+    )
+    if segment_conditions:
+        funnel["segment_included"] = int(segment_conditions.get("included_reviews") or 0)
+        funnel["segment_excluded"] = int(segment_conditions.get("excluded_reviews") or 0)
 
     public_evidence = []
     for row in evidence:
@@ -550,6 +558,7 @@ def build_report_payload(*, run_dirs: list[str | Path], taxonomy_path: str | Pat
         "运行参数": run_parameters,
         "来源": sources,
         "评论漏斗": funnel,
+        "细分目标条件": segment_conditions,
         "处理状态索引": public_processing_status,
         "字段说明": [
             ["唯一提及数", "支持该归一标签的去重后评论数量；同一条评论多次提到同一母标签，只算1次。"],

@@ -59,6 +59,8 @@ def _normalize_row(row: dict[str, Any], *, source_name: str, asin_fallback: str 
 
 
 _ASIN_IN_NAME = re.compile(r"([A-Z0-9]{10})")
+# 真实父体 ASIN 形态（B0 开头 10 位）：用于挡掉任务号/其它标识被误写成父体 ASIN
+_PARENT_ASIN_RE = re.compile(r"B0[A-Z0-9]{8}")
 
 
 def _asin_from_source_file(source_file: Any) -> str:
@@ -172,7 +174,7 @@ def normalize_mcp_row(row: dict[str, Any], *, asin: str, source_name: str) -> di
         "source_review_id": _mcp_pick(row, "reviewId", "review_id", "id", "评论ID"),
         "source_name": source_name,
         "asin": str(asin).upper().strip(),
-        "parent_asin": None,
+        "parent_asin": _mcp_pick(row, "父体ASIN", "parentAsin", "parent_asin") or None,
         "review_title": _mcp_pick(row, "title", "reviewTitle", "标题"),
         "review_body": str(body),
         "review_rating": rating if rating not in (None, "") else None,
@@ -226,6 +228,53 @@ def ingest_from_mcp_rows(
         "embedded_count": result.embedded_count,
         "error_count": result.error_count,
     }
+
+
+def ingest_attributed_child_rows(
+    db: Session,
+    rows: list[dict[str, Any]],
+    *,
+    parent_asin: str,
+    source_name: str = "sellersprite-mcp-attributed",
+    source_version: str | None = None,
+    workspace_id: str | None = None,
+    embed: bool = False,
+) -> dict[str, Any]:
+    """把"已归属到子 ASIN"的评论按子 ASIN 再记一份索引（父体键那份保留，不改表结构）。
+
+    输入是 route_variant_reviews 的归属输出行（中文列名：内容/标题/评论时间/星级/型号，
+    以及 ASIN=子体、父体ASIN=父体）。这里只做列名映射与分组，指纹与去重完全复用
+    ``ingest_reviews``，因此同一条评论不会重复写；按子 ASIN 查询也能直接命中，
+    后续不会再为已入库的评论重复调用 MCP。
+    """
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        child = str(row.get("ASIN") or row.get("asin") or "").strip().upper()
+        if not child:
+            continue
+        mapped = dict(row)
+        if not _mcp_pick(mapped, "content", "reviewContent", "body", "review_body", "评论内容", "内容"):
+            continue
+        mapped.setdefault("评论内容", mapped.get("内容") or "")
+        # 只在父体值确实是 ASIN 时才写（避免把任务号/其它标识写成父体 ASIN）
+        existing_parent = str(mapped.get("父体ASIN") or "").strip().upper()
+        if _PARENT_ASIN_RE.fullmatch(existing_parent):
+            mapped["父体ASIN"] = existing_parent
+        elif _PARENT_ASIN_RE.fullmatch(str(parent_asin or "").strip().upper()):
+            mapped["父体ASIN"] = str(parent_asin).strip().upper()
+        else:
+            mapped.pop("父体ASIN", None)
+        grouped.setdefault(child, []).append(mapped)
+    result: dict[str, Any] = {"children": {}, "inserted_count": 0, "duplicate_count": 0}
+    for child, child_rows in grouped.items():
+        child_result = ingest_from_mcp_rows(
+            db, child_rows, asin=child, source_name=source_name,
+            source_version=source_version, workspace_id=workspace_id, embed=embed,
+        )
+        result["children"][child] = child_result
+        result["inserted_count"] += int(child_result.get("inserted_count") or 0)
+        result["duplicate_count"] += int(child_result.get("duplicate_count") or 0)
+    return result
 
 
 def parse_review_file(filename: str, data: bytes) -> list[dict[str, Any]]:

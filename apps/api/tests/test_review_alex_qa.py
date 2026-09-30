@@ -431,11 +431,38 @@ def test_rufus_workbook_exposes_coverage_and_shows_zero_counts(tmp_path):
     import openpyxl
     workbook = openpyxl.load_workbook(path, data_only=True)
     cross = workbook["Rufus_Alex交叉验证"]
-    assert "原始材料 1 条｜拆分主题 1 个" in cross["A3"].value
+    assert "原始材料 1 条｜问答拆分主题 1 个" in cross["A3"].value
+    assert "按引用评论归并后 1 条" in cross["A3"].value
     assert "证据覆盖率 0.0%" in cross["A3"].value
     summary = workbook["评论分析总结"]
     assert summary["A4"].value == "分类"
     assert summary["A6"].value == "改进建议（按卖点类型汇总）"
+
+
+def test_rufus_workbook_merges_insights_quoting_same_reviews(tmp_path):
+    """同一批评论被不同问答应答出两个近义母标签时，表1 只留一行（修复同簇评论被拆成多行）。"""
+    report = {
+        "Alex问答": [{"qa_id": "QA0001", "question": "会弯吗？", "answer": "x"}],
+        "Alex需求洞察": [
+            {"demand_type": "痛点", "demand_label": "抗弯曲", "representative_question": "会弯吗？", "review_evidence_ids": "E1、E2"},
+            {"demand_type": "痛点", "demand_label": "结构强度", "representative_question": "耐用吗？", "review_evidence_ids": "E2、E1"},
+        ],
+        "evidence": [
+            {"stable_evidence_id": "E1", "canonical_zh": "抗弯曲", "fine_label_zh": "容易弯曲", "original_review": "bent easily"},
+            {"stable_evidence_id": "E2", "canonical_zh": "抗弯曲", "fine_label_zh": "太薄太短", "original_review": "too thin"},
+        ],
+        "aggregates": [],
+    }
+    path = tmp_path / "qa.xlsx"
+    _write_rufus_alex_workbook(path, report)
+    import openpyxl
+    workbook = openpyxl.load_workbook(path, data_only=False)
+    cross = workbook["Rufus_Alex交叉验证"]
+    rows = [row for row in cross.iter_rows(min_row=5, values_only=True) if str(row[0] or "") not in {"", "说明"}]
+    assert len(rows) == 1                     # 两条洞察 → 一行
+    assert rows[0][4] == "抗弯曲"              # 母标签取评论侧规范名
+    assert str(rows[0][6]) == "2"             # 评论提及数
+    assert "查看 2 条证据" in str(rows[0][9])  # 证据数与提及数同口径
 
 
 def test_refresh_alex_report_does_not_rewrite_main_report(tmp_path, monkeypatch):

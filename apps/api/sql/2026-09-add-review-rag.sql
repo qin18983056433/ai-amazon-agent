@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS review_documents (
     review_date         DATE         NULL,
     verified_purchase   BOOLEAN      NULL,
     raw_payload         JSONB        NULL,           -- 来源返回完整 JSON
+    market              VARCHAR(128) NULL,          -- 市场细分标识（可选）
     content_hash        VARCHAR(64)  NOT NULL,       -- sha256(title+body)，去重兜底键
     first_seen_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     last_seen_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
@@ -34,6 +35,7 @@ CREATE TABLE IF NOT EXISTS review_documents (
     is_deleted_source   BOOLEAN      NOT NULL DEFAULT FALSE,
     workspace_id        VARCHAR(64)  NULL            -- 多用户隔离（可选）
 );
+ALTER TABLE review_documents ADD COLUMN IF NOT EXISTS market VARCHAR(128) NULL;
 
 -- 去重：优先 source_name + source_review_id + asin（来源有评论 ID 时）
 CREATE UNIQUE INDEX IF NOT EXISTS uq_review_documents_source_key
@@ -44,6 +46,19 @@ CREATE INDEX IF NOT EXISTS idx_review_documents_asin        ON review_documents 
 CREATE INDEX IF NOT EXISTS idx_review_documents_parent_asin ON review_documents (parent_asin);
 CREATE INDEX IF NOT EXISTS idx_review_documents_date        ON review_documents (review_date);
 CREATE INDEX IF NOT EXISTS idx_review_documents_content_hash ON review_documents (content_hash);
+CREATE INDEX IF NOT EXISTS idx_review_documents_market ON review_documents (market);
+
+DROP VIEW IF EXISTS review_documents_dedup;
+CREATE VIEW review_documents_dedup AS
+SELECT DISTINCT ON (COALESCE(parent_asin, asin), content_hash)
+       id, source_review_id, source_name, parent_asin, asin,
+       review_title, review_body, review_rating, review_date,
+       verified_purchase, raw_payload, content_hash,
+       first_seen_at, last_seen_at, source_version,
+       is_deleted_source, workspace_id, market
+FROM review_documents
+ORDER BY COALESCE(parent_asin, asin), content_hash,
+         last_seen_at DESC, id DESC;
 
 -- ---------------------------------------------------------------------
 -- 2. review_chunks：检索片段。主策略 = 一条评论一个 chunk（review_id 唯一）。
@@ -56,7 +71,7 @@ CREATE TABLE IF NOT EXISTS review_chunks (
     chunk_no            INTEGER NOT NULL DEFAULT 1,
     text_original       TEXT    NOT NULL,            -- 原始片段文本
     text_normalized     TEXT    NOT NULL,            -- 用于检索的规范化文本
-    embedding           vector(1024) NULL,           -- qwen3-embedding 维度
+    embedding           vector(4096) NULL,           -- qwen3-embedding 维度
     embedding_model     VARCHAR(64)  NULL,
     embedding_dim       INTEGER      NULL,
     embedding_status    VARCHAR(16)  NOT NULL DEFAULT 'pending',  -- pending/ready/failed
@@ -89,9 +104,11 @@ CREATE TABLE IF NOT EXISTS asin_variants (
     attribute_source    VARCHAR(64) NULL,   -- MCP变体/MCP详情/标题补充/人工确认
     attribute_confidence VARCHAR(16) NULL,
     source_payload      JSONB       NULL,
+    dynamic_attributes  JSONB       NULL,
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (asin)
 );
+ALTER TABLE asin_variants ADD COLUMN IF NOT EXISTS dynamic_attributes JSONB NULL;
 
 -- ---------------------------------------------------------------------
 -- 4. review_fetch_batches：下载批次统计（缓存过期判断）
