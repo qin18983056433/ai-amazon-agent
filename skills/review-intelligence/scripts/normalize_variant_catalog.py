@@ -45,7 +45,13 @@ def _update_attribute_catalog(path: Path, category_key: str, rows: list[dict]) -
 
 
 def _merge_market_conditions(rows: list[dict], conditions_path: Path) -> None:
-    """Attach market target attributes for display without treating them as review evidence."""
+    """Attach the market JSON attributes to the matching ASIN row.
+
+    Market mode treats this file as the authority.  Do not rename fields (for
+    example ``长度（inch）`` to ``长度``) or infer values from review text;
+    those transformations used to create columns with empty values.  The
+    model/script may only map an observed value to an existing market field.
+    """
     if not conditions_path.is_file():
         return
     try:
@@ -57,21 +63,33 @@ def _merge_market_conditions(rows: list[dict], conditions_path: Path) -> None:
     for row in rows:
         asin = str(row.get("子ASIN") or row.get("ASIN") or "").upper()
         target = targets.get(asin) or {}
-        attrs = target.get("attributes") if isinstance(target, dict) else {}
+        if not isinstance(target, dict):
+            continue
+        # Current payloads wrap values in ``attributes``.  Accept direct
+        # attribute maps as well so older/alternate market artifacts still
+        # populate the report.
+        attrs = target.get("attributes")
+        if not isinstance(attrs, dict):
+            attrs = {
+                str(key): value for key, value in target.items()
+                if str(key) not in {"asin", "single_asin", "父ASIN", "子ASIN", "细分市场"}
+            }
         if not isinstance(attrs, dict):
             continue
-        current = normalize_filter_attributes(row.get("动态筛选属性"))
+        current = []
         keys = {(str(item.get("字段")), str(item.get("值"))) for item in current}
         for field, value in attrs.items():
-            if field in excluded or value in (None, ""):
+            if field in excluded or value in (None, "", [], {}):
                 continue
-            item = {"字段": str(field), "值": str(value), "来源": "市场调研条件", "置信度": "高"}
-            normalized = normalize_filter_attributes([item])
-            for candidate in normalized:
-                key = (str(candidate.get("字段")), str(candidate.get("值")))
-                if key not in keys:
-                    current.append(candidate)
-                    keys.add(key)
+            canonical_field = str(field).strip()
+            display_value = str(value).strip() if not isinstance(value, (dict, list)) else json.dumps(value, ensure_ascii=False)
+            if not canonical_field or not display_value:
+                continue
+            item = {"字段": canonical_field, "值": display_value, "来源": "市场调研字段", "置信度": "高"}
+            key = (canonical_field, display_value)
+            if key not in keys:
+                current.append(item)
+                keys.add(key)
         row["动态筛选属性"] = current
         row["市场目标属性来源"] = "市场调研条件"
 
@@ -150,14 +168,20 @@ def main() -> int:
     parser.add_argument("--category-key", default="", help="品类/市场键，仅用于复用属性字段定义")
     parser.add_argument("--attribute-catalog", default="", help="共享属性字段目录 JSON；只保存字段定义，不保存属性值")
     parser.add_argument("--conditions", default="", help="市场调研细分目标条件 JSON，仅用于展示目标属性")
+    parser.add_argument("--market-mode", action="store_true", help="市场调研模式：不读取评论型号、标题补充或模型属性架构")
     args = parser.parse_args()
     routing_path = Path(args.routing)
     routing = json.loads(routing_path.read_text(encoding="utf-8"))
     products = json.loads(Path(args.products).read_text(encoding="utf-8"))
     rows = routing.get("子体分类概览", [])
+    # 市场调研模式的属性目录来自市场调研，不允许被评论型号、标题或模型重写。
+    original_attributes = {
+        str(row.get("子ASIN") or row.get("ASIN") or "").upper(): list(row.get("动态筛选属性") or [])
+        for row in rows
+    }
     review_filled = 0
     inputs_dir = Path(args.inputs_dir) if args.inputs_dir else None
-    if inputs_dir and inputs_dir.is_dir():
+    if inputs_dir and inputs_dir.is_dir() and not args.market_mode:
         # 直连子体的概览行只记了归属数量，属性曾完全依赖商品标题；provider 的评论里
         # 本来就带着每条评论的型号串，这里用同一套抽取函数补成可筛选属性。
         for row in rows:
@@ -186,9 +210,25 @@ def main() -> int:
             row["属性置信度"] = "高"
             review_filled += 1
     normalized = normalize_variant_catalog(rows, products)
-    samples = facet_field_samples(normalized["子体分类概览"])
+    if args.market_mode:
+        # normalize_variant_catalog 仍负责生成标准型号键，但字段值恢复为
+        # 市场调研原始字段；这样标题和评论不会偷偷补充市场属性。
+        for row in normalized["子体分类概览"]:
+            key = str(row.get("子ASIN") or row.get("ASIN") or "").upper()
+            row["动态筛选属性"] = normalize_filter_attributes(original_attributes.get(key, []))
+            for attribute in row["动态筛选属性"]:
+                attribute["来源"] = "市场调研字段"
+                attribute["字段来源"] = "市场调研字段"
+            row["属性来源"] = "市场调研字段"
+            row["属性置信度"] = "高"
+    # Manual-ASIN mode must expose every distinct provider/title value from
+    # every ASIN to the model; a 12-value sample can hide a rare color/size.
+    samples = facet_field_samples(
+        normalized["子体分类概览"],
+        max_values=None if not args.market_mode else 12,
+    )
     schema_state = {"status": "deterministic_fallback", "model": args.model or "未调用", "source_fields": len(samples), "review_variant_filled": review_filled}
-    if args.endpoint and args.model and samples:
+    if args.endpoint and args.model and samples and not args.market_mode:
         try:
             mapping = _discover_schema(samples, list(product_titles(products).values()), args)
             apply_facet_schema(normalized["子体分类概览"], mapping)
@@ -198,9 +238,22 @@ def main() -> int:
             schema_state["reason"] = exc.__class__.__name__
     normalized["动态属性架构"] = schema_state
     if args.conditions:
+        if args.market_mode:
+            # 细分市场条件是唯一事实源；清除通用 MCP/标题属性后再回填。
+            for row in normalized["子体分类概览"]:
+                row["动态筛选属性"] = []
         _merge_market_conditions(normalized["子体分类概览"], Path(args.conditions))
-    if args.category_key and args.attribute_catalog:
-        _update_attribute_catalog(Path(args.attribute_catalog), args.category_key, normalized["子体分类概览"])
+        # ``normalize_variant_catalog`` builds ``可比属性定义`` before the
+        # market values are attached. Rebuild the derived catalog so the
+        # report does not show stale/empty fields from the pre-merge rows.
+        normalized = normalize_variant_catalog(normalized["子体分类概览"], products)
+        if args.market_mode:
+            for row in normalized["子体分类概览"]:
+                row["属性来源"] = "市场调研字段"
+                row["属性置信度"] = "高"
+    # Attribute definitions are task-scoped and model-normalized from the
+    # complete current payload. Do not persist a separate category catalog;
+    # market mode already uses its supplied conditions as the source of truth.
     routing.update(normalized)
     routing_path.write_text(json.dumps(routing, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0

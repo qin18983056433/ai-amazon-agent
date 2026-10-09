@@ -8,7 +8,7 @@ import { fetchMe } from '../api/auth'
 const options = reactive<ReviewJobOptions>({
   source_mode: 'mcp', marketplace: 'US', product_asin: '', competitor_asins: [], file_asins: [], analysis_mode: 'FULL', model_choice: 'local_qwen',
   time_window: '36m', start_date: null, end_date: null, include_missing_dates: true, max_reviews_per_asin: 500, variant_mode: 'separate_children',
-fetch_product_detail: false, auto_competitors: 0, fetch_keyword_overview: false, fetch_keyword_detail: false, fetch_sales_trend: false, sales_trend_months: 12, keyword_enrichment_limit: 20,
+fetch_product_detail: true, auto_competitors: 0, fetch_keyword_overview: false, fetch_keyword_detail: false, fetch_sales_trend: false, sales_trend_months: 12, keyword_enrichment_limit: 20,
   max_batch_tokens: 50000, max_reviews_per_batch: 50, concurrency: 4, timeout_seconds: 300, max_attempts: 2,
   mcp_requests_per_minute: 40,
   cache_mode: 'prefer', cache_ttl_hours: 720, checkpoint_pages: 5, dynamic_scheduling: true, execution_owner: 'hermes', hermes_rescue: true,
@@ -62,6 +62,12 @@ const marketAsins = ref<string[]>([])
 const lastMarketImportedAsins = ref<string[]>([])
 const marketImportMessage = ref('')
 const activeMarketJob = computed(() => marketJobs.value.find(item => String(item.job_id || item.id) === String(options.market_job_id || '')))
+const targetAsinCount = computed(() => {
+  const backendCount = Number((job.value?.metrics as any)?.total_asin_count || 0)
+  if (backendCount > 0) return backendCount
+  if (options.market_analysis_mode === 'market' && marketAsins.value.length > 0) return marketAsins.value.length
+  return 1 + (options.competitor_asins || []).length
+})
 
 async function loadMarketJobs() {
   try {
@@ -155,7 +161,6 @@ let JOB_STORAGE_KEY = ''
 const needsFiles = computed(() => options.source_mode !== 'mcp')
 const canStart = computed(() => !busy.value)
 const estimatedMcpRequests = computed(() => Math.ceil(options.max_reviews_per_asin / 10) * (1 + normalizeAsins(competitorText.value).length))
-const enrichmentCount = computed(() => [options.fetch_product_detail, options.fetch_keyword_overview, options.fetch_keyword_detail, options.fetch_sales_trend].filter(Boolean).length)
 const hermesStageReviews = computed(() => Array.isArray(job.value?.metrics?.hermes_stage_reviews) ? job.value!.metrics.hermes_stage_reviews.slice(-6) : [])
 const hermesStageLabels: Record<string, string> = {
   data_acquisition: '数据获取', cleaning_and_planning: '清洗与规划', model_analysis: '模型分析',
@@ -172,6 +177,33 @@ const modelLoadAdvice = computed(() => {
   if (options.max_reviews_per_batch <= 15 && options.concurrency <= 1) return '稳定模式：当前 Qwen 27B 推荐 15 条/批、1 并发；系统提供 32K 输出预算，截断时自动升至 48K。'
   return '均衡模式：建议观察首次任务的超时和重试情况。'
 })
+const overviewGroups = computed(() => {
+  const summary = job.value?.summary as any
+  if (!summary) return []
+  const source = (key: string) => Array.isArray(summary[key]) ? summary[key] : []
+  const profile = source('consumer_profile')
+  const profileGroup = (key: string, title: string, icon: string) => ({ key, title, icon, tone: 'persona', items: profile.filter((item: any) => String(item?.dimension || item?.画像维度 || '').includes(key)) })
+  const groups = [
+    ...(profile.length ? [profileGroup('人物特征', '人物特征', '♙'), profileGroup('时刻', '使用时刻', '◷'), profileGroup('地点', '使用地点', '⌖'), profileGroup('行为', '行为', '↗')] : [
+      { key: 'persona', title: '消费者画像', icon: '♙', tone: 'persona', items: source('top_personas') },
+      { key: 'scene', title: '使用场景', icon: '⌖', tone: 'scene', items: source('top_scenes') },
+    ]),
+    { key: 'unmet', title: '未满足的需求', icon: '↗', tone: 'unmet', items: source('top_unmet') },
+    { key: 'selling', title: '好评', icon: '＋', tone: 'selling', items: source('top_selling') },
+    { key: 'pain', title: '差评', icon: '−', tone: 'pain', items: source('top_pains') },
+    { key: 'difference', title: '购买动机', icon: '▣', tone: 'difference', items: source('purchase_motives').length ? source('purchase_motives') : source('core_differences') },
+  ]
+  // 购买动机必须有真实来源（问答/评论需求洞察或有效对比数据）；
+  // 没有数据时不渲染空板块，避免把比较结果误当成购买动机。
+  return groups.filter(group => group.key !== 'difference' || group.items.length > 0)
+})
+const overviewPercent = (item: any) => `${(Number(item?.rate || 0) * 100).toFixed(2)}%`
+const overviewReason = (item: any) => {
+  const fine = Array.isArray(item?.fine_labels)
+    ? item.fine_labels.filter((entry: any) => entry?.name).map((entry: any) => `${entry.name}（${entry.count || 0}次）`).join('、')
+    : ''
+  return String(item?.overall_reason || item?.reason || item?.summary || item?.description || (fine ? `涉及细标签：${fine}` : ''))
+}
 
 function onFiles(event: Event) {
   files.value = Array.from((event.target as HTMLInputElement).files || [])
@@ -262,6 +294,10 @@ async function start() {
   if (!options.market_segment || !imported.size || selectedAsins.length !== imported.size || selectedAsins.some(asin => !imported.has(asin))) {
     options.market_analysis_mode = 'manual'
   }
+  // 商品详情是人工 ASIN 模式的固定步骤；市场调研模式直接使用市场属性，
+  // 不额外调用西柚详情或模型补充。
+  // 页面配置固定为开启；后端会在市场模式下跳过西柚详情调用。
+  options.fetch_product_detail = true
   options.file_asins = [options.product_asin, ...options.competitor_asins].slice(0, files.value.length)
   try {
     job.value = await createReviewJob({ ...options }, files.value)
@@ -440,7 +476,7 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       <p v-if="options.source_mode !== 'xlsx'" class="quota-note">按每页10条估算，本次最多约 {{ estimatedMcpRequests }} 次评论 MCP 请求；空页、初始化和限流重试可能额外消耗额度。</p>
       <div class="auto-variant-note"><b>子 ASIN 已固定展开</b><small>系统会通过西柚读取父体与子体关系，再按子 ASIN 归属评论，运营可继续按型号、尺寸、颜色和包装数量筛选。</small></div>
       <div class="enrichment-entry">
-        <div><b>西柚数据补充</b><small>{{ enrichmentCount ? `已选择 ${enrichmentCount} 项` : '默认不调用；按需开启商品、关键词或销量补充' }}</small></div>
+        <div><b>西柚数据补充</b><small>{{ options.market_analysis_mode === 'market' ? '市场调研属性已导入，不额外补充商品详情' : '人工 ASIN 自动获取商品详情；其他补充项按需开启' }}</small></div>
         <button type="button" class="secondary-action" @click="enrichmentDrawer = true">配置西柚补充</button>
       </div>
 
@@ -451,7 +487,6 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
           <div class="enrichment-drawer">
             <div class="drawer-head"><b>西柚数据补充</b><button class="drawer-close" @click="enrichmentDrawer = false">×</button></div>
             <div class="enrichment-grid">
-              <label class="check"><input v-model="options.fetch_product_detail" type="checkbox" />补充商品详情</label>
               <label class="check"><input v-model="options.fetch_keyword_overview" type="checkbox" />补充关键词概览</label>
               <label class="check"><input v-model="options.fetch_keyword_detail" type="checkbox" />补充关键词详情与 ABA 趋势</label>
               <label class="check"><input v-model="options.fetch_sales_trend" type="checkbox" />补充销量与市场趋势</label>
@@ -506,9 +541,10 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       <div v-if="job.metrics?.source_rows" class="funnel">
         <span>原始 <b>{{ job.metrics.source_rows }}</b></span><i>→</i><span>有效 <b>{{ job.metrics.valid_reviews }}</b></span><i>→</i><span>时间范围内 <b>{{ job.metrics.in_time_window }}</b></span><i>→</i><span>去重后 <b>{{ job.metrics.deduplicated_reviews }}</b></span><i>→</i><span>已分析 <b>{{ job.processed }} / {{ job.metrics.selected_reviews }}</b></span>
       </div>
-      <small v-if="job.stage === 'fetching_mcp'" class="cache-note">正在抓取 {{ job.metrics?.fetch_asin || '当前 ASIN' }}：已获取 {{ job.metrics?.fetched_reviews || job.processed || 0 }} / {{ job.total || '未知总数' }} 条评论 · </small>
+      <small v-if="job.stage === 'fetching_mcp'" class="cache-note">当前 ASIN {{ job.metrics?.fetch_asin || '当前 ASIN' }}：已获取 {{ job.metrics?.fetched_reviews || job.processed || 0 }} / {{ job.metrics?.fetch_total ?? job.total ?? '未知总数' }} 条评论（仅表示当前 ASIN） · </small>
       <small v-else-if="job.metrics?.time_window" class="cache-note"><template v-if="job.metrics.time_window === 'all'">筛选范围：全部历史评论（截至 {{ job.metrics.time_end || '任务执行日' }}）</template><template v-else>筛选范围：{{ job.metrics.time_window }}<template v-if="job.metrics.time_start || job.metrics.time_end">（{{ job.metrics.time_start || '最早' }} 至 {{ job.metrics.time_end }}）</template></template> · 排除超期 {{ job.metrics.out_of_range_reviews || 0 }} 条 · 日期缺失 {{ job.metrics.missing_date_reviews || 0 }} 条</small>
-      <small v-else-if="job.total">模型已分析 {{ job.processed }} / {{ job.total }} 条评论 · </small><small>执行通道：{{ ['local_skill_worker', 'codex', 'codex_cli'].includes(job.executor || '') ? '本地 Skill Worker' : (job.executor === 'hermes' ? 'Hermes 智能体' : (job.executor || '等待分配')) }} · 任务编号：{{ job.job_id }}</small>
+      <small v-else-if="job.stage === 'planning'" class="cache-note">正在解析全部输入文件并规划批次（目标 ASIN {{ targetAsinCount || '统计中' }} 个）· 当前输入文件已准备 {{ job.processed }}/{{ job.total }} 条评论 · </small>
+      <small v-else-if="job.total">全任务模型分析进度：{{ job.processed }} / {{ job.total }} 条评论 · </small><small>执行通道：{{ ['local_skill_worker', 'codex', 'codex_cli'].includes(job.executor || '') ? '本地 Skill Worker' : (job.executor === 'hermes' ? 'Hermes 智能体' : (job.executor || '等待分配')) }} · 任务编号：{{ job.job_id }}</small>
       <small v-if="job.metrics?.cache_hit" class="cache-note"> · 已命中缓存，本次新增评论MCP请求 {{ job.metrics.new_mcp_requests || 0 }} 次</small>
       <div v-if="hermesStageReviews.length" class="hermes-stage-list">
         <b>Hermes 阶段监督</b>
@@ -527,15 +563,18 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       <div class="kpis">
         <article><small>原始评论</small><strong>{{ job.summary.kpis.raw_reviews }}</strong></article>
         <article><small>有效评论</small><strong>{{ job.summary.kpis.effective_reviews }}</strong></article>
-        <article><small>核心场景</small><strong>{{ job.summary.kpis.core_scenes }}</strong></article>
-        <article><small>高优痛点</small><strong>{{ job.summary.kpis.priority_pains }}</strong></article>
       </div>
-      <div class="chart-grid five-col">
-        <article class="chart"><h3>高频痛点 Top 5</h3><div v-for="item in job.summary.top_pains" :key="item.name" class="bar"><span>{{ item.name }}</span><i :style="{ width: barWidth(item.rate || 0) }"></i><b>{{ item.count }}</b></div><p v-if="!job.summary.top_pains.length">暂无足够数据</p></article>
-        <article class="chart"><h3>核心卖点 Top 5</h3><div v-for="item in job.summary.top_selling || []" :key="item.name" class="bar green"><span>{{ item.name }}</span><i :style="{ width: barWidth(item.rate || 0) }"></i><b>{{ item.count }}</b></div><p v-if="!(job.summary.top_selling || []).length">暂无足够数据</p></article>
-        <article class="chart"><h3>未满足需求 Top 5</h3><div v-for="item in job.summary.top_unmet || []" :key="item.name" class="bar orange"><span>{{ item.name }}</span><i :style="{ width: barWidth(item.rate || 0) }"></i><b>{{ item.count }}</b></div><p v-if="!(job.summary.top_unmet || []).length">暂无足够数据</p></article>
-        <article class="chart"><h3>核心场景 Top 5</h3><div v-for="item in job.summary.top_scenes" :key="item.name" class="bar teal"><span>{{ item.name }}</span><i :style="{ width: barWidth(item.rate || 0) }"></i><b>{{ item.count }}</b></div><p v-if="!job.summary.top_scenes.length">暂无足够数据</p></article>
-        <article class="chart"><h3>核心人群 Top 5</h3><div v-for="item in job.summary.top_personas || []" :key="item.name" class="bar purple"><span>{{ item.name }}</span><i :style="{ width: barWidth(item.rate || 0) }"></i><b>{{ item.count }}</b></div><p v-if="!(job.summary.top_personas || []).length">暂无足够数据</p></article>
+      <div class="result-overview-grid">
+        <article v-for="group in overviewGroups" :key="group.key" class="result-card" :class="`result-card-${group.tone}`">
+          <header><span class="result-icon">{{ group.icon }}</span><h3>{{ group.title }}</h3><span class="result-card-menu">⌘</span></header>
+          <div class="result-card-head"><span>描述</span><span>占比</span><span>原因</span></div>
+          <div v-for="(item, index) in group.items.slice(0, 5)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
+            <strong :title="item.name">{{ item.name }}</strong>
+            <div class="result-rate"><span>{{ overviewPercent(item) }}</span><i><em :style="{ width: barWidth(item.rate || 0) }"></em></i></div>
+            <p :title="overviewReason(item)">{{ overviewReason(item) }}</p>
+          </div>
+          <div v-if="!group.items.length" class="result-empty">暂无可用数据</div>
+        </article>
       </div>
       <div class="downloads"><button v-for="(path, kind) in job.downloads" :key="kind" type="button" @click="download(path)">{{ downloadLabels[kind] || kind }}</button></div>
     </section>
@@ -610,6 +649,14 @@ input:focus,select:focus{outline:none;border-color:#8b5cf6;box-shadow:0 0 0 3px 
 .chart{transition:border-color .2s;}
 .chart:hover{border-color:rgba(139,92,246,.3);}
 .bar i{transition:width .6s ease;border-radius:99px;}
+.result-overview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:18px}
+.result-card{min-width:0;border:1px solid rgba(148,163,184,.16);border-radius:14px;background:rgba(2,6,23,.28);overflow:hidden}
+.result-card header{display:flex;align-items:center;gap:9px;padding:15px 16px;border-bottom:1px solid rgba(148,163,184,.13)}
+.result-card header h3{margin:0;font-size:15px;color:#f8fafc}.result-icon{display:grid;place-items:center;width:22px;height:22px;color:#93c5fd;font-size:18px}.result-card-menu{margin-left:auto;color:#64748b;font-size:15px}
+.result-card-head,.result-row{display:grid;grid-template-columns:minmax(120px,1fr) 94px minmax(180px,1.8fr);gap:12px;align-items:start}
+.result-card-head{padding:10px 16px;color:#cbd5e1;font-size:12px;font-weight:700}.result-row{padding:10px 16px;border-top:1px solid rgba(148,163,184,.1);font-size:12px}.result-row strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e2e8f0;font-weight:600}.result-row p{margin:0;white-space:normal;overflow-wrap:anywhere;word-break:break-word;color:#cbd5e1;line-height:1.65;min-width:0}.result-rate{display:flex;align-items:center;gap:6px;color:#cbd5e1}.result-rate>span{width:46px;text-align:right}.result-rate i{display:block;height:7px;flex:1;background:rgba(96,165,250,.18);border-radius:99px;overflow:hidden}.result-rate em{display:block;height:100%;background:#60a5fa;border-radius:99px}.result-card-selling .result-icon{color:#34d399}.result-card-selling .result-rate em{background:#22c55e}.result-card-pain .result-icon{color:#fb7185}.result-card-pain .result-rate em{background:#fb7185}.result-card-unmet .result-icon{color:#fbbf24}.result-card-unmet .result-rate em{background:#f59e0b}.result-card-difference .result-icon{color:#c4b5fd}.result-card-difference .result-rate em{background:#8b5cf6}
+@media(max-width:860px){.result-overview-grid{grid-template-columns:1fr}.result-card-head,.result-row{grid-template-columns:minmax(110px,1fr) 86px minmax(130px,1.4fr)}}
+@media(max-width:560px){.result-card-head{display:none}.result-row{grid-template-columns:1fr 86px;gap:8px}.result-row p{grid-column:1/-1;padding-left:2px}.result-rate{justify-content:flex-end}}
 .downloads button{transition:transform .15s,background .2s;}
 .downloads button:hover{transform:translateY(-1px);}
 .drop-zone{transition:border-color .2s,background .2s;}

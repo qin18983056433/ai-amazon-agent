@@ -82,6 +82,12 @@ const rawReviewByEvidenceId = new Map((data.原始评论 || []).map(row => [Stri
 const variantForEvidence = row => String(row?.variant_label || row?.variant || row?.型号 || row?.变体 || rawReviewByEvidenceId.get(evidenceId(row))?.variant_label || "");
 const comparisonRows = data.comparison || [];
 const variantCatalog = data.子体分类概览 || [];
+const marketScope = Boolean(data?.细分目标条件?.enabled);
+const marketTargetAsins = new Set([
+  ...(Array.isArray(data?.产品成员ASIN) ? data.产品成员ASIN : []),
+  ...(Array.isArray(data?.竞品ASIN) ? data.竞品ASIN : []),
+  ...(Array.isArray(data?.细分目标条件?.covered_asins) ? data.细分目标条件.covered_asins : []),
+].map(value => String(value || "").trim().toUpperCase()).filter(Boolean));
 const normalizeFacetValue = value => {
   let text=String(value||"").trim().replace(/\s+/g," ");
   text=text
@@ -98,7 +104,9 @@ const canonicalFacet = (rawField,rawValue) => {
   const numberedSize=field.match(/^尺寸(?:\([^)]*\))?(\d+)$/i);
   // 编号尺寸只用于兼容供应商字段；真正的长度、直径、宽度等语义
   // 仍由各自的规范字段承载，不能把多个值拼到同一单元格。
-  if(numberedSize) return {字段:/(?:ml|毫升|\d\s*l|升)\b/i.test(String(rawValue))?"容量":`尺寸${numberedSize[1]}`,值:value};
+  // Numeric suffixes are legacy provider artefacts (尺寸1/尺寸2), not
+  // separate business attributes. Keep one semantic 尺寸 field per ASIN.
+  if(numberedSize) return {字段:/(?:ml|毫升|\d\s*l|升)\b/i.test(String(rawValue))?"容量":"尺寸",值:value};
   const aliases=[
     [/colour|color|颜色/,"颜色"],[/shape|形状/,"形状"],[/style|款式/,"款式"],[/pattern|图案/,"图案"],
     [/length|长度/,"长度"],[/width|宽度/,"宽度"],[/height|高度/,"高度"],[/diameter|直径/,"直径"],
@@ -133,7 +141,25 @@ const normalizeVariantAttributes = attributes => {
   }
   return result;
 };
+const marketVariantAttributes = row => {
+  const source = row?.市场调研变体属性;
+  if (!source || typeof source !== "object") return [];
+  const ignored = new Set(["asin", "细分市场", "品牌", "窗口销售额(USD)", "is_product", "single_asin", "父ASIN", "子ASIN"]);
+  return Object.entries(source)
+    .filter(([field, value]) => !ignored.has(String(field)) && value !== null && value !== undefined && String(value).trim() !== "")
+    .map(([字段, 值]) => ({字段, 值: String(值), 来源: "市场调研字段", 置信度: "高"}));
+};
 const inferVariantAttributes = row => {
+  // 市场细分模式的市场 JSON 是唯一事实源；不能让模型字段、评论型号
+  // 或商品标题覆盖它。市场值先转换为报表规范字段，再进入统一去重。
+  const marketAttrs = marketVariantAttributes(row);
+  if (marketAttrs.length) return normalizeVariantAttributes(marketAttrs);
+  // Older market tasks did not copy the per-ASIN market object onto the row,
+  // but retained the structured provider attributes separately.  Use that
+  // compatibility field instead of the polluted model-derived display field.
+  if (data?.细分目标条件?.enabled && Array.isArray(row?.原始动态筛选属性) && row.原始动态筛选属性.length) {
+    return normalizeVariantAttributes(row.原始动态筛选属性);
+  }
   const attrs = Array.isArray(row?.动态筛选属性) ? [...row.动态筛选属性] : [];
   const seen = new Set(attrs.map(item=>`${String(item?.字段||"")}\u0000${String(item?.值||"")}`));
   // Cross-category rule: MCP fields are authoritative. The only fallback is
@@ -153,7 +179,20 @@ const inferVariantAttributes = row => {
   }
   return normalizeVariantAttributes(attrs);
 };
-const variantOverview = variantCatalog.filter(x=>x.子ASIN && x.子ASIN!=="未归属").map(row=>({...row,动态筛选属性:inferVariantAttributes(row)}));
+const variantOverviewMap = new Map();
+for (const sourceRow of variantCatalog.filter(x=>x.子ASIN && x.子ASIN!=="未归属" && (!marketScope || marketTargetAsins.has(String(x.子ASIN).toUpperCase())))) {
+  const row = {...sourceRow,动态筛选属性:inferVariantAttributes(sourceRow)};
+  const key = `${String(row.父体ASIN || "").toUpperCase()}|${String(row.子ASIN || "").toUpperCase()}`;
+  const previous = variantOverviewMap.get(key);
+  if (!previous) {
+    variantOverviewMap.set(key, row);
+    continue;
+  }
+  // 同一父子 ASIN 可能因多条评论重复出现；属性只保留一行，评论数取较大值。
+  previous.归属评论数 = Math.max(Number(previous.归属评论数 || 0), Number(row.归属评论数 || 0));
+  if ((!previous.动态筛选属性 || !previous.动态筛选属性.length) && row.动态筛选属性?.length) previous.动态筛选属性 = row.动态筛选属性;
+}
+const variantOverview = [...variantOverviewMap.values()];
 const dimensionSummary = data.dimension_summary || [];
 const workbook = Workbook.create();
 let tableIndex = 0;
@@ -493,7 +532,14 @@ const inferredAttributeDefinitions = () => {
     for (const attribute of variant.动态筛选属性 || []) {
       if (!attribute?.字段 || !attribute?.值) continue;
       const item = fields.get(String(attribute.字段)) || {字段:String(attribute.字段),可选值:new Set(),父体:new Set(),覆盖子体数:0,来源:attribute.来源||""};
-      item.可选值.add(String(attribute.值)); item.父体.add(String(variant.父体ASIN||"")); item.覆盖子体数 += 1;
+      // MCP 返回的可选值集合是字段定义的一部分。不能只统计当前
+      // 子体的单个值，否则首轮只识别到一个子体时，尺寸字段会被
+      // 误判为“只有一个值”并从报表列中丢掉。
+      item.可选值.add(String(attribute.值));
+      for (const option of (Array.isArray(attribute.可选值) ? attribute.可选值 : [])) {
+        if (option !== undefined && option !== null && String(option).trim()) item.可选值.add(String(option));
+      }
+      item.父体.add(String(variant.父体ASIN||"")); item.覆盖子体数 += 1;
       if (attribute.来源 === "MCP变体字段") item.来源 = "MCP变体字段";
       fields.set(item.字段,item);
     }
@@ -505,7 +551,12 @@ const inferredAttributeDefinitions = () => {
 };
 const naturalFacetSort = (left,right) => String(left).localeCompare(String(right),"zh-CN",{numeric:true,sensitivity:"base"});
 const attributeDefinitions = inferredAttributeDefinitions()
-  .filter(x=>x.用于筛选 && Array.isArray(x.可选值) && x.可选值.length>1)
+  // 有 MCP 字段定义时，即使当前任务只有一个子体成功归属，也保留该
+  // 动态字段，避免尺寸/颜色/包装等字段在首跑时静默消失。
+  // 字段是否展示不能由“是否有多个可选值”决定。
+  // 单一值字段（例如某个细分市场内所有 ASIN 都是同一款式）仍需保留，
+  // 否则字段目录会在首轮或小样本任务中再次丢失。
+  .filter(x=>Array.isArray(x.可选值) && x.可选值.length>0)
   .map(item=>({...item,可选值:[...new Set(item.可选值.map(normalizeFacetValue))].sort(naturalFacetSort)}))
   .sort((a,b)=>Number(b.覆盖率||0)-Number(a.覆盖率||0) || Number(b.覆盖父体数||0)-Number(a.覆盖父体数||0) || Number(b.可选值?.length||0)-Number(a.可选值?.length||0) || String(a.字段).localeCompare(String(b.字段)))
   // 保留所有由实际数据发现的动态属性；不能截断为前 5 个，否则颜色、包装数量等
@@ -820,6 +871,30 @@ const sceneRows = aggregates.filter(x=>x.type==="scenario");
 const painRows = aggregateOverviewByLabel(aggregates.filter(x=>x.type==="pain_point"), analyzedCount);
 const dashboardScenes = aggregateOverviewByLabel(sceneRows, analyzedCount);
 const dashboardDiffs = comparisonRows.filter(x=>x.comparison_eligible===true).sort((a,b)=>(b.comparison_score||0)-(a.comparison_score||0));
+// 可选业务子报表：只有分析引擎明确产出结构化数据时才创建，避免用
+// 五维/15维标签臆造消费者画像或购买动机。
+const consumerProfileRows = Array.isArray(data.consumer_profile)
+  ? data.consumer_profile.map(item => [
+      item.dimension || item.画像维度 || "", item.name || item.描述 || item.label || "",
+      Number(item.count || item.提及次数 || 0), Number(item.rate || item.占比 || 0),
+      item.dimension_15 || item.十五维标签 || item["15维标签"] || "",
+      item.fine_labels || item.细标签 || "", item.reason || item.原因 || "", item.asins || item.涉及ASIN || "",
+      (item.evidence_ids || item.证据编号 || []).toString(),
+    ]).filter(row => row[1]) : [];
+if (consumerProfileRows.length) {
+  writeTable("消费者画像", ["画像维度","描述","提及次数","维度内占比","15维标签","细标签","原因","涉及ASIN","证据编号"], consumerProfileRows);
+}
+const purchaseMotiveRows = Array.isArray(data.purchase_motives)
+  ? data.purchase_motives.map(item => [
+      item.name || item.购买动机 || item.label || "", item.type || item.动机类型 || "",
+      Number(item.count || item.提及次数 || 0), Number(item.rate || item.占比 || 0),
+      item.dimension_15 || item.十五维标签 || item["15维标签"] || "", item.fine_labels || item.细标签 || "",
+      item.reason || item.原因 || "", item.related_labels || item.关联标签 || "",
+      item.asins || item.涉及ASIN || "", (item.evidence_ids || item.证据编号 || []).toString(),
+    ]).filter(row => row[0]) : [];
+if (purchaseMotiveRows.length) {
+  writeTable("购买动机", ["购买动机","动机类型","提及次数","板块内占比","15维标签","细标签","原因","关联标签","涉及ASIN","证据编号"], purchaseMotiveRows);
+}
 if (variantComparisonRows.length) {
   const controlRows = attributeDefinitions.length
     ? attributeDefinitions.map(item=>[item.字段,"全部"])

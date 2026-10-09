@@ -1559,7 +1559,11 @@ async def create_job(options: ReviewJobOptions, files: list[UploadFile], owner_i
         raise ValueError("后端尚未配置DEEPSEEK_API_KEY")
     if options.model_choice == "gpt_5_6_sol" and not get_settings().ephone_api_key:
         raise ValueError("后端尚未配置EPHONE_API_KEY")
-    needs_xydc = options.fetch_product_detail or options.fetch_keyword_overview or options.fetch_keyword_detail or options.fetch_sales_trend or options.variant_mode == "separate_children"
+    # Market-import jobs keep the market JSON as the authoritative attribute
+    # source, but still need Xiyou relation/detail calls to discover parent /
+    # child membership and fill missing structural metadata.
+    market_mode = options.market_analysis_mode in {"market", "mixed"}
+    needs_xydc = market_mode or options.fetch_product_detail or options.fetch_keyword_overview or options.fetch_keyword_detail or options.fetch_sales_trend or options.variant_mode == "separate_children"
     if needs_xydc and not get_settings().xydc_mcp_url:
         raise ValueError("后端尚未配置XYDC_MCP_URL")
 
@@ -2391,6 +2395,12 @@ def _batch_execution_summary(run_dir: Path) -> dict[str, int]:
         bucket = status if status in counts else "pending"
         counts[bucket] += 1
         reviews[bucket] += size
+    profile_rows = payload.get("consumer_profile") or payload.get("消费者画像")
+    if not isinstance(profile_rows, list):
+        profile_rows = [{**item(row), "dimension": row.get("profile_dimension") or row.get("画像维度") or row.get("dimension"), "dimension_15": row.get("dimension_15") or row.get("十五维标签") or row.get("15维标签"), "evidence_ids": row.get("evidence_review_keys") or []} for row in aggregates if row.get("profile_dimension") or row.get("画像维度")]
+    motive_rows = payload.get("purchase_motives") or payload.get("购买动机")
+    if not isinstance(motive_rows, list):
+        motive_rows = [{**item(row), "dimension_15": row.get("dimension_15") or row.get("十五维标签") or row.get("15维标签"), "evidence_ids": row.get("evidence_review_keys") or []} for row in aggregates if row.get("purchase_motive") or row.get("购买动机")]
     return {
         "total_batches": len(sizes), "completed_batches": counts["completed"],
         "failed_batches": counts["failed"], "pending_batches": counts["pending"],
@@ -2714,10 +2724,21 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
         current = grouped.setdefault(key, {
             "type": item_type, "canonical_en": canonical_en,
             "canonical_zh": canonical_zh, "mention_count": 0, "zh_votes": {},
-            "asins": set(),
+            "asins": set(), "reasons": [], "fine_labels": {},
         })
         mentions = int(row.get("mention_count") or 0)
         current["mention_count"] += mentions
+        for fine in (row.get("fine_labels") or row.get("细标签") or []):
+            if isinstance(fine, dict):
+                fine_name = str(fine.get("fine_label_zh") or fine.get("label") or fine.get("名称") or "").strip()
+                fine_count = int(fine.get("mention_count") or fine.get("count") or 1)
+            else:
+                fine_name, fine_count = str(fine).strip(), 1
+            if fine_name:
+                current["fine_labels"][fine_name] = current["fine_labels"].get(fine_name, 0) + fine_count
+        reason = row.get("overall_reason") or row.get("reason") or row.get("evidence_summary") or row.get("summary") or row.get("description")
+        if reason and str(reason).strip() not in current["reasons"]:
+            current["reasons"].append(str(reason).strip())
         asin = str(row.get("asin") or row.get("leaf_asin") or "").strip().upper()
         if asin:
             current["asins"].add(asin)
@@ -2728,6 +2749,12 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
             row["canonical_zh"] = sorted(row["zh_votes"], key=lambda name: (-row["zh_votes"][name], name))[0]
         del row["zh_votes"]
         row["asin_coverage"] = len(row["asins"])
+        row["overall_reason"] = "；".join(row["reasons"][:3])
+        row["fine_labels"] = [
+            {"name": name, "count": count}
+            for name, count in sorted(row["fine_labels"].items(), key=lambda pair: (-pair[1], pair[0]))[:5]
+        ]
+        del row["reasons"]
         del row["asins"]
         row["mention_rate"] = row["mention_count"] / effective if effective else 0
     # 分类型按业务规则排序
@@ -2749,14 +2776,44 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
     )
     personas = sorted(
         (x for x in grouped.values() if x.get("type") == "persona"),
-        key=lambda x: (-(x.get("asin_coverage") or 0), -(x.get("mention_count") or 0), x.get("canonical_zh",""))
+        # 结果一览统一按所属板块提及占比降序；覆盖 ASIN 数只作为同
+        # 频次时的次级排序，避免低占比人群排在高占比人群前面。
+        key=lambda x: (-(x.get("mention_count") or 0), -(x.get("asin_coverage") or 0), x.get("canonical_zh",""))
     )
     comparisons = sorted(
         (x for x in payload.get("comparison", []) if x.get("comparison_eligible") is True),
         key=lambda x: (float(x.get("comparison_score") or 0), abs(float(x.get("difference") or 0))),
         reverse=True,
     )
-    item = lambda x: {"name": x.get("canonical_zh") or x.get("canonical_en") or "未命名", "count": x.get("mention_count", 0), "rate": x.get("mention_rate", 0)}
+    # 结果一览的百分比按“所属板块内部”计算，而不是除以全部有效评论。
+    # 例如差评中的某标签占全部差评标签提及次数的比例。
+    for bucket in (pains, selling, unmet, scenes, personas):
+        bucket_total = sum(int(row.get("mention_count") or 0) for row in bucket)
+        for row in bucket:
+            row["category_rate"] = (
+                (int(row.get("mention_count") or 0) / bucket_total) if bucket_total else 0
+            )
+    def item(x: dict[str, Any]) -> dict[str, Any]:
+        # Keep an actionable explanation with each card.  The previous
+        # summary dropped these fields, forcing the frontend to show the same
+        # generic sentence for every row.
+        fine_text = "、".join(
+            f"{entry.get('name')}（{entry.get('count', 0)}次）"
+            for entry in (x.get("fine_labels") or [])
+            if entry.get("name")
+        )
+        reason = (
+            x.get("overall_reason") or x.get("reason") or x.get("evidence_summary")
+            or x.get("summary") or x.get("description") or (f"涉及细标签：{fine_text}" if fine_text else "")
+        )
+        return {
+            "name": x.get("canonical_zh") or x.get("canonical_en") or "未命名",
+            "count": x.get("mention_count", 0),
+            "rate": x.get("category_rate", x.get("mention_rate", 0)),
+            "reason": str(reason).strip(),
+            "type": x.get("type") or "",
+            "fine_labels": x.get("fine_labels") or [],
+        }
     return {
         "kpis": {"raw_reviews": len(raw), "effective_reviews": effective, "core_scenes": len(scenes), "priority_pains": len([x for x in pains if (x.get("mention_rate") or 0) >= 0.05])},
         "top_pains": [item(x) for x in pains[:5]],
@@ -2764,6 +2821,10 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
         "top_unmet": [item(x) for x in unmet[:5]],
         "top_scenes": [item(x) for x in scenes[:5]],
         "top_personas": [item(x) for x in personas[:5]],
+        # 新增报表数据源：仅透传分析引擎明确产出的结构化结果，不从
+        # 现有五维/15维标签臆造消费者画像或购买动机。
+        "consumer_profile": profile_rows,
+        "purchase_motives": motive_rows,
         "core_differences": [{
             "name": x.get("canonical_zh") or x.get("canonical_en") or "未命名",
             "type_zh": x.get("type_zh") or "",
@@ -3011,10 +3072,16 @@ def _route_variant_review_inputs(
     python: str,
     parent_asins: list[str],
     saved_files: list[str],
+    *,
+    include_parent_shared: bool = False,
 ) -> list[str]:
     """Turn parent review files into mutually exclusive child-ASIN inputs."""
     directory = _job_dir(job_id)
-    relation_path = directory / "enrichment" / "ASIN关系.json"
+    relation_path = directory / "enrichment" / "ASIN关系-分析归属.json"
+    if not relation_path.is_file():
+        relation_path = directory / "enrichment" / "ASIN关系-分析归属.json"
+        if not relation_path.is_file():
+            relation_path = directory / "enrichment" / "ASIN关系.json"
     product_path = directory / "enrichment" / "商品数据.json"
     if not relation_path.is_file() or not product_path.is_file():
         raise RuntimeError("子体分别分析缺少ASIN关系或商品详情，无法可靠分配评论")
@@ -3044,6 +3111,16 @@ def _route_variant_review_inputs(
     _run(command)
     routed = json.loads(output.read_text(encoding="utf-8"))
     output_files = [str(Path(value)) for value in routed.get("输出文件", []) if Path(value).is_file()]
+    # The router also writes a parent-only CSV for rows that cannot be
+    # uniquely assigned to a child. In market-segment mode those rows are a
+    # shared/ambiguous pool and must not be fed back through the parent target
+    # condition, otherwise every unresolved row is counted as the parent ASIN
+    # (and the child ASIN analysis collapses into one ASIN). Keep only routed
+    # child files for the analysis input; the parent-only rows remain in the
+    # audit/original-review artifacts for traceability.
+    parent_input_names = {path.name.lower() for path in parent_inputs.values()}
+    if not include_parent_shared:
+        output_files = [value for value in output_files if Path(value).name.lower() not in parent_input_names]
     if not output_files:
         raise RuntimeError("父体评论中没有可唯一归属到子ASIN的评论；已保存归属审计数据")
     # 归属结果按子 ASIN 再记一份索引（父体那份保留、不改表结构）：下次按子 ASIN 查库即可命中，
@@ -3195,6 +3272,9 @@ def _normalize_variant_catalog_artifact(
     conditions_path = directory / "enrichment" / "细分目标条件.json"
     if conditions_path.is_file():
         command += ["--conditions", str(conditions_path)]
+    if market_job and segment:
+        # 市场调研字段是目标属性的唯一来源；评论分析侧不得再用评论型号、标题或模型补充。
+        command += ["--market-mode"]
     if endpoint and model_id:
         command += [
             "--endpoint", endpoint, "--model", model_id, "--transport", transport,
@@ -3230,7 +3310,13 @@ def _write_segment_variant_conditions(job_id: str, options: ReviewJobOptions) ->
     for item in rows:
         asin = str(item.get("asin") or "").upper().strip()
         attributes = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
-        if len(asin) != 10 or not attributes:
+        # Keep every ASIN selected by the market segment even when its
+        # attribute object is temporarily empty.  Dropping these rows here
+        # made a 20-ASIN segment look like only the 6 ASINs with populated
+        # attributes were selected.  Empty attributes mean "no condition for
+        # this ASIN", not "remove the ASIN"; the report still records it and
+        # later enrichment may fill the values.
+        if len(asin) != 10:
             continue
         family = next((members for members in relation_groups.values() if asin in [str(value).upper() for value in members]), None)
         targets[asin] = {
@@ -3261,9 +3347,10 @@ def _fetch_xydc(job_id: str, options: ReviewJobOptions) -> dict[str, list[str]]:
         *(options.manual_asins or []),
     ]))
     members = {asin: [asin] for asin in parents}
-    if not (options.fetch_product_detail or options.fetch_keyword_overview or options.fetch_keyword_detail or options.fetch_sales_trend or options.variant_mode == "separate_children"):
+    market_mode = options.market_analysis_mode in {"market", "mixed"}
+    if not (market_mode or options.fetch_product_detail or options.fetch_keyword_overview or options.fetch_keyword_detail or options.fetch_sales_trend or options.variant_mode == "separate_children"):
         return members
-    _update(job_id, status="running", stage="fetching_xydc", progress=5, message="正在从西柚 MCP 获取商品、关键词和变体数据")
+    _update(job_id, status="running", stage="fetching_xydc", progress=5, message="正在从西柚 MCP 获取父子关系和补充商品数据")
     client = XydcMCP(
         settings.xydc_mcp_url, options.timeout_seconds, options.max_attempts,
         options.mcp_requests_per_minute,
@@ -3319,7 +3406,7 @@ def _fetch_xydc(job_id: str, options: ReviewJobOptions) -> dict[str, list[str]]:
     def _fetch_one_xydc(asin: str) -> dict[str, Any]:
         _raise_if_pause_requested(job_id)
         result: dict[str, Any] = {"asin": asin, "product": None, "keywords": None, "details": [], "errors": [], "hit": 0}
-        if options.fetch_product_detail or options.variant_mode == "separate_children" or (options.fetch_sales_trend and asin == options.product_asin):
+        if market_mode or options.fetch_product_detail or options.variant_mode == "separate_children" or (options.fetch_sales_trend and asin == options.product_asin):
             payload, hit = _xydc_cached_call(
                 options, "get_asin_info", {"asin": asin.upper()},
                 lambda asin=asin: client.call_asin_tool(tools, "get_asin_info", asin, options.marketplace),
@@ -3394,6 +3481,36 @@ def _fetch_xydc(job_id: str, options: ReviewJobOptions) -> dict[str, list[str]]:
         "resolved_asins": sum(len(value) for value in members.values()),
     })
     return members
+
+
+def _dedupe_asin_groups(
+    parent_asins: list[str], groups: dict[str, list[str]],
+) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Give every discovered child ASIN one deterministic parent owner.
+
+    A provider can return the same child under more than one input parent.
+    Prefer the child itself when it is an input target; otherwise keep the
+    first stable parent order.  The raw provider relation remains untouched;
+    the returned map is only the analysis ownership map.
+    """
+    ordered_parents = [str(item).upper() for item in parent_asins]
+    owners: dict[str, str] = {}
+    for parent in ordered_parents:
+        for child in groups.get(parent, []) or []:
+            child_token = str(child).upper()
+            if child_token == parent:
+                owners[child_token] = parent
+    for parent in ordered_parents:
+        for child in groups.get(parent, []) or []:
+            child_token = str(child).upper()
+            owners.setdefault(child_token, parent)
+    deduped: dict[str, list[str]] = {}
+    for parent in ordered_parents:
+        deduped[parent] = list(dict.fromkeys(
+            child for child in (str(item).upper() for item in groups.get(parent, []) or [])
+            if owners.get(child) == parent
+        )) or [parent]
+    return deduped, owners
 
 
 _SALES_TREND_TTL_HOURS = 30 * 24  # 月度销量数据 30 天不变，缓存 30 天；refresh 模式才强制重调
@@ -3631,6 +3748,11 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
     directory = _job_dir(job_id)
     try:
         settings = get_settings()
+        # Keep the mode flag local to the job runner.  The routing stage uses
+        # it to decide whether unresolved parent-shared reviews may remain in
+        # the market audit pool; relying on a helper-local variable here caused
+        # a NameError after Hermes completed the model stage.
+        market_mode = options.market_analysis_mode in {"market", "mixed"}
         skill = Path(settings.review_intelligence_skill_root).resolve() if settings.review_intelligence_skill_root else None
         if not skill or not (skill / "scripts" / "run_review_intelligence.py").is_file():
             raise RuntimeError("后端尚未配置有效的REVIEW_INTELLIGENCE_SKILL_ROOT")
@@ -3688,6 +3810,28 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                         asin_groups[asin] = [str(member).upper() for member in members if member]
         elif not can_resume:
             asin_groups = _fetch_xydc(job_id, options)
+        raw_asin_groups = {parent: list(members) for parent, members in asin_groups.items()}
+        asin_groups, asin_owners = _dedupe_asin_groups(parent_asins, asin_groups)
+        _write_json(directory / "enrichment" / "ASIN关系-分析归属.json", {
+            "mode": "separate_children",
+            "groups": asin_groups,
+            "owners": asin_owners,
+            "source": "canonicalized from 西柚 MCP",
+        })
+        duplicate_children = {
+            child: owner for child, owner in asin_owners.items()
+            if sum(child in [str(item).upper() for item in raw_asin_groups.get(parent, [])] for parent in parent_asins) > 1
+        }
+        if duplicate_children:
+            _update(
+                job_id,
+                metrics={
+                    **dict((get_job(job_id) or {}).get("metrics", {})),
+                    "duplicate_child_asins": duplicate_children,
+                    "duplicate_child_asin_count": len(duplicate_children),
+                },
+                message=f"已消解 {len(duplicate_children)} 个跨父体重复子 ASIN，保留唯一归属",
+            )
         requested_asins = list(dict.fromkeys(member for parent in parent_asins for member in asin_groups[parent]))
         client = None
         variant_fetch_strategies = {parent: "pending" for parent in parent_asins}
@@ -3998,6 +4142,7 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             if shared_parents:
                 saved_files = _route_variant_review_inputs(
                     job_id, skill, python, shared_parents, saved_files,
+                    include_parent_shared=market_mode,
                 )
             direct_groups = {
                 parent: asin_groups[parent] for parent in parent_asins
@@ -4332,6 +4477,22 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         variant_data_path = directory / "enrichment" / "子体归属数据.json"
         if options.variant_mode == "separate_children" and variant_data_path.is_file():
             variant_data = json.loads(variant_data_path.read_text(encoding="utf-8"))
+            # Enrich the finished report from the market-research ASIN map as
+            # a post-analysis step. This keeps variant facts independent from
+            # review text and guarantees every imported ASIN receives the
+            # authoritative market attributes in the final report.
+            market_conditions_path = enrichment_dir / "细分目标条件.json"
+            if options.market_analysis_mode in {"market", "mixed"} and market_conditions_path.is_file():
+                market_payload = json.loads(market_conditions_path.read_text(encoding="utf-8"))
+                market_targets = market_payload.get("targets") or {}
+                for row in variant_data.get("子体分类概览", []) or []:
+                    asin_key = str(row.get("子ASIN") or "").upper()
+                    target = market_targets.get(asin_key)
+                    if not isinstance(target, dict):
+                        continue
+                    attrs = target.get("attributes") if isinstance(target.get("attributes"), dict) else target
+                    row["市场调研变体属性"] = dict(attrs)
+                    row["变体属性来源"] = "市场调研"
             payload["子体分类概览"] = variant_data.get("子体分类概览", [])
             payload["评论子体归属"] = variant_data.get("评论子体归属", [])
             payload["共同型号覆盖"] = variant_data.get("共同型号覆盖", [])

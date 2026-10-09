@@ -27,6 +27,21 @@ _FIELD_ALIASES = {
     "flavor": "口味", "flavour": "口味", "scent": "香型",
 }
 
+_TITLE_FIELD_NAMES = {
+    "商品标题", "商品名称", "产品标题", "产品名称", "标题",
+    "product title", "product name", "title", "name",
+}
+
+
+def _is_product_title_field(value: Any) -> bool:
+    """完整商品标题只保留为原始证据，不作为变体筛选字段。"""
+    token = re.sub(r"\s+", " ", str(value or "").strip().lower())
+    return token in _TITLE_FIELD_NAMES
+
+
+def _without_product_title_fields(items: Iterable[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return [dict(item) for item in (items or []) if not _is_product_title_field(item.get("字段"))]
+
 
 @dataclass(frozen=True, slots=True)
 class VariantSpec:
@@ -98,6 +113,31 @@ _MEASURE_FAMILY = {
     "in": "尺寸", "inch": "尺寸", "cm": "尺寸", "mm": "尺寸", "ft": "尺寸", "m": "尺寸", "yd": "尺寸",
     "ml": "容量", "l": "容量", "oz": "重量", "lb": "重量", "kg": "重量", "g": "重量",
 }
+
+
+def _canonical_attribute_name(raw_field: Any, original_field: Any = "") -> str:
+    """Collapse generic provider/model aliases into one display field."""
+    candidate = str(original_field or raw_field or "").strip()
+    candidate = re.sub(r"(?:\s*[_-]?\s*\d+)$", "", candidate)
+    compact = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", candidate.lower()).strip()
+    tokens = set(compact.split())
+    if "numberofitems" in compact or tokens & {"quantity", "count", "pack", "packs", "包装数量", "数量"}:
+        return "包装数量"
+    if tokens & {"color", "colour", "颜色"}:
+        return "颜色"
+    if tokens & {"shape", "形状"}:
+        return "形状"
+    if tokens & {"size", "dimension", "dimensions", "尺寸", "规格"}:
+        return "尺寸"
+    if tokens & {"length", "长度"}:
+        return "长度"
+    if tokens & {"width", "宽度"}:
+        return "宽度"
+    if tokens & {"height", "高度"}:
+        return "高度"
+    if tokens & {"diameter", "直径"}:
+        return "直径"
+    return candidate or "属性"
 
 
 def _unit(value: str) -> str:
@@ -296,6 +336,7 @@ def normalize_filter_attributes(value: Any) -> list[dict[str, str]]:
         if not isinstance(raw, dict) or not raw.get("字段") or not raw.get("值"):
             continue
         raw_field, raw_value = str(raw["字段"]).strip(), str(raw["值"]).strip()
+        canonical_hint = raw.get("原始筛选字段") or raw.get("原始字段") or ""
         numbered = re.fullmatch(r"尺寸(?:\([^)]*\))?(\d+)", raw_field, re.I)
         match = _MEASURE_RE.fullmatch(raw_value.strip())
         display_value = _display_measure(*match.groups()) if match else raw_value
@@ -313,7 +354,9 @@ def normalize_filter_attributes(value: Any) -> list[dict[str, str]]:
             elif re.search(r"color|colour", option_base, re.I) and re.fullmatch(r"[A-Za-z]", raw_value) and any(len(str(item).strip()) > 1 for item in options):
                 continue
         else:
-            field = _canonical_field(raw_field, raw_value, measure_unit=match.group(2) if match else "")
+            field = _canonical_attribute_name(raw_field, canonical_hint)
+            if field == "属性":
+                field = _canonical_field(raw_field, raw_value, measure_unit=match.group(2) if match else "")
             # Generic provider pattern: a Size option group containing a
             # separator ``x`` and a single-letter option denotes a shape
             # component; a Color group with a registered multi-character color
@@ -325,6 +368,8 @@ def normalize_filter_attributes(value: Any) -> list[dict[str, str]]:
                 field, display_value = "形状", f"{raw_value.upper()}型"
             elif re.search(r"color|colour", base, re.I) and re.fullmatch(r"[A-Za-z]", raw_value) and any(len(str(item).strip()) > 1 for item in options):
                 continue
+        if field:
+            field = _canonical_attribute_name(field, canonical_hint or field)
         if not field or not display_value:
             continue
         key = (_norm(field), _norm(display_value))
@@ -335,8 +380,13 @@ def normalize_filter_attributes(value: Any) -> list[dict[str, str]]:
     return normalized
 
 
-def facet_field_samples(summary: list[dict[str, Any]], *, max_values: int = 12) -> list[dict[str, Any]]:
-    """Return compact task-level samples for one model schema-discovery call."""
+def facet_field_samples(summary: list[dict[str, Any]], *, max_values: int | None = 12) -> list[dict[str, Any]]:
+    """Collect task-level field/value evidence for model normalization.
+
+    ``None`` means all distinct values from all ASINs.  Callers that need a
+    bounded prompt can retain the default; the production manual-ASIN path uses
+    the complete set so a value present on only one child is not lost.
+    """
     fields: dict[str, dict[str, Any]] = {}
     for row in summary:
         for item in normalize_filter_attributes(row.get("动态筛选属性")):
@@ -344,7 +394,7 @@ def facet_field_samples(summary: list[dict[str, Any]], *, max_values: int = 12) 
             sample = fields.setdefault(field, {"source_field": field, "values": [], "variants": 0})
             sample["variants"] += 1
             value = str(item["值"])
-            if value not in sample["values"] and len(sample["values"]) < max_values:
+            if value not in sample["values"] and (max_values is None or len(sample["values"]) < max_values):
                 sample["values"].append(value)
     return sorted(fields.values(), key=lambda item: (-item["variants"], item["source_field"]))
 
@@ -594,13 +644,18 @@ def normalize_variant_catalog(summary: list[dict[str, Any]], product_payload: An
         row["商品标题"] = row.get("商品标题") or descriptor.get("title", "")
         row["识别规格"] = asdict(spec)
         if row.get("动态筛选属性"):
-            row["动态筛选属性"] = normalize_filter_attributes(row["动态筛选属性"])
+            row["动态筛选属性"] = _without_product_title_fields(normalize_filter_attributes(row["动态筛选属性"]))
         else:
-            row["动态筛选属性"] = dynamic_filter_attributes(spec.raw, source="MCP变体字段" if spec.attribute_pairs else "商品标题补充")
+            row["动态筛选属性"] = _without_product_title_fields(
+                dynamic_filter_attributes(spec.raw, source="MCP变体字段") if spec.attribute_pairs else []
+            )
         # 跨品类通用：从商品标题里提取所有能识别的属性，补充到动态筛选属性里，不写死字段
         if row.get("商品标题"):
             existing_fields = {item.get("字段") for item in row["动态筛选属性"] if item.get("字段")}
-            title_attributes = dynamic_filter_attributes(row["商品标题"], source="商品标题补充")
+            title_attributes = [
+                attr for attr in dynamic_filter_attributes(row["商品标题"], source="商品标题补充")
+                if not _is_product_title_field(attr.get("字段"))
+            ]
             for attr in title_attributes:
                 # 只补充现有属性里没有的字段，不覆盖 MCP 返回的高置信度属性
                 if attr.get("字段") and attr["字段"] not in existing_fields:
@@ -827,13 +882,13 @@ def route_parent_csvs(
             representative = assigned_variants.get(child, Counter()).most_common(1)
             mcp_spec = parse_variant_spec(representative[0][0]) if representative else VariantSpec()
             merged_spec = _merge_specs(mcp_spec, specs[child])
-            provider_attributes = dynamic_filter_attributes(mcp_spec.raw, source="MCP变体字段") if mcp_spec.raw else dynamic_filter_attributes(merged_spec.raw, source="商品标题补充")
-            manual = manual_attributes.get(child) or []
-            model = model_attributes.get(child) or []
+            provider_attributes = dynamic_filter_attributes(mcp_spec.raw, source="MCP变体字段") if mcp_spec.raw else []
+            manual = _without_product_title_fields(manual_attributes.get(child) or [])
+            model = _without_product_title_fields(model_attributes.get(child) or [])
             row = {
                 "父体ASIN": parent, "子ASIN": child, "商品标题": descriptors.get(child, {}).get("title", ""),
                 "识别规格": asdict(merged_spec), "归属评论数": len(routed_rows),
-                "动态筛选属性": provider_attributes,
+                "动态筛选属性": _without_product_title_fields(provider_attributes),
             }
             if manual:
                 # 人工确认层优先级最高：同名字段以人工值为准，其余供应商字段原样保留。
@@ -868,8 +923,8 @@ def route_parent_csvs(
                     "父体ASIN": parent, "子ASIN": child,
                     "商品标题": descriptors.get(child, {}).get("title", ""),
                     "识别规格": asdict(specs.get(child) or VariantSpec()), "归属评论数": 0,
-                    "动态筛选属性": [dict(item) for item in manual_attributes[child]],
-                    "人工确认字段": [dict(item) for item in manual_attributes[child]],
+                    "动态筛选属性": _without_product_title_fields(manual_attributes[child]),
+                    "人工确认字段": _without_product_title_fields(manual_attributes[child]),
                     "人工变体补充": True,
                 })
             elif child in model_attributes and not any(row.get("子ASIN") == child for row in summary):
@@ -877,8 +932,8 @@ def route_parent_csvs(
                     "父体ASIN": parent, "子ASIN": child,
                     "商品标题": descriptors.get(child, {}).get("title", ""),
                     "识别规格": asdict(specs.get(child) or VariantSpec()), "归属评论数": 0,
-                    "动态筛选属性": [dict(item) for item in model_attributes[child]],
-                    "模型判定字段": [dict(item) for item in model_attributes[child]],
+                    "动态筛选属性": _without_product_title_fields(model_attributes[child]),
+                    "模型判定字段": _without_product_title_fields(model_attributes[child]),
                     "筛选字段来源": "模型判定（大模型读供应商变体关系）",
                 })
         kept_rows = parent_only.get(parent, [])

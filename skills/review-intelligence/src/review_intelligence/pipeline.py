@@ -54,7 +54,11 @@ def prepare_run(
     input_meta: list[dict[str, Any]] = []
 
     for source_path, explicit_asin in sources:
-        asin = (explicit_asin or infer_asin(source_path) or "").upper()
+        # A routed child input is named mcp-{child_asin}.csv/rag-{child_asin}.csv.
+        # Its filename is the authoritative identity; an inherited parent ASIN
+        # passed by the API must not overwrite that child identity.
+        inferred_asin = infer_asin(source_path)
+        asin = (inferred_asin or explicit_asin or "").upper()
         if not asin:
             raise ValueError(f"ASIN missing and not inferable from filename: {source_path.name}")
         if source_path.suffix.lower() == ".xlsx":

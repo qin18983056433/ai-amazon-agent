@@ -1,10 +1,10 @@
 """细分市场目标变体条件（v1）。
 
-背景：市场调研把某个细分市场的 ASIN 名单交给评论分析，但一个 listing 的评论池是按父体
-共享的——同一个池子里混着该 listing 其它变体（12 寸 / 16 寸 / 24 寸 …）的评论。本模块
-用市场调研已经给出的「该 ASIN 自身的形状 / 尺寸」作为目标条件，对每条评论自带的型号串做
-二分判定：纳入 / 排除（判不准的一律排除并写明原因，不设人工确认环节）。不预设任何品类
-词表，也不解析细分市场的中文名称。
+背景：市场调研把某个细分市场的 ASIN 名单交给评论分析。市场模式先按这份 ASIN 清单做
+准入，再使用 JSON 中对应 ASIN 的动态属性；不再要求目标评论正文重复出现长度/形状型号。
+只有来源文件或评论行能明确指向目标 ASIN 时，才进入该 ASIN 的确定统计；无法确认具体子体
+的父体共享评论保留在审计数据中，但不强行归到某个子 ASIN。不预设任何品类词表，也不解析
+细分市场的中文名称。
 
 安全边界：
 - 只有任务显式传入条件文件时才启用；人工输入 ASIN 的任务不传文件，流程与统计完全不变。
@@ -238,10 +238,10 @@ def apply_variant_conditions(
     *,
     segment: str = "",
 ) -> tuple[list[ReviewRecord], dict[str, dict[str, Any]], dict[str, Any]]:
-    """按细分条件筛出可进入分析的评论。
+    """按市场目标 ASIN 清单筛出可进入分析的评论。
 
-    返回（可分析评论, {file:row 定位 -> 判定}, 汇总）。目标条件缺失的 ASIN 不做过滤，
-    避免条件文件不全时把整批评论静默丢掉。
+    返回（可分析评论, {file:row 定位 -> 判定}, 汇总）。目标 ASIN 的属性可以为空，
+    但不在目标清单的评论不会泄漏进当前细分市场分析。
     """
     eligible: list[ReviewRecord] = []
     decisions: dict[str, dict[str, Any]] = {}
@@ -256,11 +256,60 @@ def apply_variant_conditions(
         # being counted under one parent ASIN.
         review_asin = (review.asin or "").upper()
         parent_asin = (review.parent_asin or "").upper()
-        scope_asin = review_asin if review_asin in targets else (parent_asin or review_asin)
-        target = targets.get(scope_asin) or targets.get(review_asin)
-        if target is None or not target.usable():
+        # Routed child input files are authoritative when the CSV row still
+        # carries the shared parent ASIN. Prefer the target ASIN encoded in
+        # the source filename, then the row ASIN, then the parent fallback.
+        source_asin = ""
+        source_name = Path(str(review.source_file or "")).stem.upper()
+        match = re.search(r"(?:MCP|RAG)-([A-Z0-9]{10})", source_name)
+        if match:
+            source_asin = match.group(1)
+        candidates = (source_asin, review_asin, parent_asin)
+        scope_asin = next((item for item in candidates if item in targets), next((item for item in candidates if item), ""))
+        target = targets.get(scope_asin)
+        # Market-mode scope is an allow-list, not a hint.  A review whose
+        # source/row ASIN cannot be mapped to a target ASIN must never leak
+        # into the selected segment merely because its parent pool happened
+        # to contain it.  Keep the decision in the audit data so the raw
+        # review remains traceable, but exclude it from semantic analysis.
+        if target is None:
+            excluded += 1
             uncovered_asins.add(scope_asin)
-            eligible.append(review)
+            decisions[f"{review.source_file}:{review.source_row}"] = {
+                "status_code": "outside_market_targets",
+                "status_zh": "未纳入：不在当前细分市场目标 ASIN 清单",
+                "reason": "asin_not_in_market_targets",
+                "label": review.variant_label or "",
+                "scope_asin": scope_asin,
+            }
+            continue
+        explicit_target = source_asin in targets or review_asin in targets
+        # A row that only inherits a target parent from ``parent_asin`` is a
+        # shared/ambiguous pool row, not proof that the review belongs to the
+        # parent product. Keep it auditable but out of the parent's concrete
+        # ASIN statistics; only an explicit source/row ASIN may pass.
+        if not explicit_target and parent_asin in targets:
+            excluded += 1
+            bucket = per_asin.setdefault(
+                parent_asin,
+                {
+                    "asin": parent_asin,
+                    "形状": targets[parent_asin].shape or "",
+                    "长度英寸": targets[parent_asin].length,
+                    "纳入": 0,
+                    "排除": 0,
+                    "排除原因": {},
+                },
+            )
+            bucket["排除"] += 1
+            bucket["排除原因"]["shared_parent_unresolved"] = bucket["排除原因"].get("shared_parent_unresolved", 0) + 1
+            decisions[f"{review.source_file}:{review.source_row}"] = {
+                "status_code": "shared_parent_unresolved",
+                "status_zh": "未纳入：父体共享评论无法确认具体 ASIN",
+                "reason": "shared_parent_unresolved",
+                "label": review.variant_label or "",
+                "scope_asin": parent_asin,
+            }
             continue
         covered_asins.add(scope_asin)
         bucket = per_asin.setdefault(
@@ -274,6 +323,17 @@ def apply_variant_conditions(
                 "排除原因": {},
             },
         )
+        # A market-imported file already represents one target ASIN whose
+        # shape/length came from the market-research JSON. Review text often
+        # contains only color, packaging, or no variant label at all; asking
+        # it to repeat the full model would incorrectly discard that ASIN's
+        # own comments. Apply strict label matching only to shared parent
+        # pools, not to an explicitly routed target-ASIN file.
+        if explicit_target:
+            included += 1
+            bucket["纳入"] += 1
+            eligible.append(review)
+            continue
         decision = classify(review.variant_label, target)
         if decision.matched:
             included += 1
