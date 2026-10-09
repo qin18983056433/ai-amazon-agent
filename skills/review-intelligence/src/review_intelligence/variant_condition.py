@@ -250,8 +250,14 @@ def apply_variant_conditions(
     covered_asins: set[str] = set()
     uncovered_asins: set[str] = set()
     for review in reviews:
-        scope_asin = (review.parent_asin or review.asin or "").upper()
-        target = targets.get(scope_asin) or targets.get((review.asin or "").upper())
+        # Market jobs provide a target row for every imported ASIN. Prefer the
+        # review's own ASIN when it is present in that target map; otherwise
+        # fall back to the parent pool. This prevents all child reviews from
+        # being counted under one parent ASIN.
+        review_asin = (review.asin or "").upper()
+        parent_asin = (review.parent_asin or "").upper()
+        scope_asin = review_asin if review_asin in targets else (parent_asin or review_asin)
+        target = targets.get(scope_asin) or targets.get(review_asin)
         if target is None or not target.usable():
             uncovered_asins.add(scope_asin)
             eligible.append(review)
