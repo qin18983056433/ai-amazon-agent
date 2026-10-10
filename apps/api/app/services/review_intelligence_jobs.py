@@ -2395,12 +2395,6 @@ def _batch_execution_summary(run_dir: Path) -> dict[str, int]:
         bucket = status if status in counts else "pending"
         counts[bucket] += 1
         reviews[bucket] += size
-    profile_rows = payload.get("consumer_profile") or payload.get("消费者画像")
-    if not isinstance(profile_rows, list):
-        profile_rows = [{**item(row), "dimension": row.get("profile_dimension") or row.get("画像维度") or row.get("dimension"), "dimension_15": row.get("dimension_15") or row.get("十五维标签") or row.get("15维标签"), "evidence_ids": row.get("evidence_review_keys") or []} for row in aggregates if row.get("profile_dimension") or row.get("画像维度")]
-    motive_rows = payload.get("purchase_motives") or payload.get("购买动机")
-    if not isinstance(motive_rows, list):
-        motive_rows = [{**item(row), "dimension_15": row.get("dimension_15") or row.get("十五维标签") or row.get("15维标签"), "evidence_ids": row.get("evidence_review_keys") or []} for row in aggregates if row.get("purchase_motive") or row.get("购买动机")]
     return {
         "total_batches": len(sizes), "completed_batches": counts["completed"],
         "failed_batches": counts["failed"], "pending_batches": counts["pending"],
@@ -2814,6 +2808,52 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
             "type": x.get("type") or "",
             "fine_labels": x.get("fine_labels") or [],
         }
+    # 结构化画像/购买动机只透传分析引擎明确产出的字段；旧任务没有这些
+    # 字段时使用已有聚合行中的显式字段作为兼容回退，不从普通标签臆造。
+    profile_rows = payload.get("consumer_profile") or payload.get("消费者画像")
+    if not isinstance(profile_rows, list) or not profile_rows:
+        # 评论侧画像：只使用评论模型明确产出的 persona/scenario 行，
+        # 不把普通痛点标签冒充画像。场景的四类维度按已有结构化字段和
+        # 文本线索归类，无法细分时归入“使用地点”，并保留证据编号。
+        profile_rows = []
+        for row in aggregates:
+            kind = str(row.get("type") or "")
+            if kind == "persona":
+                dimension = "人物特征"
+            elif kind == "scenario":
+                text = " ".join(str(row.get(key) or "") for key in ("canonical_zh", "canonical_en", "dimension_name"))
+                if re.search(r"时间|时刻|季节|time|season|during|winter|summer|morning|night", text, re.I):
+                    dimension = "时刻"
+                elif re.search(r"使用|操作|固定|安装|携带|行为|use|install|hold|carry|secure", text, re.I):
+                    dimension = "行为"
+                else:
+                    dimension = "地点"
+            else:
+                continue
+            profile_rows.append({
+                **item(row),
+                "dimension": dimension,
+                "dimension_15": row.get("dimension_name") or "",
+                "evidence_ids": row.get("evidence_review_keys") or [],
+                "asins": row.get("asin") or "",
+            })
+    # 购买动机使用评论侧卖点和未满足需求作为可追溯来源；每行仍保留
+    # 原五维类型、15维分类和证据，不调用 Alexa，也不伪造购买前结论。
+    motive_rows = payload.get("purchase_motives") or payload.get("购买动机")
+    if not isinstance(motive_rows, list) or not motive_rows:
+        motive_rows = []
+        for row in aggregates:
+            if str(row.get("type") or "") not in {"selling_point", "unmet_need"}:
+                continue
+            record = item(row)
+            record.update({
+                "type": "卖点动机" if row.get("type") == "selling_point" else "未满足需求动机",
+                "dimension_15": row.get("dimension_name") or "",
+                "evidence_ids": row.get("evidence_review_keys") or [],
+                "related_labels": "、".join(x.get("fine_label_zh") or x.get("fine_label_en") or "" for x in (row.get("fine_labels") or []) if isinstance(x, dict)),
+                "asins": row.get("asin") or "",
+            })
+            motive_rows.append(record)
     return {
         "kpis": {"raw_reviews": len(raw), "effective_reviews": effective, "core_scenes": len(scenes), "priority_pains": len([x for x in pains if (x.get("mention_rate") or 0) >= 0.05])},
         "top_pains": [item(x) for x in pains[:5]],

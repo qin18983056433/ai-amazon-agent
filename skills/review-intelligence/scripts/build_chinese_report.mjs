@@ -82,11 +82,23 @@ const rawReviewByEvidenceId = new Map((data.原始评论 || []).map(row => [Stri
 const variantForEvidence = row => String(row?.variant_label || row?.variant || row?.型号 || row?.变体 || rawReviewByEvidenceId.get(evidenceId(row))?.variant_label || "");
 const comparisonRows = data.comparison || [];
 const variantCatalog = data.子体分类概览 || [];
-const marketScope = Boolean(data?.细分目标条件?.enabled);
+const marketConditionPayload = data?.细分目标条件 && typeof data.细分目标条件 === "object"
+  ? data.细分目标条件
+  : {};
+// 后端当前写入的是 targets 映射，旧报告可能写入 enabled/covered_asins；
+// 两种结构都要识别，否则市场模式会被误判为人工模式而放入全部子体。
+const marketScope = Boolean(
+  marketConditionPayload.enabled
+  || (marketConditionPayload.targets && typeof marketConditionPayload.targets === "object")
+  || (Array.isArray(marketConditionPayload.covered_asins) && marketConditionPayload.covered_asins.length)
+);
 const marketTargetAsins = new Set([
   ...(Array.isArray(data?.产品成员ASIN) ? data.产品成员ASIN : []),
   ...(Array.isArray(data?.竞品ASIN) ? data.竞品ASIN : []),
-  ...(Array.isArray(data?.细分目标条件?.covered_asins) ? data.细分目标条件.covered_asins : []),
+  ...(Array.isArray(marketConditionPayload.covered_asins) ? marketConditionPayload.covered_asins : []),
+  ...(marketConditionPayload.targets && typeof marketConditionPayload.targets === "object"
+    ? Object.keys(marketConditionPayload.targets)
+    : []),
 ].map(value => String(value || "").trim().toUpperCase()).filter(Boolean));
 const normalizeFacetValue = value => {
   let text=String(value||"").trim().replace(/\s+/g," ");
@@ -873,19 +885,28 @@ const dashboardScenes = aggregateOverviewByLabel(sceneRows, analyzedCount);
 const dashboardDiffs = comparisonRows.filter(x=>x.comparison_eligible===true).sort((a,b)=>(b.comparison_score||0)-(a.comparison_score||0));
 // 可选业务子报表：只有分析引擎明确产出结构化数据时才创建，避免用
 // 五维/15维标签臆造消费者画像或购买动机。
-const consumerProfileRows = Array.isArray(data.consumer_profile)
-  ? data.consumer_profile.map(item => [
+const summaryPayload = data?.summary && typeof data.summary === "object" ? data.summary : {};
+const consumerProfileSource = Array.isArray(data.consumer_profile)
+  ? data.consumer_profile
+  : (Array.isArray(summaryPayload.consumer_profile) ? summaryPayload.consumer_profile : []);
+const consumerProfileRows = consumerProfileSource.length
+  ? consumerProfileSource.map(item => [
       item.dimension || item.画像维度 || "", item.name || item.描述 || item.label || "",
       Number(item.count || item.提及次数 || 0), Number(item.rate || item.占比 || 0),
       item.dimension_15 || item.十五维标签 || item["15维标签"] || "",
-      item.fine_labels || item.细标签 || "", item.reason || item.原因 || "", item.asins || item.涉及ASIN || "",
+      Array.isArray(item.fine_labels)
+        ? item.fine_labels.map(x => typeof x === "object" ? (x.name || x.fine_label_zh || x.fine_label_en || "") : String(x)).filter(Boolean).join("、")
+        : item.fine_labels || item.细标签 || "", item.reason || item.原因 || "", item.asins || item.涉及ASIN || "",
       (item.evidence_ids || item.证据编号 || []).toString(),
     ]).filter(row => row[1]) : [];
 if (consumerProfileRows.length) {
   writeTable("消费者画像", ["画像维度","描述","提及次数","维度内占比","15维标签","细标签","原因","涉及ASIN","证据编号"], consumerProfileRows);
 }
-const purchaseMotiveRows = Array.isArray(data.purchase_motives)
-  ? data.purchase_motives.map(item => [
+const purchaseMotiveSource = Array.isArray(data.purchase_motives)
+  ? data.purchase_motives
+  : (Array.isArray(summaryPayload.purchase_motives) ? summaryPayload.purchase_motives : []);
+const purchaseMotiveRows = purchaseMotiveSource.length
+  ? purchaseMotiveSource.map(item => [
       item.name || item.购买动机 || item.label || "", item.type || item.动机类型 || "",
       Number(item.count || item.提及次数 || 0), Number(item.rate || item.占比 || 0),
       item.dimension_15 || item.十五维标签 || item["15维标签"] || "", item.fine_labels || item.细标签 || "",
