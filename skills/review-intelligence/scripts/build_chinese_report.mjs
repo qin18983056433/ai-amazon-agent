@@ -127,9 +127,14 @@ const canonicalFacet = (rawField,rawValue) => {
   ];
   let name=aliases.find(([pattern])=>pattern.test(lowered))?.[1] || (/size|dimension|尺寸|规格/.test(lowered)?"尺寸":field.replace(/[·._ -]*(?:选项|option)\d*$/i,"")||"其他属性");
   const normalized=String(value).toLowerCase();
-  if(["颜色","尺寸","款式"].includes(name) && ((/^[a-z]$/i.test(String(value)) && !/^[sml]$/i.test(String(value))) || /shape|形/.test(normalized))) {
-    const shape=String(value).replace(/shape|形/ig,"").trim();
-    return {字段:"形状",值:shape.length===1?`${shape.toUpperCase()}型`:shape};
+  if(["颜色","尺寸","款式"].includes(name)) {
+    // 只有字段值本身就是纯形状代号（如 "J"、"J Shape"）时才改写为形状字段；
+    // "J Shape-Black" 这类复合值属于颜色，改写会顶掉真正的形状字段。
+    const stripped=String(value).replace(/shape|形/ig,"").replace(/[\s\-_/|]/g,"");
+    const pureShape=(/^[a-z]{1,2}$/i.test(String(value).trim()) || /shape|形/.test(normalized)) && /^[a-z]{1,2}$/i.test(stripped);
+    if(pureShape && !/^[sml]$/i.test(String(value).trim())) {
+      return {字段:"形状",值:stripped.length===1?`${stripped.toUpperCase()}型`:stripped};
+    }
   }
   return {字段:name,值:value};
 };
@@ -192,8 +197,26 @@ const inferVariantAttributes = row => {
   return normalizeVariantAttributes(attrs);
 };
 const variantOverviewMap = new Map();
+// 模型规范化属性：只用于报表展示列，不参与归属匹配。人工 ASIN 用它替换展示值；
+// 细分市场仍以市场调研字段为准，不做覆盖。
+const displayProfileSource = data?.变体属性_规范 || data?.summary?.变体属性_规范 || null;
+const displayAttributeMap = new Map();
+if (!marketScope && displayProfileSource && Array.isArray(displayProfileSource.字段)) {
+  for (const field of displayProfileSource.字段) {
+    const name = String(field?.名称 || "").trim();
+    if (!name) continue;
+    for (const [asin, value] of Object.entries(field?.取值 || {})) {
+      const key = String(asin || "").trim().toUpperCase();
+      if (!key) continue;
+      if (!displayAttributeMap.has(key)) displayAttributeMap.set(key, []);
+      displayAttributeMap.get(key).push({ 字段: name, 值: String(value), 来源: "模型规范化", 置信度: "高" });
+    }
+  }
+}
 for (const sourceRow of variantCatalog.filter(x=>x.子ASIN && x.子ASIN!=="未归属" && (!marketScope || marketTargetAsins.has(String(x.子ASIN).toUpperCase())))) {
   const row = {...sourceRow,动态筛选属性:inferVariantAttributes(sourceRow)};
+  const displayAttrs = displayAttributeMap.get(String(row.子ASIN || "").toUpperCase());
+  if (displayAttrs?.length) row.动态筛选属性 = normalizeVariantAttributes(displayAttrs);
   const key = `${String(row.父体ASIN || "").toUpperCase()}|${String(row.子ASIN || "").toUpperCase()}`;
   const previous = variantOverviewMap.get(key);
   if (!previous) {
@@ -409,6 +432,45 @@ const writeTable = (name, headers, rows, widths) => {
   table.showFilterButton = true;
   return sheet;
 };
+const writeSectionedTable = (name, sectionRows, headers, widths, sectionEvidence) => {
+  const hasEvidence = Array.isArray(sectionEvidence) && sectionEvidence.some(rows => (rows || []).some(entry => (entry?.keys || []).length));
+  const finalHeaders = hasEvidence ? [...headers, "证据导航"] : headers;
+  const finalWidths = hasEvidence ? [...widths, 24] : widths;
+  const sheet = reservedSheets.get(name) || workbook.worksheets.add(name);
+  reservedSheets.delete(name);
+  let row = 0;
+  sectionRows.forEach((section, sectionIndex) => {
+    sheet.getRangeByIndexes(row, 0, 1, finalHeaders.length).merge();
+    sheet.getRangeByIndexes(row, 0, 1, finalHeaders.length).values = [[section.title]];
+    sheet.getRangeByIndexes(row, 0, 1, finalHeaders.length).format = { fill: "#17365D", font: { bold: true, color: "#FFFFFF" }, wrapText: true, rowHeight: 24 };
+    row += 1;
+    sheet.getRangeByIndexes(row, 0, 1, finalHeaders.length).values = [finalHeaders];
+    sheet.getRangeByIndexes(row, 0, 1, finalHeaders.length).format = { fill: "#1F4E78", font: { bold: true, color: "#FFFFFF" }, wrapText: true, rowHeight: 28 };
+    row += 1;
+    const evidenceRows = hasEvidence ? (sectionEvidence[sectionIndex] || []) : [];
+    const dataRows = section.rows.map((dataRow, index) => hasEvidence
+      ? [...dataRow, (evidenceRows[index]?.keys || []).length ? `查看 ${evidenceRows[index].keys.length} 条证据` : ""]
+      : dataRow);
+    if (dataRows.length) sheet.getRangeByIndexes(row, 0, dataRows.length, finalHeaders.length).values = dataRows;
+    const end = Math.max(row + 1, row + dataRows.length);
+    styleSheet(sheet, sheet.getRangeByIndexes(row - 1, 0, Math.max(2, dataRows.length + 1), finalHeaders.length), finalWidths, end);
+    if (dataRows.length) {
+      const table = sheet.tables.add(`A${row}:${excelColumn(finalHeaders.length - 1)}${row + dataRows.length}`, true, `ReviewData${++tableIndex}`);
+      table.style = "TableStyleMedium2"; table.showFilterButton = true;
+    }
+    evidenceRows.forEach((entry, index) => {
+      const keys = entry?.keys || [];
+      if (!keys.length) return;
+      const source = { sheetName: name, row: row + 1 + index, column: headers.length + 1 };
+      const groupId = registerEvidenceGroup(entry.item || {}, keys, source);
+      const cell = sheet.getRangeByIndexes(row + index, headers.length, 1, 1);
+      cell.format = { fill: "#EAF3F8", font: { bold: true, color: "#0563C1" }, horizontalAlignment: "center", verticalAlignment: "center", wrapText: false };
+      evidenceNavigationCells.push({ groupId, ...source });
+    });
+    row += dataRows.length + 2;
+  });
+  return sheet;
+};
 const evidenceRowsById = new Map();
 evidenceRows.forEach((row,index)=>{
   const id=evidenceId(row);
@@ -450,6 +512,36 @@ const writeEvidenceTable = (name, headers, rows, widths, items) => {
     evidenceNavigationCells.push({groupId,...source});
   });
   return {sheet,evidenceCount};
+};
+const evidenceKeyList = value => [...new Set(String(value || "").split(/[,\s]+/).map(item => item.trim()).filter(Boolean))];
+const fineLabelText = value => Array.isArray(value)
+  ? value.map(entry => typeof entry === "object" ? String(entry?.name || entry?.fine_label_zh || entry?.fine_label_en || "") : String(entry)).filter(Boolean).join("、")
+  : String(value || "");
+// 消费者画像/购买动机等子表复用证据索引：表尾追加可点击的"证据导航"列。
+const writeLinkedTable = (name, headers, rows, widths, itemEvidence) => {
+  const entries = Array.isArray(itemEvidence) ? itemEvidence : [];
+  const hasEvidence = entries.some(entry => (entry?.keys || []).length);
+  const finalHeaders = hasEvidence ? [...headers, "证据导航"] : headers;
+  const finalWidths = hasEvidence ? [...widths, 24] : widths;
+  const sheet = writeTable(
+    name,
+    finalHeaders,
+    rows.map((row, index) => hasEvidence
+      ? [...row, (entries[index]?.keys || []).length ? `查看 ${entries[index].keys.length} 条证据` : ""]
+      : row),
+    finalWidths,
+  );
+  if (!hasEvidence) return sheet;
+  entries.forEach((entry, index) => {
+    const keys = entry?.keys || [];
+    if (!keys.length) return;
+    const source = { sheetName: name, row: index + 2, column: headers.length + 1 };
+    const groupId = registerEvidenceGroup(entry.item || {}, keys, source);
+    const cell = sheet.getRangeByIndexes(index + 1, headers.length, 1, 1);
+    cell.format = { fill: "#EAF3F8", font: { bold: true, color: "#0563C1" }, horizontalAlignment: "center", verticalAlignment: "center", wrapText: false };
+    evidenceNavigationCells.push({ groupId, ...source });
+  });
+  return sheet;
 };
 const addBarChart = (sheet, rows, {title, label, value, helperColumn, chartStart, chartEnd, percent=false, helperStartRow=1, limit=8}) => {
   const top = rows.filter(x => Number.isFinite(Number(value(x)))).slice(0, limit);
@@ -890,31 +982,57 @@ const consumerProfileSource = Array.isArray(data.consumer_profile)
   ? data.consumer_profile
   : (Array.isArray(summaryPayload.consumer_profile) ? summaryPayload.consumer_profile : []);
 const consumerProfileRows = consumerProfileSource.length
-  ? consumerProfileSource.map(item => [
+  ? [...consumerProfileSource].sort((a,b) => {
+      const order = {"人物特征":0,"使用时刻":1,"时刻":1,"使用地点":2,"地点":2,"行为":3,"使用行为":3};
+      const ad = String(a.dimension || a.画像维度 || ""), bd = String(b.dimension || b.画像维度 || "");
+      return (order[ad] ?? 9) - (order[bd] ?? 9)
+        || Number(b.rate || b.占比 || 0) - Number(a.rate || a.占比 || 0)
+        || Number(b.count || b.提及次数 || 0) - Number(a.count || a.提及次数 || 0);
+    }).map(item => [
       item.dimension || item.画像维度 || "", item.name || item.描述 || item.label || "",
       Number(item.count || item.提及次数 || 0), Number(item.rate || item.占比 || 0),
       item.dimension_15 || item.十五维标签 || item["15维标签"] || "",
-      Array.isArray(item.fine_labels)
-        ? item.fine_labels.map(x => typeof x === "object" ? (x.name || x.fine_label_zh || x.fine_label_en || "") : String(x)).filter(Boolean).join("、")
-        : item.fine_labels || item.细标签 || "", item.reason || item.原因 || "", item.asins || item.涉及ASIN || "",
+      fineLabelText(item.fine_labels || item.细标签), item.asins || item.涉及ASIN || "",
       (item.evidence_ids || item.证据编号 || []).toString(),
     ]).filter(row => row[1]) : [];
 if (consumerProfileRows.length) {
-  writeTable("消费者画像", ["画像维度","描述","提及次数","维度内占比","15维标签","细标签","原因","涉及ASIN","证据编号"], consumerProfileRows);
+  const profileSections = [["人物特征", "人物特征"], ["使用时刻", "使用时刻"], ["使用地点", "使用地点"], ["行为", "行为"]].map(([key, title]) => {
+    const rows = consumerProfileRows.filter(row => String(row[0] || "") === key || String(row[0] || "") === key.replace("使用", ""));
+    return {
+      title,
+      rows: rows.map(row => [row[1], row[2], row[3], row[4], row[5], row[6]]),
+      evidence: rows.map(row => ({ keys: evidenceKeyList(row[7]), item: { asin: row[6], type_zh: title, name: row[1] } })),
+    };
+  });
+  writeSectionedTable("消费者画像", profileSections, ["描述","提及次数","维度内占比","15维标签","细标签","涉及ASIN"], [28, 12, 14, 22, 36, 22], profileSections.map(section => section.evidence));
 }
 const purchaseMotiveSource = Array.isArray(data.purchase_motives)
   ? data.purchase_motives
   : (Array.isArray(summaryPayload.purchase_motives) ? summaryPayload.purchase_motives : []);
+const purchaseMotiveTotal = purchaseMotiveSource.reduce((sum, item) => sum + Number(item.count || item.提及次数 || 0), 0);
 const purchaseMotiveRows = purchaseMotiveSource.length
-  ? purchaseMotiveSource.map(item => [
+  ? [...purchaseMotiveSource.reduce((map, item) => {
+      const key = String(item.name || item.购买动机 || item.label || "").trim();
+      if (!key) return map;
+      const current = map.get(key);
+      if (!current) map.set(key, {...item, name:key, count:Number(item.count || item.提及次数 || 0)});
+      else current.count = Number(current.count || 0) + Number(item.count || item.提及次数 || 0);
+      return map;
+    }, new Map()).values()].sort((a,b) => Number(b.count || b.提及次数 || 0) - Number(a.count || a.提及次数 || 0)).map(item => [
       item.name || item.购买动机 || item.label || "", item.type || item.动机类型 || "",
-      Number(item.count || item.提及次数 || 0), Number(item.rate || item.占比 || 0),
-      item.dimension_15 || item.十五维标签 || item["15维标签"] || "", item.fine_labels || item.细标签 || "",
+      Number(item.count || item.提及次数 || 0), purchaseMotiveTotal > 0 ? Number(item.count || item.提及次数 || 0) / purchaseMotiveTotal : 0,
+      item.dimension_15 || item.十五维标签 || item["15维标签"] || "", fineLabelText(item.fine_labels || item.细标签),
       item.reason || item.原因 || "", item.related_labels || item.关联标签 || "",
       item.asins || item.涉及ASIN || "", (item.evidence_ids || item.证据编号 || []).toString(),
     ]).filter(row => row[0]) : [];
 if (purchaseMotiveRows.length) {
-  writeTable("购买动机", ["购买动机","动机类型","提及次数","板块内占比","15维标签","细标签","原因","关联标签","涉及ASIN","证据编号"], purchaseMotiveRows);
+  writeLinkedTable(
+    "购买动机",
+    ["购买动机","提及次数","板块内占比","15维标签","关联标签","涉及ASIN"],
+    purchaseMotiveRows.map(row => [row[0], row[2], row[3], row[4], row[5], row[7], row[8]]),
+    [28, 12, 14, 22, 36, 22],
+    purchaseMotiveRows.map(row => ({ keys: evidenceKeyList(row[9]), item: { asin: row[7], type_zh: row[1], name: row[0] } })),
+  );
 }
 if (variantComparisonRows.length) {
   const controlRows = attributeDefinitions.length
@@ -1288,7 +1406,7 @@ if (evidenceGroups.size) {
   };
   for (const group of evidenceGroups.values()) {
     const item=group.item||{};
-    const label=item.canonical_zh||item.canonical_en||"未命名标签";
+    const label=item.canonical_zh||item.canonical_en||item.name||"未命名标签";
     const scope=item.asin||"整体";
     const typeName=item.type_zh||fiveDimensionNames[item.type]||item.type||"未分类";
     const groupTitle=`${scope}｜${typeName}｜${label}`;

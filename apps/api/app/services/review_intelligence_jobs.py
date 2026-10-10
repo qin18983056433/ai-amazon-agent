@@ -2211,8 +2211,13 @@ def _run_label_consolidation_with_progress(
     command: list[str], job_id: str, partial_path: Path, *, env_overrides: dict[str, str] | None = None,
 ) -> None:
     environment = {**os.environ, **(env_overrides or {})}
+    # 不要把长时间运行的归并进程 stdout/stderr 接到 PIPE 后再等结束时
+    # 一次性 communicate：模型输出较多时管道会写满，子进程阻塞，进度就
+    # 会永久停在 0/5。改为写任务旁路日志，既保留诊断又不会阻塞工作流。
+    log_path = partial_path.with_suffix(".log")
+    log_handle = log_path.open("a", encoding="utf-8", errors="replace")
     process = subprocess.Popen(
-        command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        command, env=environment, stdout=log_handle, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace",
     )
     last_completed = -1
@@ -2225,6 +2230,7 @@ def _run_label_consolidation_with_progress(
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+            log_handle.close()
             if control_status == "abandoned":
                 raise JobAbandonedError("任务已由用户放弃")
             raise JobPausedError("任务已由用户暂停")
@@ -2242,9 +2248,14 @@ def _run_label_consolidation_with_progress(
             )
             last_completed = completed
         time.sleep(1)
-    stdout, stderr = process.communicate()
+    process.wait()
+    log_handle.close()
     if process.returncode != 0:
-        raise RuntimeError((stderr or stdout or "标签归并执行失败").strip()[-3000:])
+        try:
+            detail = log_path.read_text(encoding="utf-8", errors="replace")[-3000:]
+        except OSError:
+            detail = ""
+        raise RuntimeError((detail or "标签归并执行失败").strip())
 
 
 def _run_model_with_progress(command: list[str], job_id: str, run_dir: Path, total_reviews: int, *, env_overrides: dict[str, str] | None = None) -> None:
@@ -2811,35 +2822,202 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
     # 结构化画像/购买动机只透传分析引擎明确产出的字段；旧任务没有这些
     # 字段时使用已有聚合行中的显式字段作为兼容回退，不从普通标签臆造。
     profile_rows = payload.get("consumer_profile") or payload.get("消费者画像")
+    if isinstance(profile_rows, list):
+        # 严格隔离画像来源：场景/行为聚合行即使被错误写入 consumer_profile，
+        # 也不得进入四维消费者画像；使用场景单独由 top_scenes 展示。
+        profile_rows = [row for row in profile_rows if isinstance(row, dict) and str(row.get("source") or row.get("data_source") or row.get("来源") or "").lower() not in {"scenario", "top_scenes", "scene", "使用场景", "场景"} and str(row.get("type") or "").lower() not in {"scenario", "scene"}]
     if not isinstance(profile_rows, list) or not profile_rows:
-        # 评论侧画像：只使用评论模型明确产出的 persona/scenario 行，
-        # 不把普通痛点标签冒充画像。场景的四类维度按已有结构化字段和
-        # 文本线索归类，无法细分时归入“使用地点”，并保留证据编号。
+        # 分析引擎还没有单独产出 consumer_profile。当前唯一语义干净的来源是
+        # persona（人群）聚合，它对应"人物特征"；其余三维（时刻/地点/行为）
+        # 没有独立抽取来源——15 维里的 S01~S03 实际存的是场景标签，不能拿来
+        # 顶替（那就成了"行为与使用场景串表"）。所以只填有来源的一维，
+        # 其余留空态并在原因里写明，不推测、不编造。
         profile_rows = []
+        merged_personas: dict[str, dict[str, Any]] = {}
         for row in aggregates:
-            kind = str(row.get("type") or "")
-            if kind == "persona":
-                dimension = "人物特征"
-            elif kind == "scenario":
-                text = " ".join(str(row.get(key) or "") for key in ("canonical_zh", "canonical_en", "dimension_name"))
-                if re.search(r"时间|时刻|季节|time|season|during|winter|summer|morning|night", text, re.I):
-                    dimension = "时刻"
-                elif re.search(r"使用|操作|固定|安装|携带|行为|use|install|hold|carry|secure", text, re.I):
-                    dimension = "行为"
-                else:
-                    dimension = "地点"
-            else:
+            if str(row.get("type") or "") != "persona":
                 continue
+            mention = int(row.get("mention_count") or 0)
+            if mention <= 0:
+                continue
+            label = str(row.get("canonical_zh") or row.get("canonical_en") or "").strip()
+            if not label:
+                continue
+            record = merged_personas.setdefault(label, {
+                "name": label, "count": 0, "dimension": "人物特征",
+                "dimension_15": row.get("dimension_name") or "", "reason": "",
+                "fine_labels": [], "evidence_ids": [], "asins": set(),
+            })
+            record["count"] += mention
+            record["asins"].add(str(row.get("asin") or ""))
+            known_fine = {str(x.get("fine_label_zh") or x.get("fine_label_en") or "") for x in record["fine_labels"] if isinstance(x, dict)}
+            for fine in row.get("fine_labels") or []:
+                if isinstance(fine, dict) and str(fine.get("fine_label_zh") or fine.get("fine_label_en") or "") not in known_fine:
+                    record["fine_labels"].append(fine)
+            record["evidence_ids"].extend(row.get("evidence_review_keys") or [])
+        persona_total = sum(int(record["count"]) for record in merged_personas.values())
+        for record in sorted(merged_personas.values(), key=lambda item: -int(item["count"]))[:8]:
+            record["rate"] = round(int(record["count"]) / persona_total, 4) if persona_total else 0
+            record["asins"] = "、".join(sorted(x for x in record["asins"] if x))
+            record["evidence_ids"] = sorted({str(x) for x in record["evidence_ids"] if x})
+            record["reason"] = ""
+            profile_rows.append(record)
+    # 使用时刻/使用地点/行为：由模型把已有细标签归类提炼（只归类，不改统计）。
+    dimension_map = payload.get("画像维度_提炼") or {}
+    dimension_groups = dimension_map.get("维度") if isinstance(dimension_map, dict) else None
+    if isinstance(dimension_groups, dict):
+        for dimension in ("使用时刻", "使用地点", "行为"):
+            groups = dimension_groups.get(dimension) or []
+            if not isinstance(groups, list):
+                continue
+            built: list[dict[str, Any]] = []
+            for group in groups:
+                meaning = ""
+                if isinstance(group, dict):
+                    meaning = str(group.get("含义") or "").strip()
+                    raw_members = group.get("成员") or []
+                else:
+                    raw_members = group if isinstance(group, list) else [group]
+                members = [str(x).strip() for x in raw_members if str(x).strip()]
+                if not members:
+                    continue
+                stats: dict[str, dict[str, Any]] = {}
+                for row in aggregates:
+                    for fine in row.get("fine_labels") or []:
+                        if not isinstance(fine, dict):
+                            continue
+                        label = str(fine.get("fine_label_zh") or fine.get("fine_label_en") or "").strip()
+                        if label not in members:
+                            continue
+                        record = stats.setdefault(label, {"count": 0, "evidence": set(), "asins": set()})
+                        record["count"] += int(fine.get("mention_count") or 0)
+                        record["evidence"].update(str(x) for x in (row.get("evidence_review_keys") or []) if x)
+                        if not record.get("dimension"):
+                            record["dimension"] = str(row.get("dimension_name") or "")
+                        asin = str(row.get("asin") or "").strip()
+                        if asin:
+                            record["asins"].add(asin)
+                if not stats:
+                    continue
+                # 展示名优先用模型给出的含义概括；缺失时退回组内最高频标签原文
+                top_label = meaning or max(stats.items(), key=lambda entry: int(entry[1]["count"]))[0]
+                evidence: set[str] = set()
+                asins: set[str] = set()
+                group_total = 0
+                for record in stats.values():
+                    group_total += int(record["count"])
+                    evidence.update(record["evidence"])
+                    asins.update(record["asins"])
+                dimension_names = [str(record.get("dimension") or "") for record in stats.values() if record.get("dimension")]
+                built.append({
+                    "name": top_label,
+                    "count": group_total,
+                    "evidence": evidence,
+                    "asins": asins,
+                    "merged": len(stats),
+                    "dimension_15": max(set(dimension_names), key=dimension_names.count) if dimension_names else "",
+                    "fine_labels": [
+                        {"name": label, "count": int(record["count"])}
+                        for label, record in sorted(stats.items(), key=lambda entry: -int(entry[1]["count"]))
+                    ][:24],
+                })
+            dimension_total = sum(int(item["count"]) for item in built)
+            for item_row in sorted(built, key=lambda entry: -int(entry["count"]))[:8]:
+                profile_rows.append({
+                    "name": item_row["name"],
+                    "count": int(item_row["count"]),
+                    "rate": round(int(item_row["count"]) / dimension_total, 4) if dimension_total else 0,
+                    "reason": "",
+                    "dimension": dimension,
+                    "dimension_15": item_row["dimension_15"],
+                    "fine_labels": item_row["fine_labels"],
+                    "evidence_ids": sorted(item_row["evidence"]),
+                    "asins": "、".join(sorted(item_row["asins"])),
+                    "merged_label_count": int(item_row["merged"]),
+                })
+    # 结果一览固定展示四个画像维度；没有证据的维度只显示空态，
+    # 不伪造比例或结论，便于前端保持稳定布局。
+    existing_dimensions = {str(row.get("dimension") or row.get("画像维度") or "").replace("使用", "") for row in profile_rows if isinstance(row, dict)}
+    for dimension in ("人物特征", "时刻", "地点", "行为"):
+        if dimension not in existing_dimensions:
             profile_rows.append({
-                **item(row),
+                "name": "暂无可用数据",
+                "count": 0,
+                "rate": 0,
+                "reason": "该维度需要独立的画像抽取来源，当前分析结果里没有，故不展示推测值",
                 "dimension": dimension,
-                "dimension_15": row.get("dimension_name") or "",
-                "evidence_ids": row.get("evidence_review_keys") or [],
-                "asins": row.get("asin") or "",
+                "dimension_15": "",
+                "fine_labels": [],
+                "evidence_ids": [],
+                "asins": "",
             })
     # 购买动机使用评论侧卖点和未满足需求作为可追溯来源；每行仍保留
     # 原五维类型、15维分类和证据，不调用 Alexa，也不伪造购买前结论。
+    # 购买动机：优先用模型从细标签提炼的"为什么买"条目；没有提炼结果时才退回
+    # 卖点/未满足聚合（旧口径，容易和好评重复）。
+    motive_groups = dimension_groups.get("购买动机") if isinstance(dimension_groups, dict) else None
     motive_rows = payload.get("purchase_motives") or payload.get("购买动机")
+    if (not isinstance(motive_rows, list) or not motive_rows) and isinstance(motive_groups, list) and motive_groups:
+        motive_rows = []
+        built_motives: list[dict[str, Any]] = []
+        for group in motive_groups:
+            meaning = str(group.get("含义") or "").strip() if isinstance(group, dict) else ""
+            raw_members = (group.get("成员") if isinstance(group, dict) else group) or []
+            members = [str(x).strip() for x in raw_members if str(x).strip()]
+            if not members:
+                continue
+            stats: dict[str, dict[str, Any]] = {}
+            for row in aggregates:
+                for fine in row.get("fine_labels") or []:
+                    if not isinstance(fine, dict):
+                        continue
+                    label = str(fine.get("fine_label_zh") or fine.get("fine_label_en") or "").strip()
+                    if label not in members:
+                        continue
+                    record = stats.setdefault(label, {"count": 0, "evidence": set(), "asins": set(), "dimension": ""})
+                    record["count"] += int(fine.get("mention_count") or 0)
+                    record["evidence"].update(str(x) for x in (row.get("evidence_review_keys") or []) if x)
+                    if not record["dimension"]:
+                        record["dimension"] = str(row.get("dimension_name") or "")
+                    asin = str(row.get("asin") or "").strip()
+                    if asin:
+                        record["asins"].add(asin)
+            if not stats:
+                continue
+            evidence: set[str] = set()
+            asins: set[str] = set()
+            group_total = 0
+            for record in stats.values():
+                group_total += int(record["count"])
+                evidence.update(record["evidence"])
+                asins.update(record["asins"])
+            dimension_names = [str(record["dimension"]) for record in stats.values() if record["dimension"]]
+            built_motives.append({
+                "name": meaning or max(stats.items(), key=lambda entry: int(entry[1]["count"]))[0],
+                "count": group_total,
+                "evidence": evidence,
+                "asins": asins,
+                "dimension_15": max(set(dimension_names), key=dimension_names.count) if dimension_names else "",
+                "fine_labels": [
+                    {"name": label, "count": int(record["count"])}
+                    for label, record in sorted(stats.items(), key=lambda entry: -int(entry[1]["count"]))
+                ][:24],
+            })
+        motive_total = sum(int(motive["count"]) for motive in built_motives)
+        for motive in sorted(built_motives, key=lambda entry: -int(entry["count"]))[:5]:
+            motive_rows.append({
+                "name": motive["name"],
+                "type": "购买动机",
+                "type_zh": "购买动机",
+                "count": int(motive["count"]),
+                "rate": round(int(motive["count"]) / motive_total, 4) if motive_total else 0,
+                "dimension_15": motive["dimension_15"],
+                "fine_labels": motive["fine_labels"],
+                "related_labels": "、".join(str(x.get("name")) for x in motive["fine_labels"]),
+                "asins": "、".join(sorted(motive["asins"])),
+                "evidence_ids": sorted(motive["evidence"]),
+                "reason": "",
+            })
     if not isinstance(motive_rows, list) or not motive_rows:
         motive_rows = []
         for row in aggregates:
@@ -3074,7 +3252,7 @@ def _model_variant_field_judgement(
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
                     "think": False,
-                    "options": {"temperature": 0, "num_predict": 1200},
+                    "options": {"temperature": 0, "num_predict": 2000},
                 },
                 timeout=180,
             )
@@ -3103,6 +3281,308 @@ def _model_variant_field_judgement(
     merged: dict[str, Any] = {"父体": per_parent, "字段": fields, "模型": model_id}
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cache_path
+
+
+_VARIANT_DISPLAY_PROMPT_VERSION = "display-v1"
+
+
+def _normalized_value_grounded(value: Any, source_text: str) -> bool:
+    """报表用规范值必须在原始资料里找得到依据，防止模型编造。
+
+    值里出现数字或字母时，逐个片段都要能在原文里找到；纯中文翻译
+    （如 inch 译成"英寸"后只剩汉字）无法逐字验证，交由人工核对。
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return False
+    tokens = re.findall(r"\d+/\d+|\d+|[a-z]+", text)
+    if not tokens:
+        return True
+    return all(token in source_text for token in tokens)
+
+
+def _model_variant_display_fields(
+    job_id: str,
+    directory: Path,
+    parents: list[str],
+) -> Path | None:
+    """单独产出"给人看"的规范属性，与归属匹配用的那份完全隔离。
+
+    输入：西柚变体关系原文 + 商品标题原文 + 卖家精灵评论型号原文。
+    输出：``enrichment/变体属性_规范.json``（仅报表/展示读取）。
+    规则只给通用原则，属性名与写法由模型按本次数据决定，代码不写品类词表；
+    取值必须能在原始资料中找到依据，否则丢弃该属性并写审计事件。
+    """
+    if os.environ.get("REVIEW_INTELLIGENCE_VARIANT_DISPLAY", "1") == "0":
+        return None
+    settings = get_settings()
+    import requests  # 与本模块其它模型调用一致，函数内导入
+
+    cache_path = directory / "enrichment" / "变体属性_规范.json"
+    cache: dict[str, Any] = {}
+    if cache_path.is_file():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 缓存损坏就重算
+            cache = {}
+    cached_parents = cache.get("父体") if isinstance(cache.get("父体"), dict) else {}
+    display_fields: list[dict[str, Any]] = []
+    per_parent: dict[str, Any] = {}
+    model_id = str(getattr(settings, "review_intelligence_model_id", "") or "")
+    title_by_asin: dict[str, str] = {}
+    title_source = directory / "enrichment" / "商品数据.json"
+    if title_source.is_file():
+        try:
+            title_doc = json.loads(title_source.read_text(encoding="utf-8"))
+
+            def collect_titles(value: Any) -> None:
+                if isinstance(value, dict):
+                    asin = str(value.get("asin") or value.get("ASIN") or "").strip().upper()
+                    title = str(value.get("title") or value.get("标题") or value.get("商品标题") or "").strip()
+                    if asin and title:
+                        title_by_asin[asin] = title[:300]
+                    for child in value.values():
+                        collect_titles(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        collect_titles(child)
+
+            collect_titles(title_doc)
+        except Exception:  # noqa: BLE001
+            title_by_asin = {}
+    review_model_samples: dict[str, list[str]] = {}
+    inputs_dir = directory / "inputs"
+    if inputs_dir.is_dir():
+        for sample_path in sorted(inputs_dir.glob("mcp-*.csv")):
+            sample_asin = sample_path.stem.replace("mcp-", "").upper()
+            collected: list[str] = []
+            try:
+                with sample_path.open("r", newline="", encoding="utf-8-sig") as stream:
+                    for row in csv.DictReader(stream):
+                        text = str(row.get("型号") or "").strip()
+                        if text and text not in collected:
+                            collected.append(text)
+                        if len(collected) >= 6:
+                            break
+            except Exception:  # noqa: BLE001
+                continue
+            if collected:
+                review_model_samples[sample_asin] = collected
+
+    for parent in parents:
+        source = directory / "xydc-raw" / f"{parent.upper()}-变体关系.json"
+        if not source.is_file():
+            continue
+        try:
+            document = json.loads(source.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        payload = document.get("payload") if isinstance(document, dict) else None
+        payload = payload if payload is not None else document
+        family_asins = {str(x).upper() for x in re.findall(r"[A-Z0-9]{10}", json.dumps(payload))}
+        family_asins.add(parent.upper())
+        title_context = {asin: title_by_asin[asin] for asin in sorted(title_by_asin) if asin in family_asins}
+        model_samples = {asin: values for asin, values in review_model_samples.items() if asin in family_asins}
+        model_input = {"变体关系原文": payload, "商品标题原文": title_context, "评论型号原文": model_samples}
+        digest = hashlib.sha256(
+            (_VARIANT_DISPLAY_PROMPT_VERSION + json.dumps(model_input, ensure_ascii=False, sort_keys=True)).encode("utf-8")
+        ).hexdigest()
+        cached = cached_parents.get(parent.upper())
+        if isinstance(cached, dict) and cached.get("输入哈希") == digest and cached.get("字段") is not None:
+            per_parent[parent.upper()] = cached
+            display_fields.extend(cached.get("字段") or [])
+            continue
+        prompt = (
+            "下面是亚马逊一个父体商品及其子体的三份原始资料：【供应商变体关系原文】【商品标题原文】【卖家精灵评论型号原文】。\n"
+            "请输出每个子体的规范化属性，供人阅读。规则：\n"
+            "1. 一个属性只放一条信息；原始写法里混了多条信息的，必须拆成多个属性分别输出。\n"
+            "2. 同一属性在所有子体上用同一种写法；属性名称与写法由你根据本次数据决定，不要臆造数据里没有的属性。\n"
+            "3. 每个取值都必须能在上述原始资料里找到依据；找不到依据就保留原文写法，不要猜测、不要补全。\n"
+            "只输出 JSON，不要任何解释。格式：\n"
+            '{"字段": [{"名称": "属性名", "取值": {"子ASIN": "规范化取值"}}]}\n\n'
+            + json.dumps(model_input, ensure_ascii=False)
+        )
+        try:
+            response = requests.post(
+                settings.review_intelligence_model_endpoint,
+                json={
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": False,
+                    "think": False,
+                    "options": {"temperature": 0, "num_predict": 2000},
+                },
+                timeout=240,
+            )
+            envelope = response.json()
+        except Exception as exc:  # noqa: BLE001 - 展示层失败不影响主流程
+            _append_audit_event(job_id, "variant_display_model_failed", {"parent": parent, "error": f"{type(exc).__name__}: {exc}"[:200]})
+            continue
+        content = ""
+        if isinstance(envelope, dict):
+            message = envelope.get("message") if isinstance(envelope.get("message"), dict) else {}
+            content = str(message.get("content") or envelope.get("response") or "")
+        cleaned = content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        try:
+            parsed = json.loads(cleaned)
+        except Exception:  # noqa: BLE001
+            _append_audit_event(job_id, "variant_display_model_unparsed", {"parent": parent, "preview": cleaned[:160]})
+            continue
+        family_fields = parsed.get("字段") if isinstance(parsed, dict) else None
+        if not isinstance(family_fields, list) or not family_fields:
+            _append_audit_event(job_id, "variant_display_model_empty", {"parent": parent})
+            continue
+        source_text = re.sub(r"[^0-9a-z\u4e00-\u9fff/]+", "", json.dumps(model_input, ensure_ascii=False).lower())
+        kept_fields: list[dict[str, Any]] = []
+        dropped: list[str] = []
+        for field in family_fields:
+            if not isinstance(field, dict) or not str(field.get("名称") or "").strip():
+                continue
+            values = field.get("取值") if isinstance(field.get("取值"), dict) else {}
+            kept_values = {asin: value for asin, value in values.items() if _normalized_value_grounded(value, source_text)}
+            if not kept_values:
+                dropped.append(str(field.get("名称")))
+                continue
+            kept_fields.append({"名称": str(field.get("名称")).strip(), "取值": kept_values})
+        if not kept_fields:
+            _append_audit_event(job_id, "variant_display_model_ungrounded", {"parent": parent, "dropped": dropped[:8]})
+            continue
+        if dropped:
+            _append_audit_event(job_id, "variant_display_model_partial_dropped", {"parent": parent, "dropped": dropped[:8]})
+        per_parent[parent.upper()] = {"输入哈希": digest, "字段": kept_fields, "prompt版本": _VARIANT_DISPLAY_PROMPT_VERSION}
+        display_fields.extend(kept_fields)
+    if not per_parent:
+        return None
+    merged: dict[str, Any] = {"父体": per_parent, "字段": display_fields, "模型": model_id, "用途": "报表展示专用，不参与归属匹配"}
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cache_path
+
+
+_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v6-motives"
+
+
+def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict[str, Any]) -> Path | None:
+    """把已有细标签归类到 使用时刻/使用地点/行为，供消费者画像展示。
+
+    只做归类：不新增标签、不改写标签文字、不动统计与归属；模型返回清单之外
+    的标签一律丢弃。找不到可归类的标签时返回 None，画像保持空态。
+    """
+    if os.environ.get("REVIEW_INTELLIGENCE_PROFILE_DIMENSIONS", "1") == "0":
+        return None
+    label_counts: dict[str, int] = {}
+    for row in payload.get("aggregates") or []:
+        # 人群标签归"人物特征"，不进时刻/地点/行为的提炼，避免维度串表
+        if str(row.get("type") or "") == "persona":
+            continue
+        for fine in row.get("fine_labels") or []:
+            if not isinstance(fine, dict):
+                continue
+            name = str(fine.get("fine_label_zh") or fine.get("fine_label_en") or "").strip()
+            if name:
+                label_counts[name] = label_counts.get(name, 0) + int(fine.get("mention_count") or 0)
+    if not label_counts:
+        return None
+    settings = get_settings()
+    import requests  # 与本模块其它模型调用一致，函数内导入
+    model_id = str(getattr(settings, "review_intelligence_model_id", "") or "")
+    cache_path = directory / "enrichment" / "画像维度_提炼.json"
+    label_list = sorted(label_counts)
+    digest = hashlib.sha256(
+        (_PROFILE_DIMENSION_PROMPT_VERSION + json.dumps(label_list, ensure_ascii=False)).encode("utf-8")
+    ).hexdigest()
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("输入哈希") == digest and isinstance(cached.get("维度"), dict):
+                return cache_path
+        except Exception:  # noqa: BLE001 - 缓存坏了就重算
+            pass
+    prompt = (
+        "下面是评论分析已经产出的【细标签清单】，每个条目是「编号: 标签原文」。\n"
+        "请为下列四个维度各提炼出「互不相同的含义」，并给出每个含义对应的编号：\n"
+        "- 使用时刻：时间、季节、天气或时机线索\n"
+        "- 使用地点：地点、场所、区域线索\n"
+        "- 行为：用户实际操作或动作线索\n"
+        "- 购买动机：用户为什么选择或购买它（价值驱动，不是产品好在哪里的评价）\n"
+        "规则：\n"
+        "1. 每个维度最多 8 条，每条的含义必须与同维度其它条明显不同（表示同一个意思的标签要合并到同一条）。\n"
+        "2. 「含义」用不超过 12 个字概括，不要照抄某一条标签原文。\n"
+        "3. 「成员」只能写清单里真实存在的编号，同一个编号只能出现在一条里；不确定就不要写，宁可少写不凑数。\n"
+        "只输出 JSON，不要解释。格式：\n"
+        '{"使用时刻": [{"含义": "简短概括", "成员": [编号, 编号]}], "使用地点": [...], "行为": [...], "购买动机": [...]}\n\n'
+        + json.dumps({str(index): label for index, label in enumerate(label_list)}, ensure_ascii=False)
+    )
+    try:
+        response = requests.post(
+            settings.review_intelligence_model_endpoint,
+            json={
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "think": False,
+                "options": {"temperature": 0, "num_predict": 3000},
+            },
+            timeout=180,
+        )
+        envelope = response.json()
+    except Exception as exc:  # noqa: BLE001 - 画像提炼失败不影响主流程
+        _append_audit_event(job_id, "profile_dimension_model_failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
+        return None
+    content = ""
+    if isinstance(envelope, dict):
+        message = envelope.get("message") if isinstance(envelope.get("message"), dict) else {}
+        content = str(message.get("content") or envelope.get("response") or "")
+    cleaned = content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:  # noqa: BLE001 - 解析失败保持空态
+        _append_audit_event(job_id, "profile_dimension_model_unparsed", {"preview": cleaned[:160]})
+        return None
+    dimensions = parsed if isinstance(parsed, dict) else None
+    if isinstance(dimensions, dict) and isinstance(dimensions.get("维度"), dict):
+        dimensions = dimensions["维度"]
+    if not isinstance(dimensions, dict):
+        _append_audit_event(job_id, "profile_dimension_model_empty", {})
+        return None
+    cleaned_dimensions: dict[str, list[dict[str, Any]]] = {}
+    dropped: list[str] = []
+    used: set[str] = set()
+    for dimension in ("使用时刻", "使用地点", "行为", "购买动机"):
+        groups: list[dict[str, Any]] = []
+        for raw_group in dimensions.get(dimension) or []:
+            raw_entry = raw_group if isinstance(raw_group, dict) else {"成员": raw_group}
+            meaning = str(raw_entry.get("含义") or raw_entry.get("meaning") or "").strip()[:20]
+            members = raw_entry.get("成员") if isinstance(raw_entry.get("成员"), list) else [raw_entry.get("成员")]
+            group: list[str] = []
+            for item in members:
+                try:
+                    index = int(item)
+                except (TypeError, ValueError):
+                    dropped.append(str(item)[:24])
+                    continue
+                if index < 0 or index >= len(label_list):
+                    dropped.append(str(index))
+                    continue
+                label = label_list[index]
+                if label in used or label in group:
+                    continue
+                group.append(label)
+            if group:
+                used.update(group)
+                # 模型没给概括时用组内标签原文兜底，不编造新说法
+                groups.append({"含义": meaning or group[0], "成员": group})
+        cleaned_dimensions[dimension] = groups
+    if dropped:
+        _append_audit_event(job_id, "profile_dimension_invalid_indexes_dropped", {"dropped": dropped[:8]})
+    if not any(cleaned_dimensions.values()):
+        return None
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps({
+        "输入哈希": digest, "维度": cleaned_dimensions, "模型": model_id,
+        "prompt版本": _PROFILE_DIMENSION_PROMPT_VERSION,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
     return cache_path
 
 
@@ -3149,6 +3629,13 @@ def _route_variant_review_inputs(
     if model_fields_path is not None:
         command += ["--model-fields", str(model_fields_path)]
     _run(command)
+    if not include_parent_shared:
+        # 人工 ASIN 才额外生成"给人看"的规范属性（只写 enrichment 文件，不参与归属匹配）。
+        # 细分市场的属性以市场调研 JSON 为准，这里不生成、也不覆盖。
+        try:
+            _model_variant_display_fields(job_id, directory, list(parent_inputs))
+        except Exception as exc:  # noqa: BLE001 - 展示层失败不影响归属与后续分析
+            _append_audit_event(job_id, "variant_display_step_failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
     routed = json.loads(output.read_text(encoding="utf-8"))
     output_files = [str(Path(value)) for value in routed.get("输出文件", []) if Path(value).is_file()]
     # The router also writes a parent-only CSV for rows that cannot be
@@ -4484,7 +4971,9 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         label_map = enrichment_dir / "标签归一映射.json"
         consolidation_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
         safe_consolidation = bool(consolidation_metrics.get("consolidation_safe_mode"))
-        consolidation_concurrency = 1 if safe_consolidation else min(4, effective_concurrency)
+        # 归并最多并发 3 类，避免 5 类同时压满模型；安全模式仍单并发。
+        # 本地/远端都遵守该上限，超时由归并脚本的重试与 checkpoint 接管。
+        consolidation_concurrency = 1 if safe_consolidation else min(3, effective_concurrency)
         consolidate = [python, str(skill / "scripts" / "consolidate_labels.py"), "--input", str(result_json), "--output", str(label_map), "--endpoint", model_endpoint, "--model", model_id, "--model-version", model_version, "--concurrency", str(consolidation_concurrency), "--timeout-seconds", str(options.timeout_seconds), "--transport", model_transport]
         if safe_consolidation:
             consolidate += [
@@ -4552,6 +5041,18 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             "母标签归并模型": consolidation_models,
             "续跑是否切换模型": bool((get_job(job_id) or {}).get("metrics", {}).get("resume_model_changed")),
         }
+        if not market_mode:
+            # 消费者画像的时刻/地点/行为：把已有细标签归类提炼（只归类，不改统计）。
+            try:
+                _model_profile_dimension_mapping(job_id, directory, payload)
+            except Exception as exc:  # noqa: BLE001 - 画像提炼失败不影响主流程
+                _append_audit_event(job_id, "profile_dimension_step_failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
+            profile_map_path = directory / "enrichment" / "画像维度_提炼.json"
+            if profile_map_path.is_file():
+                try:
+                    payload["画像维度_提炼"] = json.loads(profile_map_path.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001 - 提炼数据坏了不影响主报告
+                    pass
         summary = _build_summary(payload)
         _supervise_hermes_stage(job_id, options, "aggregation", {
             "scenario_count": len(payload.get("场景与人群") or []),
@@ -4616,6 +5117,13 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             import logging as _lg5
             _lg5.getLogger("review_rag").warning("数据来源审计组装失败 job=%s: %s", job_id, _audit_exc)
         payload["summary"] = summary
+        display_fields_path = directory / "enrichment" / "变体属性_规范.json"
+        if display_fields_path.is_file() and not market_mode:
+            # 报表展示专用的规范属性（不参与归属匹配）；缺失时报告自动回退原口径。
+            try:
+                payload["变体属性_规范"] = json.loads(display_fields_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001 - 展示数据坏了不影响主报告
+                pass
         _write_json(result_json, payload)
         summary["kpis"]["raw_reviews"] = raw_review_count
         _update(job_id, stage="reporting", progress=88, message="正在生成中文工作簿和总结文档")
@@ -5835,6 +6343,7 @@ def _enrich_alex_scope(records: list[dict[str, Any]], report: dict[str, Any]) ->
     """Join imported Q&A to the task's provider-derived variant catalog without category-specific rules."""
     catalog = [row for row in (report.get("子体分类概览") or []) if isinstance(row, dict)]
     by_child: dict[str, dict[str, Any]] = {}
+    by_parent: dict[str, dict[str, Any]] = {}
     parents: set[str] = set()
     children_by_parent: defaultdict[str, list[str]] = defaultdict(list)
     aggregate_asins = {str(row.get("asin") or "").upper() for row in (report.get("aggregates") or []) if isinstance(row, dict)}
@@ -5843,6 +6352,7 @@ def _enrich_alex_scope(records: list[dict[str, Any]], report: dict[str, Any]) ->
         parent = str(row.get("父体ASIN") or row.get("父ASIN") or "").upper().strip()
         if parent:
             parents.add(parent)
+            by_parent.setdefault(parent, row)
         if child and child != "未归属":
             by_child[child] = row
             if parent and child not in children_by_parent[parent]:
@@ -5889,14 +6399,15 @@ def _enrich_alex_scope(records: list[dict[str, Any]], report: dict[str, Any]) ->
             item["asin_path"] = str(row.get("层级路径") or " > ".join(value for value in (parent, asin) if value))
             item["scope_status"] = "子体明确"
         elif asin and asin in parents:
+            parent_row = by_parent.get(asin) or {}
             item["parent_asin"] = item.get("parent_asin") or asin
             item["asin_path"] = asin
             item["scope_child_asins"] = "、".join(children_by_parent.get(asin, []))
             item["scope_status"] = "父体共享"
             # 父ASIN也做属性解析，不要跳过：用父ASIN自己的标题+子ASIN属性合并
-            xydc_variant_parent = row.get("西柚变体字段") or {}
-            xydc_detail_parent = row.get("西柚商品详情字段") or {}
-            dynamic_attrs_list_parent = row.get("动态筛选属性") or []
+            xydc_variant_parent = parent_row.get("西柚变体字段") or {}
+            xydc_detail_parent = parent_row.get("西柚商品详情字段") or {}
+            dynamic_attrs_list_parent = parent_row.get("动态筛选属性") or []
             dynamic_attrs_parent = {}
             if isinstance(dynamic_attrs_list_parent, list):
                 for it in dynamic_attrs_list_parent:
@@ -5906,8 +6417,8 @@ def _enrich_alex_scope(records: list[dict[str, Any]], report: dict[str, Any]) ->
                 for k, v in dynamic_attrs_parent.items():
                     if k not in xydc_detail_parent:
                         xydc_detail_parent[k] = v
-            title_parent = row.get("商品标题") or ""
-            manual_parent = row.get("人工确认属性") or {}
+            title_parent = parent_row.get("商品标题") or ""
+            manual_parent = parent_row.get("人工确认属性") or {}
             merged_parent, src_parent, conf_parent = _merge_variant_attributes(
                 xydc_variant_parent, xydc_detail_parent, title_parent, manual_parent
             )

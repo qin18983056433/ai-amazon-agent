@@ -182,27 +182,71 @@ const overviewGroups = computed(() => {
   if (!summary) return []
   const source = (key: string) => Array.isArray(summary[key]) ? summary[key] : []
   const profile = source('consumer_profile')
-  const profileGroup = (key: string, title: string, icon: string) => ({ key, title, icon, tone: 'persona', items: profile.filter((item: any) => String(item?.dimension || item?.画像维度 || '').includes(key)) })
+  const rateOf = (item: any) => Number(item?.rate ?? item?.占比 ?? item?.category_rate ?? item?.mention_rate ?? 0)
+  const countOf = (item: any) => Number(item?.count ?? item?.mention_count ?? item?.提及次数 ?? 0)
+  const profileGroup = (key: string, title: string, icon: string) => {
+    const rows = profile.filter((item: any) => String(item?.dimension || item?.画像维度 || '').trim() === key || String(item?.dimension || item?.画像维度 || '').trim() === `使用${key}`)
+    const merged = new Map<string, any>()
+    rows.forEach((item: any) => {
+      const name = String(item?.name || item?.描述 || item?.label || '暂无可用数据').trim()
+      const current = merged.get(name)
+      if (!current) merged.set(name, { ...item, name, count: countOf(item), fine_labels: item.fine_labels || [] })
+      else {
+        current.count = countOf(current) + countOf(item)
+        current.fine_labels = [...(Array.isArray(current.fine_labels) ? current.fine_labels : []), ...(Array.isArray(item.fine_labels) ? item.fine_labels : [])]
+      }
+    })
+    const mergedRows = [...merged.values()]
+    const total = mergedRows.reduce((sum, item) => sum + countOf(item), 0)
+    mergedRows.forEach(item => { item.rate = total > 0 ? countOf(item) / total : 0 })
+    return { key: `profile-${key}`, title, icon, tone: 'persona', items: mergedRows.sort((a: any, b: any) => rateOf(b) - rateOf(a) || countOf(b) - countOf(a)) }
+  }
+  const sorted = (items: any[]) => [...items].sort((a, b) => rateOf(b) - rateOf(a) || countOf(b) - countOf(a))
+  const mergeMotives = (items: any[]) => {
+    const merged = new Map<string, any>()
+    items.forEach((item: any) => {
+      const name = String(item?.name || item?.描述 || item?.label || item?.购买动机 || '').trim()
+      if (!name) return
+      const current = merged.get(name)
+      if (!current) merged.set(name, { ...item, name, count: countOf(item), fine_labels: item.fine_labels || [] })
+      else {
+        current.count = countOf(current) + countOf(item)
+        current.fine_labels = [...(Array.isArray(current.fine_labels) ? current.fine_labels : []), ...(Array.isArray(item.fine_labels) ? item.fine_labels : [])]
+      }
+    })
+    const rows = [...merged.values()]
+    const total = rows.reduce((sum, item) => sum + countOf(item), 0)
+    rows.forEach(item => { item.rate = total > 0 ? countOf(item) / total : 0 })
+    return sorted(rows)
+  }
   const groups = [
-    ...(profile.length ? [profileGroup('人物特征', '人物特征', '♙'), profileGroup('时刻', '使用时刻', '◷'), profileGroup('地点', '使用地点', '⌖'), profileGroup('行为', '行为', '↗')] : [
+    ...(profile.length ? [profileGroup('人物特征', '人物特征', '♙'), profileGroup('时刻', '使用时刻', '◷'), profileGroup('地点', '使用地点', '⌖'), profileGroup('行为', '行为', '↗'), { key: 'scene', title: '使用场景', icon: '⌖', tone: 'scene', items: sorted(source('top_scenes')) }] : [
       { key: 'persona', title: '消费者画像', icon: '♙', tone: 'persona', items: source('top_personas') },
       { key: 'scene', title: '使用场景', icon: '⌖', tone: 'scene', items: source('top_scenes') },
     ]),
-    { key: 'unmet', title: '未满足的需求', icon: '↗', tone: 'unmet', items: source('top_unmet') },
-    { key: 'selling', title: '好评', icon: '＋', tone: 'selling', items: source('top_selling') },
-    { key: 'pain', title: '差评', icon: '−', tone: 'pain', items: source('top_pains') },
-    { key: 'difference', title: '购买动机', icon: '▣', tone: 'difference', items: source('purchase_motives').length ? source('purchase_motives') : source('core_differences') },
+    { key: 'unmet', title: '未满足的需求', icon: '↗', tone: 'unmet', items: sorted(source('top_unmet')) },
+    { key: 'selling', title: '好评', icon: '＋', tone: 'selling', items: sorted(source('top_selling')) },
+    { key: 'pain', title: '差评', icon: '−', tone: 'pain', items: sorted(source('top_pains')) },
+    { key: 'difference', title: '购买动机', icon: '▣', tone: 'difference', items: mergeMotives(source('purchase_motives')) },
   ]
   // 购买动机必须有真实来源（问答/评论需求洞察或有效对比数据）；
   // 没有数据时不渲染空板块，避免把比较结果误当成购买动机。
   return groups.filter(group => group.key !== 'difference' || group.items.length > 0)
 })
 const overviewPercent = (item: any) => `${(Number(item?.rate || 0) * 100).toFixed(2)}%`
+const profileOverviewGroups = computed(() => overviewGroups.value.filter(group => group.key.startsWith('profile-')))
+const nonProfileOverviewGroups = computed(() => overviewGroups.value.filter(group => !group.key.startsWith('profile-')))
 const overviewReason = (item: any) => {
   const fine = Array.isArray(item?.fine_labels)
     ? item.fine_labels.filter((entry: any) => entry?.name).map((entry: any) => `${entry.name}（${entry.count || 0}次）`).join('、')
     : ''
   return String(item?.overall_reason || item?.reason || item?.summary || item?.description || (fine ? `涉及细标签：${fine}` : ''))
+}
+const overviewMotiveReason = (item: any) => {
+  const fine = Array.isArray(item?.fine_labels)
+    ? item.fine_labels.filter((entry: any) => entry?.name || entry?.fine_label_zh || entry?.fine_label_en).sort((a: any, b: any) => Number(b?.count || b?.mention_count || 0) - Number(a?.count || a?.mention_count || 0)).slice(0, 5).map((entry: any) => `${entry.name || entry.fine_label_zh || entry.fine_label_en}（${entry.count || entry.mention_count || 0}次）`).join('、')
+    : String(item?.fine_labels || item?.细标签 || '')
+  return fine ? `细标签：${fine}` : String(item?.description || item?.summary || item?.reason || '暂无细标签描述')
 }
 
 function onFiles(event: Event) {
@@ -565,13 +609,26 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
         <article><small>有效评论</small><strong>{{ job.summary.kpis.effective_reviews }}</strong></article>
       </div>
       <div class="result-overview-grid">
-        <article v-for="group in overviewGroups" :key="group.key" class="result-card" :class="`result-card-${group.tone}`">
+        <article v-if="profileOverviewGroups.length" class="result-card result-card-persona profile-overview-card">
+          <header><span class="result-icon">♙</span><h3>消费者画像</h3><span class="result-card-menu">⌘</span></header>
+          <div class="profile-overview-grid">
+            <section v-for="group in profileOverviewGroups" :key="group.key" class="profile-subcard">
+              <h4><span class="result-icon">{{ group.icon }}</span>{{ group.title }}</h4>
+              <div v-for="(item, index) in group.items.slice(0, 5)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
+                <strong :title="item.name">{{ item.name }}</strong>
+                <div class="result-rate"><span>{{ overviewPercent(item) }}</span><i><em :style="{ width: barWidth(item.rate || 0) }"></em></i></div>
+              </div>
+              <div v-if="!group.items.length" class="result-empty">暂无可用数据</div>
+            </section>
+          </div>
+        </article>
+        <article v-for="group in nonProfileOverviewGroups" :key="group.key" class="result-card" :class="`result-card-${group.tone}`">
           <header><span class="result-icon">{{ group.icon }}</span><h3>{{ group.title }}</h3><span class="result-card-menu">⌘</span></header>
           <div class="result-card-head"><span>描述</span><span>占比</span><span>原因</span></div>
           <div v-for="(item, index) in group.items.slice(0, 5)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
             <strong :title="item.name">{{ item.name }}</strong>
             <div class="result-rate"><span>{{ overviewPercent(item) }}</span><i><em :style="{ width: barWidth(item.rate || 0) }"></em></i></div>
-            <p :title="overviewReason(item)">{{ overviewReason(item) }}</p>
+            <p :title="group.key === 'difference' ? overviewMotiveReason(item) : overviewReason(item)">{{ group.key === 'difference' ? overviewMotiveReason(item) : overviewReason(item) }}</p>
           </div>
           <div v-if="!group.items.length" class="result-empty">暂无可用数据</div>
         </article>
@@ -653,9 +710,12 @@ input:focus,select:focus{outline:none;border-color:#8b5cf6;box-shadow:0 0 0 3px 
 .result-card{min-width:0;border:1px solid rgba(148,163,184,.16);border-radius:14px;background:rgba(2,6,23,.28);overflow:hidden}
 .result-card header{display:flex;align-items:center;gap:9px;padding:15px 16px;border-bottom:1px solid rgba(148,163,184,.13)}
 .result-card header h3{margin:0;font-size:15px;color:#f8fafc}.result-icon{display:grid;place-items:center;width:22px;height:22px;color:#93c5fd;font-size:18px}.result-card-menu{margin-left:auto;color:#64748b;font-size:15px}
+.profile-overview-card{grid-column:1/-1}.profile-overview-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:rgba(148,163,184,.12)}.profile-subcard{min-width:0;background:rgba(2,6,23,.24)}.profile-subcard h4{display:flex;align-items:center;gap:7px;margin:0;padding:13px 16px;color:#e2e8f0;font-size:13px;border-bottom:1px solid rgba(148,163,184,.12)}.profile-subcard h4 .result-icon{font-size:15px;width:18px;height:18px}.profile-subcard .result-row{grid-template-columns:minmax(90px,1fr) 84px;}.profile-subcard .result-row p{grid-column:1/-1;padding-left:2px}.profile-subcard .result-card-head{display:none}
 .result-card-head,.result-row{display:grid;grid-template-columns:minmax(120px,1fr) 94px minmax(180px,1.8fr);gap:12px;align-items:start}
 .result-card-head{padding:10px 16px;color:#cbd5e1;font-size:12px;font-weight:700}.result-row{padding:10px 16px;border-top:1px solid rgba(148,163,184,.1);font-size:12px}.result-row strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e2e8f0;font-weight:600}.result-row p{margin:0;white-space:normal;overflow-wrap:anywhere;word-break:break-word;color:#cbd5e1;line-height:1.65;min-width:0}.result-rate{display:flex;align-items:center;gap:6px;color:#cbd5e1}.result-rate>span{width:46px;text-align:right}.result-rate i{display:block;height:7px;flex:1;background:rgba(96,165,250,.18);border-radius:99px;overflow:hidden}.result-rate em{display:block;height:100%;background:#60a5fa;border-radius:99px}.result-card-selling .result-icon{color:#34d399}.result-card-selling .result-rate em{background:#22c55e}.result-card-pain .result-icon{color:#fb7185}.result-card-pain .result-rate em{background:#fb7185}.result-card-unmet .result-icon{color:#fbbf24}.result-card-unmet .result-rate em{background:#f59e0b}.result-card-difference .result-icon{color:#c4b5fd}.result-card-difference .result-rate em{background:#8b5cf6}
 @media(max-width:860px){.result-overview-grid{grid-template-columns:1fr}.result-card-head,.result-row{grid-template-columns:minmax(110px,1fr) 86px minmax(130px,1.4fr)}}
+@media(max-width:860px){.profile-overview-grid{grid-template-columns:1fr 1fr}}
+@media(max-width:560px){.profile-overview-grid{grid-template-columns:1fr}}
 @media(max-width:560px){.result-card-head{display:none}.result-row{grid-template-columns:1fr 86px;gap:8px}.result-row p{grid-column:1/-1;padding-left:2px}.result-rate{justify-content:flex-end}}
 .downloads button{transition:transform .15s,background .2s;}
 .downloads button:hover{transform:translateY(-1px);}

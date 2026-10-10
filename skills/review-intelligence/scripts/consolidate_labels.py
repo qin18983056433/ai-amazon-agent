@@ -468,7 +468,7 @@ def _can_use_global_taxonomy(model: str, rows: list[dict[str, Any]]) -> bool:
 
 
 def _request_with_retry(
-    transport, request: dict[str, Any], timeout: float, validator, max_attempts: int = 2,
+    transport, request: dict[str, Any], timeout: float, validator, max_attempts: int = 3,
 ) -> Any:
     last_error: Exception | None = None
     current_request = request
@@ -476,7 +476,7 @@ def _request_with_retry(
     for attempt in range(max_attempts):
         try:
             return validator(_parse_response(transport(current_request, timeout)))
-        except ProviderOutputError as exc:
+        except (ProviderOutputError, TimeoutError, ConnectionError) as exc:
             last_error = exc
             if attempt < max_attempts - 1:
                 repair_detail = str(exc)[:600]
@@ -489,6 +489,11 @@ def _request_with_retry(
                     if "generic catch-all" in repair_detail else ""
                 )
                 repair_messages = [*request["messages"]]
+                if isinstance(exc, (TimeoutError, ConnectionError)):
+                    repair_messages.append({
+                        "role": "user",
+                        "content": "The previous request timed out or lost connection. Retry the exact same JSON task; do not change the requested labels or schema.",
+                    })
                 if syntax_only:
                     repair_messages.extend([
                         {"role": "assistant", "content": exc.raw_text[:50_000]},
