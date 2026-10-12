@@ -5041,18 +5041,18 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             "母标签归并模型": consolidation_models,
             "续跑是否切换模型": bool((get_job(job_id) or {}).get("metrics", {}).get("resume_model_changed")),
         }
-        if not market_mode:
-            # 消费者画像的时刻/地点/行为：把已有细标签归类提炼（只归类，不改统计）。
+        # 消费者画像的时刻/地点/行为：把已有细标签归类提炼（只归类，不改统计）。
+        # 人工 ASIN 与细分市场任务都需要，不再按市场模式跳过。
+        try:
+            _model_profile_dimension_mapping(job_id, directory, payload)
+        except Exception as exc:  # noqa: BLE001 - 画像提炼失败不影响主流程
+            _append_audit_event(job_id, "profile_dimension_step_failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
+        profile_map_path = directory / "enrichment" / "画像维度_提炼.json"
+        if profile_map_path.is_file():
             try:
-                _model_profile_dimension_mapping(job_id, directory, payload)
-            except Exception as exc:  # noqa: BLE001 - 画像提炼失败不影响主流程
-                _append_audit_event(job_id, "profile_dimension_step_failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
-            profile_map_path = directory / "enrichment" / "画像维度_提炼.json"
-            if profile_map_path.is_file():
-                try:
-                    payload["画像维度_提炼"] = json.loads(profile_map_path.read_text(encoding="utf-8"))
-                except Exception:  # noqa: BLE001 - 提炼数据坏了不影响主报告
-                    pass
+                payload["画像维度_提炼"] = json.loads(profile_map_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001 - 提炼数据坏了不影响主报告
+                pass
         summary = _build_summary(payload)
         _supervise_hermes_stage(job_id, options, "aggregation", {
             "scenario_count": len(payload.get("场景与人群") or []),
