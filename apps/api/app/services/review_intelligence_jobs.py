@@ -2862,11 +2862,11 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
             record["evidence_ids"] = sorted({str(x) for x in record["evidence_ids"] if x})
             record["reason"] = ""
             profile_rows.append(record)
-    # 使用时刻/使用地点/行为：由模型把已有细标签归类提炼（只归类，不改统计）。
+    # 四块画像：由模型按类型从细标签里提炼（只归类，不改统计；人物特征走人群类标签）。
     dimension_map = payload.get("画像维度_提炼") or {}
     dimension_groups = dimension_map.get("维度") if isinstance(dimension_map, dict) else None
     if isinstance(dimension_groups, dict):
-        for dimension in ("使用时刻", "使用地点", "行为"):
+        for dimension in ("人物特征", "使用时刻", "使用地点", "行为"):
             groups = dimension_groups.get(dimension) or []
             if not isinstance(groups, list):
                 continue
@@ -3460,37 +3460,57 @@ def _model_variant_display_fields(
     return cache_path
 
 
-_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v6-motives"
+_PROFILE_DIMENSION_HINTS = {
+    "人物特征": "使用者身份或人群线索",
+    "使用时刻": "时间、季节、天气或时机线索",
+    "使用地点": "地点、场所、区域线索",
+    "行为": "用户实际操作或动作线索",
+    "购买动机": "用户为什么选择或购买它（价值驱动）",
+}
+
+
+_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v11-bytype"
 
 
 def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict[str, Any]) -> Path | None:
-    """把已有细标签归类到 使用时刻/使用地点/行为，供消费者画像展示。
+    """按维度从"对应类型"的细标签里提炼条目（只归类，不改统计与归属）。
 
-    只做归类：不新增标签、不改写标签文字、不动统计与归属；模型返回清单之外
-    的标签一律丢弃。找不到可归类的标签时返回 None，画像保持空态。
+    - 人物特征          <- persona 类标签
+    - 使用时刻/地点/行为 <- scenario 类标签
+    - 购买动机          <- selling_point + pain_point + unmet_need 类标签
+    每类标签单独一次调用（输入小、输出稳定）；要求同义/近义必须归并；不设条数上限。
     """
     if os.environ.get("REVIEW_INTELLIGENCE_PROFILE_DIMENSIONS", "1") == "0":
         return None
-    label_counts: dict[str, int] = {}
+    labels_by_type: dict[str, dict[str, int]] = {}
     for row in payload.get("aggregates") or []:
-        # 人群标签归"人物特征"，不进时刻/地点/行为的提炼，避免维度串表
-        if str(row.get("type") or "") == "persona":
+        row_type = str(row.get("type") or "")
+        if not row_type:
             continue
+        bucket = labels_by_type.setdefault(row_type, {})
         for fine in row.get("fine_labels") or []:
             if not isinstance(fine, dict):
                 continue
             name = str(fine.get("fine_label_zh") or fine.get("fine_label_en") or "").strip()
             if name:
-                label_counts[name] = label_counts.get(name, 0) + int(fine.get("mention_count") or 0)
-    if not label_counts:
+                bucket[name] = bucket.get(name, 0) + int(fine.get("mention_count") or 0)
+    if not labels_by_type:
         return None
     settings = get_settings()
     import requests  # 与本模块其它模型调用一致，函数内导入
     model_id = str(getattr(settings, "review_intelligence_model_id", "") or "")
     cache_path = directory / "enrichment" / "画像维度_提炼.json"
-    label_list = sorted(label_counts)
+    calls = (
+        (("人物特征",), ("persona",), "人群身份类标签"),
+        (("使用时刻", "使用地点", "行为"), ("scenario",), "使用场景类标签"),
+        (("购买动机",), ("selling_point", "pain_point", "unmet_need"), "卖点、痛点与未满足需求类标签"),
+    )
+    digest_input = {
+        ",".join(dimensions): sorted({label for row_type in types for label in (labels_by_type.get(row_type) or {})})
+        for dimensions, types, _ in calls
+    }
     digest = hashlib.sha256(
-        (_PROFILE_DIMENSION_PROMPT_VERSION + json.dumps(label_list, ensure_ascii=False)).encode("utf-8")
+        (_PROFILE_DIMENSION_PROMPT_VERSION + json.dumps(digest_input, ensure_ascii=False, sort_keys=True)).encode("utf-8")
     ).hexdigest()
     if cache_path.is_file():
         try:
@@ -3499,92 +3519,108 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
                 return cache_path
         except Exception:  # noqa: BLE001 - 缓存坏了就重算
             pass
-    prompt = (
-        "下面是评论分析已经产出的【细标签清单】，每个条目是「编号: 标签原文」。\n"
-        "请为下列四个维度各提炼出「互不相同的含义」，并给出每个含义对应的编号：\n"
-        "- 使用时刻：时间、季节、天气或时机线索\n"
-        "- 使用地点：地点、场所、区域线索\n"
-        "- 行为：用户实际操作或动作线索\n"
-        "- 购买动机：用户为什么选择或购买它（价值驱动，不是产品好在哪里的评价）\n"
-        "规则：\n"
-        "1. 每个维度最多 8 条，每条的含义必须与同维度其它条明显不同（表示同一个意思的标签要合并到同一条）。\n"
-        "2. 「含义」用不超过 12 个字概括，不要照抄某一条标签原文。\n"
-        "3. 「成员」只能写清单里真实存在的编号，同一个编号只能出现在一条里；不确定就不要写，宁可少写不凑数。\n"
-        "只输出 JSON，不要解释。格式：\n"
-        '{"使用时刻": [{"含义": "简短概括", "成员": [编号, 编号]}], "使用地点": [...], "行为": [...], "购买动机": [...]}\n\n'
-        + json.dumps({str(index): label for index, label in enumerate(label_list)}, ensure_ascii=False)
-    )
-    try:
-        response = requests.post(
-            settings.review_intelligence_model_endpoint,
-            json={
-                "model": model_id,
-                "messages": [{"role": "user", "content": prompt}],
-                "stream": False,
-                "think": False,
-                "options": {"temperature": 0, "num_predict": 3000},
-            },
-            timeout=180,
-        )
-        envelope = response.json()
-    except Exception as exc:  # noqa: BLE001 - 画像提炼失败不影响主流程
-        _append_audit_event(job_id, "profile_dimension_model_failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
-        return None
-    content = ""
-    if isinstance(envelope, dict):
-        message = envelope.get("message") if isinstance(envelope.get("message"), dict) else {}
-        content = str(message.get("content") or envelope.get("response") or "")
-    cleaned = content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    try:
-        parsed = json.loads(cleaned)
-    except Exception:  # noqa: BLE001 - 解析失败保持空态
-        _append_audit_event(job_id, "profile_dimension_model_unparsed", {"preview": cleaned[:160]})
-        return None
-    dimensions = parsed if isinstance(parsed, dict) else None
-    if isinstance(dimensions, dict) and isinstance(dimensions.get("维度"), dict):
-        dimensions = dimensions["维度"]
-    if not isinstance(dimensions, dict):
-        _append_audit_event(job_id, "profile_dimension_model_empty", {})
-        return None
     cleaned_dimensions: dict[str, list[dict[str, Any]]] = {}
-    dropped: list[str] = []
-    used: set[str] = set()
-    for dimension in ("使用时刻", "使用地点", "行为", "购买动机"):
-        groups: list[dict[str, Any]] = []
-        for raw_group in dimensions.get(dimension) or []:
-            raw_entry = raw_group if isinstance(raw_group, dict) else {"成员": raw_group}
-            meaning = str(raw_entry.get("含义") or raw_entry.get("meaning") or "").strip()[:20]
-            members = raw_entry.get("成员") if isinstance(raw_entry.get("成员"), list) else [raw_entry.get("成员")]
-            group: list[str] = []
-            for item in members:
-                try:
-                    index = int(item)
-                except (TypeError, ValueError):
-                    dropped.append(str(item)[:24])
-                    continue
-                if index < 0 or index >= len(label_list):
-                    dropped.append(str(index))
-                    continue
-                label = label_list[index]
-                if label in used or label in group:
-                    continue
-                group.append(label)
-            if group:
-                used.update(group)
-                # 模型没给概括时用组内标签原文兜底，不编造新说法
-                groups.append({"含义": meaning or group[0], "成员": group})
-        cleaned_dimensions[dimension] = groups
-    if dropped:
-        _append_audit_event(job_id, "profile_dimension_invalid_indexes_dropped", {"dropped": dropped[:8]})
+    failed_scopes: list[str] = []
+    for dimensions, types, description in calls:
+        label_counts: dict[str, int] = {}
+        for row_type in types:
+            for label, count in (labels_by_type.get(row_type) or {}).items():
+                label_counts[label] = label_counts.get(label, 0) + int(count)
+        if not label_counts:
+            continue
+        label_list = sorted(label_counts)
+        prompt = (
+            "严格只输出 JSON（不要解释文字、不要 Markdown 标题或列表）。\n"
+            f"下面是评论分析产出的【{description}】（格式：编号|标签原文）。\n"
+            "请提炼出互不相同的条目，并给出每条包含的编号：\n"
+            + "".join("- " + dim + "：" + _PROFILE_DIMENSION_HINTS.get(dim, "") + "\n" for dim in dimensions)
+            + "规则：\n"
+            "1. 同一个意思或相近意思的标签必须归并成同一条（同义/近义不许拆开、不许重复出现）。\n"
+            "2. 「含义」用不超过 12 个字概括，不要照抄某一条标签原文。\n"
+            "3. 「成员」只能写清单里真实存在的编号，同一个编号只能出现在一条里；不确定就不要写，宁可少写不凑数。\n"
+            "格式：" + json.dumps({dim: [{"含义": "简短概括", "成员": ["编号"]}] for dim in dimensions}, ensure_ascii=False) + "\n\n"
+            "标签清单：\n" + "\n".join(f"{index}|{label}" for index, label in enumerate(label_list))
+            + "\n\n再次强调：只输出上面的 JSON，不要任何解释文字。"
+        )
+        try:
+            response = requests.post(
+                settings.review_intelligence_model_endpoint,
+                json={
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": False,
+                    "think": False,
+                    # 每类标签一次调用，组数多、成员列表长；给足输出预算避免被截断
+                    "options": {"temperature": 0, "num_predict": 12000},
+                },
+                timeout=300,
+            )
+            envelope = response.json()
+        except Exception as exc:  # noqa: BLE001 - 该类提炼失败不影响其它维度
+            _append_audit_event(job_id, "profile_dimension_model_failed", {"scope": description, "error": f"{type(exc).__name__}: {exc}"[:200]})
+            failed_scopes.append(description)
+            continue
+        content = ""
+        if isinstance(envelope, dict):
+            message = envelope.get("message") if isinstance(envelope.get("message"), dict) else {}
+            content = str(message.get("content") or envelope.get("response") or "")
+        cleaned = content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        try:
+            parsed = json.loads(cleaned)
+        except Exception:  # noqa: BLE001 - 解析失败就跳过这一类
+            _append_audit_event(job_id, "profile_dimension_model_unparsed", {"scope": description, "preview": cleaned[:160]})
+            failed_scopes.append(description)
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("维度"), dict):
+            parsed = parsed["维度"]
+        if not isinstance(parsed, dict):
+            continue
+        dropped: list[str] = []
+        for dimension in dimensions:
+            groups: list[dict[str, Any]] = []
+            used: set[str] = set()
+            for raw_group in parsed.get(dimension) or []:
+                raw_entry = raw_group if isinstance(raw_group, dict) else {"成员": raw_group}
+                meaning = str(raw_entry.get("含义") or raw_entry.get("meaning") or "").strip()[:20]
+                members = raw_entry.get("成员") if isinstance(raw_entry.get("成员"), list) else [raw_entry.get("成员")]
+                group: list[str] = []
+                for item in members:
+                    try:
+                        index = int(item)
+                    except (TypeError, ValueError):
+                        dropped.append(str(item)[:24])
+                        continue
+                    if index < 0 or index >= len(label_list):
+                        dropped.append(str(index))
+                        continue
+                    label = label_list[index]
+                    if label in used or label in group:
+                        continue
+                    group.append(label)
+                if group:
+                    used.update(group)
+                    groups.append({"含义": meaning or group[0], "成员": group})
+            if groups:
+                cleaned_dimensions[dimension] = groups
+        if dropped:
+            _append_audit_event(job_id, "profile_dimension_invalid_indexes_dropped", {"scope": description, "dropped": dropped[:8]})
     if not any(cleaned_dimensions.values()):
         return None
+    if failed_scopes:
+        # 有失败时先落盘但不写缓存键，下次重算会重新尝试失败的类别
+        _append_audit_event(job_id, "profile_dimension_partial", {"failed": failed_scopes})
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps({
+            "输入哈希": "", "维度": cleaned_dimensions, "模型": model_id,
+            "prompt版本": _PROFILE_DIMENSION_PROMPT_VERSION, "未完成": failed_scopes,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        return cache_path
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps({
         "输入哈希": digest, "维度": cleaned_dimensions, "模型": model_id,
         "prompt版本": _PROFILE_DIMENSION_PROMPT_VERSION,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     return cache_path
-
 
 def _route_variant_review_inputs(
     job_id: str,
