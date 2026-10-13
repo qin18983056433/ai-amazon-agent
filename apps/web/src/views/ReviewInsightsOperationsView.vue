@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { abandonReviewJob, cancelReviewJob, createReviewJob, downloadReviewFile, getCompletedMarketResearchJobs, getMarketResearchSegments, getMarketSegmentAsins, getReviewJob, pauseReviewJob, retryReviewJob, type MarketResearchJobSummary, type ReviewJobOptions, type ReviewJobStatus } from '../api/reviewIntelligenceJobs'
 import AiAssistantOrb from '../components/AiAssistantOrb.vue'
+import { generateAlexQuestions, getAlexQuestions, type AlexQuestionItem } from '../api/reviewIntelligenceJobs'
 import { fetchMe } from '../api/auth'
 
 const options = reactive<ReviewJobOptions>({
@@ -68,6 +69,38 @@ const targetAsinCount = computed(() => {
   if (options.market_analysis_mode === 'market' && marketAsins.value.length > 0) return marketAsins.value.length
   return 1 + (options.competitor_asins || []).length
 })
+
+// 问答集：两个模型出题 + 去重；生成后自动写入总报表「问答集」表，人工问答与自动问答共用同一份题
+const questionSet = ref<AlexQuestionItem[]>([])
+const generatingQuestions = ref(false)
+const generalQuestionCount = computed(() => questionSet.value.filter((item) => item?.类型 === '通用').length)
+
+async function loadQuestionSet() {
+  if (!job.value?.job_id) { questionSet.value = []; return }
+  try {
+    const result = await getAlexQuestions(job.value.job_id)
+    questionSet.value = Array.isArray(result?.items) ? result.items : []
+  } catch {
+    questionSet.value = []
+  }
+}
+
+async function generateQuestionSet() {
+  if (!job.value?.job_id || generatingQuestions.value) return
+  generatingQuestions.value = true
+  try {
+    const result = await generateAlexQuestions(job.value.job_id)
+    questionSet.value = Array.isArray(result?.items) ? result.items : []
+    job.value = await getReviewJob(job.value.job_id)
+  } catch (e: any) {
+    window.alert(`问答集生成失败：${String(e?.message || e || '')}`)
+  } finally {
+    generatingQuestions.value = false
+  }
+}
+
+onMounted(() => { loadQuestionSet() })
+watch(() => job.value?.job_id, () => { loadQuestionSet() })
 
 async function loadMarketJobs() {
   try {
@@ -604,6 +637,16 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
 
     <section v-if="job?.status === 'completed' && job.summary" class="results">
       <div class="section-title"><div><span>03</span><h2>结果一览</h2></div><small>完整结果请下载工作簿</small></div>
+      <div class="question-set-bar">
+        <div class="question-set-text">
+          <strong>问答集（购买前调研问题）</strong>
+          <small>两个模型出题 + 去重；生成后自动写入本任务总报表的「问答集」表。人工照此去问 Rufus/Alex，自动问答也复用这同一份题目。</small>
+        </div>
+        <button type="button" class="question-set-btn" :disabled="generatingQuestions" @click="generateQuestionSet">
+          {{ generatingQuestions ? '生成中（约 1~3 分钟）' : (questionSet.length ? `重新生成（现有 ${questionSet.length} 题）` : '生成问答集') }}
+        </button>
+        <span v-if="questionSet.length" class="question-set-count">共 {{ questionSet.length }} 题 · 通用 {{ generalQuestionCount }} / 产品特殊 {{ questionSet.length - generalQuestionCount }}</span>
+      </div>
       <div class="kpis">
         <article><small>原始评论</small><strong>{{ job.summary.kpis.raw_reviews }}</strong></article>
         <article><small>有效评论</small><strong>{{ job.summary.kpis.effective_reviews }}</strong></article>
@@ -719,6 +762,13 @@ input:focus,select:focus{outline:none;border-color:#8b5cf6;box-shadow:0 0 0 3px 
 @media(max-width:560px){.result-card-head{display:none}.result-row{grid-template-columns:1fr 86px;gap:8px}.result-row p{grid-column:1/-1;padding-left:2px}.result-rate{justify-content:flex-end}}
 .downloads button{transition:transform .15s,background .2s;}
 .downloads button:hover{transform:translateY(-1px);}
+.question-set-bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:14px;padding:12px 16px;border:1px solid rgba(139,92,246,.28);border-radius:12px;background:rgba(139,92,246,.08)}
+.question-set-text{display:flex;flex-direction:column;gap:3px;min-width:260px;flex:1}
+.question-set-text strong{color:#e2e8f0;font-size:13.5px}
+.question-set-text small{color:#94a3b8;font-size:11.5px;line-height:1.5}
+.question-set-btn{background:linear-gradient(135deg,#8b5cf6,#7c3aed);color:#fff;border:none;padding:8px 18px;border-radius:9px;cursor:pointer;font-size:13px;white-space:nowrap}
+.question-set-btn:disabled{opacity:.55;cursor:not-allowed}
+.question-set-count{color:#22d3ee;font-size:12px;white-space:nowrap}
 .drop-zone{transition:border-color .2s,background .2s;}
 .drop-zone:hover{border-color:#8b5cf6;background:rgba(139,92,246,.08);}
 .segmented button{transition:background .15s,color .15s;}

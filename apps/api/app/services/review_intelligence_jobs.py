@@ -299,6 +299,11 @@ _FILE_LOCKS: defaultdict[str, threading.RLock] = defaultdict(threading.RLock)
 _ALEX_AUTO_THREADS: dict[str, threading.Thread] = {}
 _ALEX_AUTO_LOCK = threading.Lock()
 _ALEX_AUTO_GATE = threading.Semaphore(1)
+# 单通道排队：本机同一时间只能跑一个 Rufus/Alex 采集（共用一个浏览器会话）。
+# 等待者按先来后到排在这里，位置会写进状态消息，让第二个用户看到"排队中"而不是以为卡死。
+_ALEX_AUTO_WAITING: list[str] = []
+# 当前真正占着浏览器通道的任务（用于算"前面还有几个"）
+_ALEX_AUTO_HOLDER: str | None = None
 
 
 class JobPausedError(RuntimeError):
@@ -1362,6 +1367,8 @@ def _queue_loop() -> None:
         try:
             settings = get_settings()
             jobs_root = _root() / "jobs"
+            # 采集看守：断点说在跑、线程却没了的任务在这里自愈（内部 60 秒节流）。
+            _reconcile_alex_auto_threads()
             records = _load_persisted_queue_records(jobs_root)
             reconciled = False
             for record in records:
@@ -2207,6 +2214,11 @@ def _drop_inspect_dump(output: Path) -> None:
         logger.warning("清理工作簿自检转储失败 %s: %s", dump.name, exc)
 
 
+# 归并的每类请求都要喂入该类型的全部细标签，单类耗时远高于批次分析；
+# 这里给归并一个独立的固定超时，不跟随「单批超时」设置（两者口径不同）。
+_CONSOLIDATION_TIMEOUT_SECONDS = 600
+
+
 def _run_label_consolidation_with_progress(
     command: list[str], job_id: str, partial_path: Path, *, env_overrides: dict[str, str] | None = None,
 ) -> None:
@@ -2865,6 +2877,11 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
     # 四块画像：由模型按类型从细标签里提炼（只归类，不改统计；人物特征走人群类标签）。
     dimension_map = payload.get("画像维度_提炼") or {}
     dimension_groups = dimension_map.get("维度") if isinstance(dimension_map, dict) else None
+    if isinstance(dimension_groups, dict) and (dimension_groups.get("人物特征") or []):
+        # 提炼已经给出「人物特征」时，不要再叠加 15 维的「人群母标签」行：
+        # 两套组名讲的是同一批人（例如「园艺与农业」+「园丁及园艺爱好者」），
+        # 并存就会在报表里表现为"近义重复"。人物特征以提炼结果为准。
+        profile_rows = [row for row in profile_rows if str(row.get("dimension") or "") != "人物特征"]
     if isinstance(dimension_groups, dict):
         for dimension in ("人物特征", "使用时刻", "使用地点", "行为"):
             groups = dimension_groups.get(dimension) or []
@@ -2922,7 +2939,8 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
                     ][:24],
                 })
             dimension_total = sum(int(item["count"]) for item in built)
-            for item_row in sorted(built, key=lambda entry: -int(entry["count"]))[:8]:
+            # 不设条数上限：完整输出该维度的全部组（上层只负责排序）
+            for item_row in sorted(built, key=lambda entry: -int(entry["count"])):
                 profile_rows.append({
                     "name": item_row["name"],
                     "count": int(item_row["count"]),
@@ -3004,7 +3022,7 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
                 ][:24],
             })
         motive_total = sum(int(motive["count"]) for motive in built_motives)
-        for motive in sorted(built_motives, key=lambda entry: -int(entry["count"]))[:5]:
+        for motive in sorted(built_motives, key=lambda entry: -int(entry["count"])):
             motive_rows.append({
                 "name": motive["name"],
                 "type": "购买动机",
@@ -3465,11 +3483,22 @@ _PROFILE_DIMENSION_HINTS = {
     "使用时刻": "时间、季节、天气或时机线索",
     "使用地点": "地点、场所、区域线索",
     "行为": "用户实际操作或动作线索",
-    "购买动机": "用户为什么选择或购买它（价值驱动）",
+    "购买动机": (
+        "用户为什么选择或购买它（价值驱动）。必须按买家在意的【具体维度】分开成组；"
+        "具体是哪些维度由【本品类的评论证据】决定，不同品类差别很大，不要硬套举例："
+        "例如质量与做工、耐用寿命、外观设计、尺寸规格、安装或使用难易、"
+        "价格与性价比、与描述一致、包装物流、售后体验等；"
+        "不要把其中任何两项合并成一组"
+    ),
 }
 
+# 「通用/其他」这类笼统组名对下游没有意义：模型偶尔会把不属于本维度的标签
+# 塞进这种组（例如把「在各种户外条件下可靠表现」同时放进时刻/地点/行为）。
+# 解析后统一剔除整组并留审计，不硬塞进别的具体组，避免污染那个组的统计。
+_PROFILE_GENERIC_GROUP_WORDS = ("通用", "其他", "各类", "综合", "笼统", "未分类")
 
-_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v11-bytype"
+
+_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v32-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella"
 
 
 def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict[str, Any]) -> Path | None:
@@ -3500,6 +3529,31 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
     import requests  # 与本模块其它模型调用一致，函数内导入
     model_id = str(getattr(settings, "review_intelligence_model_id", "") or "")
     cache_path = directory / "enrichment" / "画像维度_提炼.json"
+
+    def _invoke(prompt_text: str) -> str:
+        """单次调用本地模型；format=json 让服务端做 JSON 约束解码，杜绝括号不配对/尾逗号这类非法输出。"""
+        response = requests.post(
+            settings.review_intelligence_model_endpoint,
+            json={
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt_text}],
+                "stream": False,
+                "think": False,
+                # 每类标签一次调用，组数多、成员列表长；给足输出预算避免被截断。
+                # 服务端默认窗口只有 32768；「购买动机」一次要喂 1491 条标签（实测输入
+                # 15123 tokens），场景类还实测过 41677 tokens 的输出，49152 会被截断，
+                # 因此给 65536（配合「每维度≤15组」约束，实际输出只有万字符量级）。
+                "format": "json",
+                "options": {"temperature": 0, "num_predict": 60000, "num_ctx": 65536},
+            },
+            timeout=300,
+        )
+        envelope = response.json()
+        body = ""
+        if isinstance(envelope, dict):
+            message = envelope.get("message") if isinstance(envelope.get("message"), dict) else {}
+            body = str(message.get("content") or envelope.get("response") or "")
+        return body.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     calls = (
         (("人物特征",), ("persona",), "人群身份类标签"),
         (("使用时刻", "使用地点", "行为"), ("scenario",), "使用场景类标签"),
@@ -3537,69 +3591,136 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
             + "规则：\n"
             "1. 同一个意思或相近意思的标签必须归并成同一条（同义/近义不许拆开、不许重复出现）。\n"
             "2. 「含义」用不超过 12 个字概括，不要照抄某一条标签原文。\n"
-            "3. 「成员」只能写清单里真实存在的编号，同一个编号只能出现在一条里；不确定就不要写，宁可少写不凑数。\n"
-            "格式：" + json.dumps({dim: [{"含义": "简短概括", "成员": ["编号"]}] for dim in dimensions}, ensure_ascii=False) + "\n\n"
+            "3. 「成员」只能写清单里真实存在的编号，同一个维度内同一个编号只能出现在一条里；不确定就不要写，宁可少写不凑数。\n"
+            "4. 禁止用「通用」「其他」「各类」「综合」这类笼统组名；"
+            "任何能被更具体说法替代的概括词都不许当组名"
+            "（例如「节日」要写成具体是哪个节日，「各类活动」要写成具体活动，"
+            "「多个场景」要写成具体场景）；"
+            "成员指向明显不同要点的必须分到不同组（同义/近义仍要合并，两者不冲突）。\n"
+            "5. 同一维度内组名不许意思重复：两个组名若表达同一个意思（例如「价格实惠」和「性价比高」），"
+            "必须合并成同一个组名。\n"
+            "6. 组数不限：只要指向不同的对象、场景或目的，就必须拆成不同的组；"
+            "同一种动作作用在明显不同的对象上，也必须拆开，"
+            "不许用一个「大类动作 + 大类对象」的组名把几十个不同对象一网打尽"
+            "（判断标准：一个组名如果占该维度成员的一半以上，基本就是拆得不够）。"
+            "每个组名都必须具体、能直接指导业务动作。\n"
+            "7. 同一个维度内不要重复写同一个编号；但不同维度之间可以共用编号——"
+            "时刻、地点、行为是三个不同视角，同一条评论可以同时提供时间线索、场所线索和动作线索，"
+            "三边都要填满，并各自按自己的视角拆细，不要因为「已在别的维度用过」就跳过。\n"
+            "格式：\n"
+            + json.dumps({dim: [{"含义": "简短概括", "成员": ["编号"]}] for dim in dimensions}, ensure_ascii=False) + "\n\n"
             "标签清单：\n" + "\n".join(f"{index}|{label}" for index, label in enumerate(label_list))
             + "\n\n再次强调：只输出上面的 JSON，不要任何解释文字。"
         )
-        try:
-            response = requests.post(
-                settings.review_intelligence_model_endpoint,
-                json={
-                    "model": model_id,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                    "think": False,
-                    # 每类标签一次调用，组数多、成员列表长；给足输出预算避免被截断
-                    "options": {"temperature": 0, "num_predict": 12000},
-                },
-                timeout=300,
-            )
-            envelope = response.json()
-        except Exception as exc:  # noqa: BLE001 - 该类提炼失败不影响其它维度
-            _append_audit_event(job_id, "profile_dimension_model_failed", {"scope": description, "error": f"{type(exc).__name__}: {exc}"[:200]})
+        parsed: Any = None
+        cleaned = ""
+        # format=json 已挡掉非法语法，剩下的失败多为长度截断或服务端抖动，因此重试一次
+        for attempt in range(2):
+            try:
+                cleaned = _invoke(prompt)
+            except Exception as exc:  # noqa: BLE001 - 该类提炼失败不影响其它维度
+                cleaned = ""
+                _append_audit_event(job_id, "profile_dimension_model_failed", {"scope": description, "error": f"{type(exc).__name__}: {exc}"[:200]})
+            if cleaned:
+                # 兜底清洗：模型仍可能写尾随逗号（严格 JSON 不允许）
+                cleaned = re.sub(r",(\s*[\]}])", r"\1", cleaned)
+                try:
+                    parsed = json.loads(cleaned)
+                    break
+                except Exception:  # noqa: BLE001
+                    parsed = None
+            if attempt == 0:
+                _append_audit_event(job_id, "profile_dimension_model_retry", {"scope": description, "chars": len(cleaned)})
+        if parsed is None:
+            # 两次都拿不到完整 JSON：尽量保留已完整的组（截断修复）
+            repaired = None
+            cut = len(cleaned)
+            while cleaned and cut > 0:
+                cut = cleaned.rfind("}", 0, cut)
+                if cut <= 0:
+                    break
+                try:
+                    repaired = json.loads(cleaned[:cut] + "]}")
+                    break
+                except Exception:
+                    continue
+            if repaired is None:
+                _append_audit_event(job_id, "profile_dimension_model_unparsed", {"scope": description, "preview": cleaned[:160]})
+                failed_scopes.append(description)
+                continue
+            _append_audit_event(job_id, "profile_dimension_model_truncated_repaired", {"scope": description, "kept_chars": cut})
             failed_scopes.append(description)
-            continue
-        content = ""
-        if isinstance(envelope, dict):
-            message = envelope.get("message") if isinstance(envelope.get("message"), dict) else {}
-            content = str(message.get("content") or envelope.get("response") or "")
-        cleaned = content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        try:
-            parsed = json.loads(cleaned)
-        except Exception:  # noqa: BLE001 - 解析失败就跳过这一类
-            _append_audit_event(job_id, "profile_dimension_model_unparsed", {"scope": description, "preview": cleaned[:160]})
-            failed_scopes.append(description)
-            continue
+            parsed = repaired
         if isinstance(parsed, dict) and isinstance(parsed.get("维度"), dict):
             parsed = parsed["维度"]
         if not isinstance(parsed, dict):
             continue
         dropped: list[str] = []
+        # 时刻/地点/行为是三个不同视角，允许同一条评论的编号同时出现在不同维度；
+        # 去重只在一个维度内部做（同一个维度里同一个编号只算一次）。
         for dimension in dimensions:
             groups: list[dict[str, Any]] = []
             used: set[str] = set()
-            for raw_group in parsed.get(dimension) or []:
-                raw_entry = raw_group if isinstance(raw_group, dict) else {"成员": raw_group}
-                meaning = str(raw_entry.get("含义") or raw_entry.get("meaning") or "").strip()[:20]
-                members = raw_entry.get("成员") if isinstance(raw_entry.get("成员"), list) else [raw_entry.get("成员")]
-                group: list[str] = []
-                for item in members:
+            raw_mapping = parsed.get(dimension)
+            if isinstance(raw_mapping, dict):
+                # 新格式：编号 -> 组名（输出更紧凑，避免超长被截断）
+                buckets: dict[str, list[str]] = {}
+                for raw_index, raw_name in raw_mapping.items():
                     try:
-                        index = int(item)
+                        index = int(raw_index)
                     except (TypeError, ValueError):
-                        dropped.append(str(item)[:24])
+                        dropped.append(str(raw_index)[:24])
                         continue
                     if index < 0 or index >= len(label_list):
                         dropped.append(str(index))
                         continue
-                    label = label_list[index]
-                    if label in used or label in group:
+                    name = str(raw_name or "").strip()[:20]
+                    if not name:
                         continue
-                    group.append(label)
-                if group:
-                    used.update(group)
-                    groups.append({"含义": meaning or group[0], "成员": group})
+                    label = label_list[index]
+                    if label in used:
+                        continue
+                    used.add(label)
+                    buckets.setdefault(name, []).append(label)
+                groups.extend({"含义": name, "成员": members} for name, members in buckets.items())
+            else:
+                # 兼容旧格式（每组含成员编号数组）
+                for raw_group in raw_mapping or []:
+                    raw_entry = raw_group if isinstance(raw_group, dict) else {"成员": raw_group}
+                    meaning = str(raw_entry.get("含义") or raw_entry.get("meaning") or "").strip()[:20]
+                    members = raw_entry.get("成员") if isinstance(raw_entry.get("成员"), list) else [raw_entry.get("成员")]
+                    group: list[str] = []
+                    for item in members:
+                        try:
+                            index = int(item)
+                        except (TypeError, ValueError):
+                            dropped.append(str(item)[:24])
+                            continue
+                        if index < 0 or index >= len(label_list):
+                            dropped.append(str(index))
+                            continue
+                        label = label_list[index]
+                        if label in used or label in group:
+                            continue
+                        group.append(label)
+                    if group:
+                        used.update(group)
+                        groups.append({"含义": meaning or group[0], "成员": group})
+            if groups:
+                # 剔除笼统组名：这类组装的通常是不属于本维度的标签，
+                # 硬塞进任何具体组都会污染那个组的统计，因此整组省略并留痕。
+                kept_groups: list[dict[str, Any]] = []
+                generic_groups: list[dict[str, Any]] = []
+                for group in groups:
+                    if any(word in str(group.get("含义") or "") for word in _PROFILE_GENERIC_GROUP_WORDS):
+                        generic_groups.append({"含义": group.get("含义"), "成员数": len(group.get("成员") or [])})
+                    else:
+                        kept_groups.append(group)
+                if generic_groups:
+                    groups = kept_groups
+                    _append_audit_event(job_id, "profile_dimension_generic_groups_dropped", {
+                        "scope": description, "dimension": dimension, "dropped": generic_groups,
+                    })
             if groups:
                 cleaned_dimensions[dimension] = groups
         if dropped:
@@ -5007,10 +5128,13 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         label_map = enrichment_dir / "标签归一映射.json"
         consolidation_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
         safe_consolidation = bool(consolidation_metrics.get("consolidation_safe_mode"))
-        # 归并最多并发 3 类，避免 5 类同时压满模型；安全模式仍单并发。
-        # 本地/远端都遵守该上限，超时由归并脚本的重试与 checkpoint 接管。
-        consolidation_concurrency = 1 if safe_consolidation else min(3, effective_concurrency)
-        consolidate = [python, str(skill / "scripts" / "consolidate_labels.py"), "--input", str(result_json), "--output", str(label_map), "--endpoint", model_endpoint, "--model", model_id, "--model-version", model_version, "--concurrency", str(consolidation_concurrency), "--timeout-seconds", str(options.timeout_seconds), "--transport", model_transport]
+        # 本地单卡同一时刻只能真跑一个请求：并发 >1 只会互相拖、更容易整类超时
+        # （实测 5 类全灭就是这么来的）。因此本地模型固定单并发，只有远端兼容端点才允许并发。
+        consolidation_concurrency = (
+            1 if (safe_consolidation or model_transport != "openai-compatible") else min(3, effective_concurrency)
+        )
+        consolidation_timeout = _CONSOLIDATION_TIMEOUT_SECONDS
+        consolidate = [python, str(skill / "scripts" / "consolidate_labels.py"), "--input", str(result_json), "--output", str(label_map), "--endpoint", model_endpoint, "--model", model_id, "--model-version", model_version, "--concurrency", str(consolidation_concurrency), "--timeout-seconds", str(consolidation_timeout), "--transport", model_transport]
         if safe_consolidation:
             consolidate += [
                 "--taxonomy-chunk-size", str(int(consolidation_metrics.get("consolidation_taxonomy_chunk") or 30)),
@@ -8649,8 +8773,36 @@ def alex_qa_auto_status(job_id: str) -> dict[str, Any]:
 
 
 def _save_alex_auto_state(job_id: str, state: dict[str, Any]) -> None:
+    """保存采集断点，且保证"保存失败"不会把采集线程带走。
+
+    实测故障（2026-10-12 d031f078）：断点写入撞上文件锁抛异常，异常穿透到线程外层，
+    线程直接结束、状态却留在 running，任务从此不再推进。因此这里最多重试 3 次，
+    仍失败就退化成旁路标记文件 + 审计（绝不向外抛），交给看守线程去对账。
+    """
     state["updated_at"] = datetime.now(timezone.utc).isoformat()
-    _write_json(_alex_auto_state_path(job_id), state)
+    path = _alex_auto_state_path(job_id)
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            _write_json(path, state)
+            return
+        except Exception as exc:  # noqa: BLE001 - 保存失败不能让采集线程死掉
+            last_error = exc
+            time.sleep(0.2 * (attempt + 1))
+    try:
+        _write_json(path.with_name(path.name + ".recovery.json"), {
+            "at": datetime.now(timezone.utc).isoformat(),
+            "error": f"{type(last_error).__name__}: {last_error}"[:200],
+            "state": state,
+        })
+    except Exception:  # noqa: BLE001 - 旁路也写不了就只能记审计
+        pass
+    try:
+        _append_audit_event(job_id, "alex_auto_state_save_failed", {
+            "error": f"{type(last_error).__name__}: {last_error}"[:200],
+        })
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _alex_auto_callback_path(job_id: str, question_id: str) -> Path:
@@ -8684,6 +8836,320 @@ def handle_alex_auto_callback(job_id: str, payload: dict[str, Any]) -> dict[str,
         "received_at": datetime.now(timezone.utc).isoformat(),
     })
     return {"accepted": True, "question_id": qid}
+
+
+_ALEX_QUESTION_TOPICS = (
+    "购买决策顾虑", "用户画像", "适用场景", "规格兼容",
+    "好评点", "差评点", "质量风险", "改进期待",
+)
+def _alex_question_prompt(context: dict[str, Any], candidate_count: int) -> str:
+    return (
+        "你是亚马逊购买前问答调研规划器。下面是一次评论分析的范围与结构化属性（不含评论正文）。\n"
+        f"请生成 {candidate_count} 个互不重复、每条不超过 500 字符、可直接询问 Amazon Rufus/Alex 的问题。\n"
+        "每条问题必须带两个标签：\n"
+        f"- scope：只能是「通用」或「产品特殊」（通用=任何同类产品都该问；产品特殊=必须结合本次的规格/尺寸/形状/材质等具体值才有意义）\n"
+        f"- topic：只能是下列之一：{'、'.join(_ALEX_QUESTION_TOPICS)}\n"
+        "要求：\n"
+        "1. 8 个 topic 每个至少 2 条候选，不要全挤在质量或差评。\n"
+        "2. 「购买决策顾虑」只问买之前的犹豫（价格值不值、要不要买、担心什么），不要写成本品与竞品对比两套题。\n"
+        "3. 「产品特殊」的问题里要带上本次数据里的具体值（例如尺寸、形状、材质、包装数量）。\n"
+        "4. 每条问题都必须自带品类方向：题面要点明「是什么品类的东西 + 关键规格特征」"
+        "（写法示例：品类名 + 该品类最关键的一两个规格，具体用词必须按本次分析的真实产品写），"
+        "让 Rufus 只看问题就知道在问哪一类产品；"
+        "禁止出现「这个产品」「这款」「这类产品」等没有品类指向的模糊说法。\n"
+        "5. 不得编造产品事实，不得要求登录信息，不得调用工具。\n"
+        "只返回严格 JSON：{\"questions\":[{\"question\":\"...\",\"scope\":\"通用\",\"topic\":\"好评点\"}]}\n\n"
+        + json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def _alex_parse_candidates(payload: Any, source: str) -> list[dict[str, str]]:
+    if not isinstance(payload, dict):
+        return []
+    values = payload.get("questions")
+    if not isinstance(values, list):
+        return []
+    items: list[dict[str, str]] = []
+    for value in values:
+        if isinstance(value, dict):
+            question = str(value.get("question") or value.get("query") or "").strip()
+            scope = str(value.get("scope") or "").strip()
+            topic = str(value.get("topic") or "").strip()
+        else:
+            question, scope, topic = str(value or "").strip(), "", ""
+        if not question or len(question) > 500:
+            continue
+        if scope not in {"通用", "产品特殊"}:
+            scope = "通用"
+        topic = _alex_topic_of(topic)
+        items.append({"question": question, "scope": scope, "topic": topic, "source": source})
+    return items
+
+
+def _alex_topic_of(raw: str) -> str:
+    """把模型写出的 topic 说法（可能有变体）归到 8 个标准 topic 上。"""
+    text = str(raw or "").strip()
+    if text in _ALEX_QUESTION_TOPICS:
+        return text
+    rules = (
+        ("购买决策顾虑", ("决策", "购买", "值不值", "要不要买", "价格顾虑")),
+        ("用户画像", ("画像", "人群", "受众", "使用者是谁")),
+        ("适用场景", ("场景", "用途", "使用场合")),
+        ("规格兼容", ("规格", "尺寸", "兼容", "适配", "型号")),
+        ("差评点", ("差评", "痛点", "抱怨", "不满")),
+        ("好评点", ("好评", "卖点", "满意", "称赞")),
+        ("质量风险", ("质量", "风险", "耐用", "生锈", "断裂")),
+        ("改进期待", ("改进", "期待", "建议", "缺什么", "功能缺失")),
+    )
+    for topic, keywords in rules:
+        if any(keyword in text for keyword in keywords):
+            return topic
+    return "好评点"
+
+
+def _alex_json_model_call(endpoint: str, model: str, prompt: str, *, api_key: str = "", transport: str = "ollama", timeout: float = 240) -> Any:
+    import requests  # 与本模块其它模型调用一致，函数内导入
+    if transport == "openai-compatible":
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        url = endpoint.rstrip("/")
+        if not url.endswith("/chat/completions"):
+            url = f"{url}/chat/completions"
+        response = requests.post(
+            url,
+            headers=headers,
+            json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2,
+                  "response_format": {"type": "json_object"}},
+            timeout=timeout,
+        )
+        envelope = response.json()
+        content = str(((envelope.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+    else:
+        response = requests.post(
+            endpoint,
+            json={"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False,
+                  "think": False, "options": {"temperature": 0.2, "num_predict": 3000}},
+            timeout=timeout,
+        )
+        envelope = response.json()
+        message = envelope.get("message") if isinstance(envelope.get("message"), dict) else {}
+        content = str(message.get("content") or envelope.get("response") or "")
+    cleaned = content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    return json.loads(cleaned)
+
+
+def _alex_rule_dedupe(items: list[dict[str, str]]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    kept: list[dict[str, str]] = []
+    dropped: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in items:
+        key = re.sub(r"[^\w\u4e00-\u9fff]+", "", str(item.get("question") or "").lower())
+        if not key or key in seen:
+            dropped.append({**item, "reason": "规则去重"})
+            continue
+        seen.add(key)
+        kept.append(item)
+    return kept, dropped
+
+
+def _alex_semantic_dedupe(items: list[dict[str, str]]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """让本地模型给出「与前面某题同义」的编号，同义题丢弃（保留先出现的）。"""
+    if len(items) < 3:
+        return items, []
+    settings = get_settings()
+    listing = {str(index): item["question"] for index, item in enumerate(items)}
+    prompt = (
+        "下面是候选调研问题清单（编号: 问题）。请找出「意思重复」的问题，只输出每个重复项对应的编号，"
+        "以及它重复于哪个更靠前的编号。\n"
+        "规则：意思相同或高度接近的都算重复；只输出重复项（每组保留编号最小的那条）；没有问题重复时返回空数组。\n"
+        "只输出 JSON：{\"duplicates\":[{\"index\":3,\"same_as\":1}]}\n\n"
+        + json.dumps(listing, ensure_ascii=False)
+    )
+    try:
+        parsed = _alex_json_model_call(
+            settings.review_intelligence_model_endpoint,
+            str(getattr(settings, "review_intelligence_model_id", "") or ""),
+            prompt,
+            # 本地模型被占用时快速放弃，交给远程模型做语义去重
+            timeout=45,
+        )
+    except Exception:  # noqa: BLE001 - 本地模型不可用时改用远程模型做语义去重
+        deepseek_base = str(getattr(settings, "deepseek_base_url", "") or "")
+        deepseek_key = str(getattr(settings, "deepseek_api_key", "") or "")
+        if not (deepseek_base and deepseek_key):
+            raise
+        parsed = _alex_json_model_call(
+            deepseek_base,
+            str(getattr(settings, "deepseek_flash_model_id", "") or ""),
+            prompt,
+            api_key=deepseek_key,
+            transport="openai-compatible",
+            timeout=120,
+        )
+    duplicated: dict[int, int] = {}
+    for entry in (parsed.get("duplicates") if isinstance(parsed, dict) else None) or []:
+        try:
+            index = int(entry.get("index"))
+            same_as = int(entry.get("same_as"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if 0 <= index < len(items) and 0 <= same_as < index:
+            duplicated[index] = same_as
+    # 模型容易过度合并：最多丢弃 30%，其余保留（宁多勿少，配额阶段再收敛）
+    max_drop = max(0, int(len(items) * 0.3))
+    if len(duplicated) > max_drop:
+        for index in sorted(duplicated)[max_drop:]:
+            duplicated.pop(index, None)
+    kept, dropped = [], []
+    for index, item in enumerate(items):
+        if index in duplicated:
+            dropped.append({**item, "reason": f"语义去重(同于#{duplicated[index]})"})
+        else:
+            kept.append(item)
+    return kept, dropped
+
+
+def _alex_quota_select(items: list[dict[str, str]], *, per_topic_cap: int = 8) -> list[dict[str, str]]:
+    """不设总条数上限：只做均衡——通用/产品特殊交替取，同一 topic 最多 per_topic_cap 条，避免扎堆。"""
+    universal = [item for item in items if item.get("scope") == "通用"]
+    special = [item for item in items if item.get("scope") == "产品特殊"]
+    chosen: list[dict[str, str]] = []
+    topic_count: dict[str, int] = {topic: 0 for topic in _ALEX_QUESTION_TOPICS}
+    while universal or special:
+        advanced = False
+        for pool in (universal, special):
+            while pool:
+                item = pool.pop(0)
+                if topic_count[item["topic"]] >= per_topic_cap:
+                    continue
+                topic_count[item["topic"]] += 1
+                chosen.append(item)
+                advanced = True
+                break
+        if not advanced:
+            break
+    return chosen
+
+
+def build_alex_question_set(job_id: str, context: dict[str, Any]) -> dict[str, Any] | None:
+    """两个模型各出候选 → 规则去重 → 语义去重 → 配额筛出 30 题（失败返回 None，调用方退回旧逻辑）。"""
+    settings = get_settings()
+    prompt = _alex_question_prompt(context, 20)
+    candidates: list[dict[str, str]] = []
+    deepseek_base = str(getattr(settings, "deepseek_base_url", "") or "")
+    deepseek_key = str(getattr(settings, "deepseek_api_key", "") or "")
+    if deepseek_base and deepseek_key:
+        try:
+            # 远程模型出更多候选，保证去重与配额之后仍能凑满 30 题
+            prompt = _alex_question_prompt(context, 20)
+            parsed = _alex_json_model_call(
+                deepseek_base,
+                str(getattr(settings, "deepseek_flash_model_id", "") or ""),
+                prompt,
+                api_key=deepseek_key,
+                transport="openai-compatible",
+                timeout=180,
+            )
+            candidates += _alex_parse_candidates(parsed, "deepseek")
+        except Exception as exc:  # noqa: BLE001
+            _append_audit_event(job_id, "alex_question_candidates_failed", {"model": "deepseek", "error": f"{type(exc).__name__}: {exc}"[:160]})
+            prompt = _alex_question_prompt(context, 20)
+    # 两个模型都要问满 20 条候选；本地模型不可用时只记审计事件，不拖住整条链路
+    try:
+        parsed = _alex_json_model_call(
+            settings.review_intelligence_model_endpoint,
+            str(getattr(settings, "review_intelligence_model_id", "") or ""),
+            prompt,
+            # 本地模型经常被其它任务占用：给它 45 秒，拿不到就直接用远程模型的候选
+            timeout=45,
+        )
+        candidates += _alex_parse_candidates(parsed, "qwen")
+    except Exception as exc:  # noqa: BLE001 - 单模型失败不影响另一路
+        _append_audit_event(job_id, "alex_question_candidates_failed", {
+            "model": "qwen", "hint": "本地模型可能被占用，已改用远程模型候选",
+            "error": f"{type(exc).__name__}: {exc}"[:160],
+        })
+    if len(candidates) < 10:
+        return None
+    kept, dropped = _alex_rule_dedupe(candidates)
+    try:
+        kept, semantic_dropped = _alex_semantic_dedupe(kept)
+    except Exception as exc:  # noqa: BLE001 - 语义去重失败就跳过，保留规则去重结果
+        _append_audit_event(job_id, "alex_question_semantic_dedupe_skipped", {"error": f"{type(exc).__name__}: {exc}"[:160]})
+        semantic_dropped = []
+    chosen = _alex_quota_select(kept)
+    if len(chosen) < 5:
+        return None
+    topic_cover = {topic: sum(1 for item in chosen if item["topic"] == topic) for topic in _ALEX_QUESTION_TOPICS}
+    return {
+        "生成时间": datetime.now(timezone.utc).isoformat(),
+        "候选数": {"qwen": sum(1 for item in candidates if item["source"] == "qwen"),
+                   "deepseek": sum(1 for item in candidates if item["source"] == "deepseek")},
+        "去重": {"规则": dropped, "语义": semantic_dropped},
+        "配额": {"通用": sum(1 for item in chosen if item["scope"] == "通用"),
+                 "产品特殊": sum(1 for item in chosen if item["scope"] == "产品特殊"),
+                 "topic覆盖": topic_cover,
+                 "说明": "不设总条数上限；同一 topic 最多 8 条，通用/产品特殊交替排布"},
+        "items": chosen,
+    }
+
+
+def _alex_questions_path(job_dir: Path) -> Path:
+    return _alex_qa_dir(job_dir) / "questions.json"
+
+
+def load_alex_question_set(job_id: str) -> dict[str, Any]:
+    """读取已生成的问答集（题目 + 类型 + 主题 + 来源）。"""
+    path = _alex_questions_path(_job_dir(job_id))
+    if not path.is_file():
+        return {"total": 0, "items": []}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - 文件坏了按没有处理
+        return {"total": 0, "items": []}
+    if not isinstance(doc, dict):
+        return {"total": 0, "items": []}
+    items = doc.get("题目") if isinstance(doc.get("题目"), list) else None
+    if not items:
+        # 兼容历史写法：早期自动链路只写了 items（question/scope/topic/source），
+        # 归一成「题目」结构，免得人工界面和总报表读到空。
+        raw_items = doc.get("items") if isinstance(doc.get("items"), list) else []
+        items = [
+            {"序号": index, "问题": str(item.get("question") or ""), "类型": str(item.get("scope") or ""),
+             "主题": str(item.get("topic") or ""), "来源": str(item.get("source") or "")}
+            for index, item in enumerate(raw_items, start=1) if isinstance(item, dict)
+        ]
+    return {"total": len(items or []), "items": items or [], "quota": doc.get("配额")}
+
+
+def generate_alex_question_set(
+    job_id: str, *, scope_mode: str = "product", filter_query: str = "", refresh_report: bool = True,
+) -> dict[str, Any]:
+    """手动生成问答集：落盘 questions.json，并把「问答集」表写进当前任务的评论分析总报表。"""
+    directory = _job_dir(job_id)
+    context = _alex_auto_plan_context(job_id, scope_mode, filter_query)
+    plan = build_alex_question_set(job_id, context)
+    if not plan or not plan.get("items"):
+        raise ValueError("问答集生成失败：两个模型都没有给出足够候选，请稍后重试")
+    numbered = [
+        {"序号": index, "问题": str(item["question"]), "类型": str(item["scope"]),
+         "主题": str(item["topic"]), "来源": str(item["source"])}
+        for index, item in enumerate(plan["items"], start=1)
+    ]
+    _write_json(_alex_questions_path(directory), {**plan, "题目": numbered})
+    if refresh_report:
+        result_path = directory / _DOWNLOADS["json"][0]
+        if result_path.is_file():
+            report = json.loads(result_path.read_text(encoding="utf-8"))
+            report["问答集"] = numbered
+            _write_json(result_path, report)
+            try:
+                _refresh_main_report_with_alex(job_id, report)
+            except Exception as exc:  # noqa: BLE001 - 报表刷新失败不影响题库落盘
+                _append_audit_event(job_id, "alex_question_report_refresh_failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
+    _append_audit_event(job_id, "alex_question_set_generated", {"count": len(numbered), "配额": plan.get("配额")})
+    return {"total": len(numbered), "items": numbered, "quota": plan.get("配额")}
 
 
 def _alex_auto_plan_context(job_id: str, scope_mode: str, filter_query: str) -> dict[str, Any]:
@@ -8790,6 +9256,16 @@ def _alex_cross_process_gate(job_id: str) -> Iterator[None]:
                 yield
                 return
         except OSError:
+            # 另一个后端进程正占着浏览器通道：把"排队中"写进状态（消息没变就不重复写，避免刷盘）
+            try:
+                queued_state = _read_json(_alex_auto_state_path(job_id))
+                if str(queued_state.get("status") or "") in {"queued", "running"}:
+                    queued_message = "排队中：浏览器通道被另一个采集任务占用，正在等待空闲后自动开始"
+                    if queued_state.get("message") != queued_message:
+                        queued_state.update(status="queued", message=queued_message)
+                        _save_alex_auto_state(job_id, queued_state)
+            except Exception:  # noqa: BLE001 - 写不进去也不影响排队等待
+                pass
             continue
 
 
@@ -9037,14 +9513,37 @@ def _alex_gateway_connection_failed(exc: Exception) -> bool:
 
 
 def _run_alex_auto(job_id: str) -> None:
+    global _ALEX_AUTO_HOLDER
     path = _alex_auto_state_path(job_id)
     acquired = False
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
         state.update(status="queued", message="正在等待本机 Hermes/Amazon 单通道队列")
         _save_alex_auto_state(job_id, state)
-        _ALEX_AUTO_GATE.acquire()
+        with _ALEX_AUTO_LOCK:
+            if job_id not in _ALEX_AUTO_WAITING:
+                _ALEX_AUTO_WAITING.append(job_id)
+        waited_seconds = 0
+        while not _ALEX_AUTO_GATE.acquire(timeout=3.0):
+            with _ALEX_AUTO_LOCK:
+                waiters_ahead = _ALEX_AUTO_WAITING.index(job_id) if job_id in _ALEX_AUTO_WAITING else 0
+                holder = _ALEX_AUTO_HOLDER
+            ahead = waiters_ahead + (1 if holder and holder != job_id else 0)
+            state.update(
+                status="queued",
+                message=(
+                    f"排队中：本机同一时间只能跑一个 Rufus/Alex 采集，前面还有 {ahead} 个任务；"
+                    f"轮到你会自动开始（已排队 {waited_seconds} 秒）"
+                    if ahead else "正在等待本机 Hermes/Amazon 单通道空闲，马上开始"
+                ),
+            )
+            _save_alex_auto_state(job_id, state)
+            waited_seconds += 3
         acquired = True
+        with _ALEX_AUTO_LOCK:
+            if job_id in _ALEX_AUTO_WAITING:
+                _ALEX_AUTO_WAITING.remove(job_id)
+            _ALEX_AUTO_HOLDER = job_id
         with _alex_cross_process_gate(job_id):
             state = json.loads(path.read_text(encoding="utf-8"))
             ready, reason = _alex_gateway_preflight()
@@ -9142,6 +9641,101 @@ def _run_alex_auto(job_id: str) -> None:
             _ALEX_AUTO_GATE.release()
         with _ALEX_AUTO_LOCK:
             _ALEX_AUTO_THREADS.pop(job_id, None)
+            if job_id in _ALEX_AUTO_WAITING:
+                _ALEX_AUTO_WAITING.remove(job_id)
+            if _ALEX_AUTO_HOLDER == job_id:
+                _ALEX_AUTO_HOLDER = None
+
+
+_ALEX_AUTO_RECONCILE_AT = 0.0
+
+
+def _reconcile_alex_auto_threads() -> int:
+    """看守：断点说"在跑"、内存里却没有采集线程 → 抢救回答并改成可续跑。
+
+    实测故障（2026-10-12 d031f078）：采集线程提前结束，状态却留在 running，回调信号
+    摆在目录里都没人消费，任务永远停在第 12 题。这里每 60 秒对账一次：
+    ① 先把已完成的远端 run 的回答存进问答库（不浪费已经产出的内容）；
+    ② 拿不到回答的题重置为待办；③ 按开关决定是否自动续跑。
+    """
+    global _ALEX_AUTO_RECONCILE_AT
+    now = time.monotonic()
+    if now - _ALEX_AUTO_RECONCILE_AT < 60:
+        return 0
+    _ALEX_AUTO_RECONCILE_AT = now
+    jobs_root = _root() / "jobs"
+    if not jobs_root.is_dir():
+        return 0
+    try:
+        auto_resume = bool(get_settings().review_intelligence_alex_resume_on_startup)
+    except Exception:  # noqa: BLE001
+        auto_resume = False
+    rescued = 0
+    for path in list(jobs_root.glob("*/alex_qa/auto-run.json")):
+        job_id = path.parents[1].name
+        try:
+            with _ALEX_AUTO_LOCK:
+                thread = _ALEX_AUTO_THREADS.get(job_id)
+                if thread is not None and thread.is_alive():
+                    continue
+                _ALEX_AUTO_THREADS.pop(job_id, None)
+            state = _read_json(path)
+            if str(state.get("status") or "") not in {"running", "queued"}:
+                continue
+            questions = [item for item in (state.get("questions") or []) if isinstance(item, dict)]
+            stuck = [item for item in questions if str(item.get("status")) == "running"]
+            if not stuck:
+                continue
+            for item in stuck:
+                run_id = str(item.get("hermes_run_id") or "")
+                answer = None
+                if run_id:
+                    info = None
+                    try:
+                        info = get_alex_acquisition_run(run_id)
+                    except Exception:  # noqa: BLE001 - 查不到就退回会话记录
+                        info = None
+                    if isinstance(info, dict) and str(info.get("status") or "").lower() == "completed":
+                        parsed = parse_alex_acquisition_run(info)
+                        if str(parsed.get("response") or parsed.get("answer") or "").strip():
+                            answer = parsed
+                    if answer is None:
+                        try:
+                            answer = recover_alex_acquisition_answer(run_id)
+                        except Exception:  # noqa: BLE001
+                            answer = None
+                text = str((answer or {}).get("response") or (answer or {}).get("answer") or "").strip()
+                item.pop("hermes_run_id", None)
+                item.pop("hermes_status", None)
+                if text:
+                    store_alex_qa(job_id, [{
+                        "question": str(item.get("question") or ""),
+                        "answer": text,
+                        "source": "Amazon Rufus/Alex自动采集",
+                    }], "Amazon Rufus/Alex自动采集")
+                    item.update(status="completed", error="")
+                    rescued += 1
+                else:
+                    item.update(status="pending", attempts=0, error="")
+            state.update(
+                status="queued" if auto_resume else "blocked",
+                message=("采集线程中断，已抢救的回答已保存；正在自动续跑" if auto_resume
+                         else "采集线程中断，已抢救的回答已保存；可点续跑继续"),
+            )
+            _save_alex_auto_state(job_id, state)
+            _append_audit_event(job_id, "alex_auto_reconciled", {
+                "rescued": rescued, "auto_resume": auto_resume, "stuck": len(stuck),
+            })
+            if auto_resume:
+                _launch_alex_auto(job_id)
+        except Exception as exc:  # noqa: BLE001 - 单个任务对账失败不影响其它任务
+            try:
+                _append_audit_event(job_id, "alex_auto_reconcile_failed", {
+                    "error": f"{type(exc).__name__}: {exc}"[:200],
+                })
+            except Exception:  # noqa: BLE001
+                pass
+    return rescued
 
 
 def _launch_alex_auto(job_id: str) -> None:
@@ -9157,7 +9751,33 @@ def _launch_alex_auto(job_id: str) -> None:
 def start_alex_qa_auto(job_id: str, request: Any) -> dict[str, Any]:
     questions = list(request.questions or [])
     if not questions:
-        questions = request_alex_question_plan(_alex_auto_plan_context(job_id, request.scope_mode, request.filter_query))
+        # 人工问答与自动问答共用同一份题：优先用已生成的问答集
+        stored = load_alex_question_set(job_id)
+        questions = [str(item.get("问题") or "") for item in (stored.get("items") or []) if str(item.get("问题") or "").strip()]
+    if not questions:
+        context = _alex_auto_plan_context(job_id, request.scope_mode, request.filter_query)
+        question_set = None
+        try:
+            # 新版：两个模型各出候选 → 规则/语义去重 → 按配额筛选（不设总数上限）。
+            # 必须走 generate_alex_question_set（手动按钮同一个函数），
+            # 这样落盘格式与「题目：序号/问题/类型/主题/来源」完全一致：
+            # 人工界面、总报表、以及下次自动问答复用，才都读得到同一份题。
+            question_set = generate_alex_question_set(
+                job_id, scope_mode=request.scope_mode, filter_query=request.filter_query,
+            )
+        except Exception as exc:  # noqa: BLE001 - 规划失败退回旧的 8 题逻辑，不阻断采集
+            _append_audit_event(job_id, "alex_question_plan_failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
+        if question_set and question_set.get("items"):
+            questions = [
+                str(item.get("问题") or "").strip()
+                for item in question_set["items"]
+                if str(item.get("问题") or "").strip()
+            ]
+            _append_audit_event(job_id, "alex_question_set_built", {
+                "count": len(questions), "配额": question_set.get("配额"),
+            })
+        else:
+            questions = request_alex_question_plan(context)
     state = _build_alex_plan_state(request, questions)
     _save_alex_auto_state(job_id, state)
     _append_audit_event(job_id, "alex_auto_planned", {"question_count": len(questions), "confirmed": bool(request.confirmed)})

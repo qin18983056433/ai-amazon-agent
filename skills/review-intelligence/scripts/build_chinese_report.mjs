@@ -1029,9 +1029,26 @@ if (purchaseMotiveRows.length) {
   writeLinkedTable(
     "购买动机",
     ["购买动机","提及次数","板块内占比","15维标签","关联标签","涉及ASIN"],
-    purchaseMotiveRows.map(row => [row[0], row[2], row[3], row[4], row[5], row[7], row[8]]),
+    // 表头是 6 列（购买动机/提及次数/板块内占比/15维标签/关联标签/涉及ASIN）；
+    // row[5] 与 row[7] 内容重复（都是同一批细标签名），只保留一列，避免值超宽触发工作簿自检。
+    purchaseMotiveRows.map(row => [row[0], row[2], row[3], row[4], row[5], row[8]]),
     [28, 12, 14, 22, 36, 22],
     purchaseMotiveRows.map(row => ({ keys: evidenceKeyList(row[9]), item: { asin: row[7], type_zh: row[1], name: row[0] } })),
+  );
+}
+// 问答集（购买前调研问题）：供人工手动问答与自动问答共用同一份题目
+const questionSetRows = Array.isArray(data?.问答集)
+  ? data.问答集
+  : (Array.isArray(data?.summary?.问答集) ? data.summary.问答集 : []);
+if (questionSetRows.length) {
+  writeTable(
+    "问答集",
+    ["序号", "问题", "类型", "主题", "来源"],
+    questionSetRows.map(item => [
+      item?.["序号"] ?? "", String(item?.["问题"] ?? ""), String(item?.["类型"] ?? ""),
+      String(item?.["主题"] ?? ""), String(item?.["来源"] ?? ""),
+    ]),
+    [8, 78, 14, 14, 12],
   );
 }
 if (variantComparisonRows.length) {

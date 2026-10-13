@@ -338,6 +338,32 @@ export async function resumeAlexAuto(jobId: string): Promise<AlexQaAutoStatus> {
   }))
 }
 
+export interface AlexQuestionItem {
+  序号: number
+  问题: string
+  类型: string
+  主题: string
+  来源: string
+}
+
+export interface AlexQuestionSet {
+  total: number
+  items: AlexQuestionItem[]
+  quota?: Record<string, unknown>
+}
+
+export async function getAlexQuestions(jobId: string): Promise<AlexQuestionSet> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa/questions`, {
+    method: 'GET', headers: authHeaders(),
+  }))
+}
+
+export async function generateAlexQuestions(jobId: string): Promise<AlexQuestionSet> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/alex-qa/questions`, {
+    method: 'POST', headers: authHeaders(),
+  }))
+}
+
 export async function downloadReviewFile(path: string): Promise<void> {
   const rawUrl = path.startsWith('http') ? path : `${API_BASE.replace(/\/$/, '')}${path}`
   const url = `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}_download=${Date.now()}`

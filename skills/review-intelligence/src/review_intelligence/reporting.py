@@ -13,10 +13,10 @@ TYPE_TITLES = {
 }
 
 
-def _format_asin_scope(payload: dict[str, Any]) -> tuple[str, str]:
-    """Format the report scope as parent ASIN (actually analyzed child ASINs)."""
-    product_asin = str(payload.get("产品ASIN") or "").strip()
-    competitors = [str(value).strip() for value in (payload.get("竞品ASIN") or []) if str(value).strip()]
+def _format_analysis_scope(payload: dict[str, Any]) -> str:
+    """把本次分析涉及的全部 ASIN 汇总成一行"分析范围"，不再区分产品与竞品。"""
+    asins = [str(payload.get("产品ASIN") or "").strip()]
+    asins += [str(value).strip() for value in (payload.get("竞品ASIN") or []) if str(value).strip()]
     groups: dict[str, list[str]] = {}
     child_to_parent: dict[str, str] = {}
     for row in payload.get("子体分类概览") or []:
@@ -32,26 +32,60 @@ def _format_asin_scope(payload: dict[str, Any]) -> tuple[str, str]:
             if child not in groups[parent]:
                 groups[parent].append(child)
 
+    parents: list[str] = []
+    for asin in asins:
+        if not asin:
+            continue
+        parent = child_to_parent.get(asin, asin)
+        if parent not in parents:
+            parents.append(parent)
+    if not parents:
+        parents = list(groups)
+
     def display(parent: str) -> str:
         children = [child for child in groups.get(parent, []) if child != parent]
         return f"{parent}（{'、'.join(children)}）" if children else parent
 
-    product_parent = child_to_parent.get(product_asin, product_asin)
-    competitor_parents: list[str] = []
-    for asin in competitors:
-        parent = child_to_parent.get(asin, asin)
-        if parent != product_parent and parent not in competitor_parents:
-            competitor_parents.append(parent)
-    if not competitor_parents and groups:
-        competitor_parents = [parent for parent in groups if parent != product_parent]
+    if not parents:
+        return "分析范围：未提供"
+    total_children = sum(len([c for c in groups.get(p, []) if c != p]) for p in parents)
+    listing = "；".join(display(parent) for parent in parents)
+    return f"分析范围：共 {len(parents)} 个父体 ASIN、{total_children} 个子体。{listing}"
 
-    product_display = display(product_parent) if product_parent else "未提供"
-    competitor_display = "；".join(display(parent) for parent in competitor_parents) or "无"
-    return product_display, competitor_display
+
+def _merge_rows_by_label(rows: list[dict[str, Any]], kind: str, analyzed: int) -> list[dict[str, Any]]:
+    """同一母标签跨 ASIN 合并成一条：提及数相加、细标签与证据合并、占比按全部评论重算。"""
+    merged: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("canonical_zh") or row.get("canonical_en") or "").strip()
+        if not name:
+            continue
+        record = merged.setdefault(name, {"name": name, "mentions": 0, "fine_labels": [], "evidence": []})
+        record["mentions"] += int(row.get("mention_count") or 0)
+        known = {str(x.get("fine_label_zh") or x.get("fine_label_en") or "") for x in record["fine_labels"] if isinstance(x, dict)}
+        for fine in row.get("fine_labels") or []:
+            if not isinstance(fine, dict):
+                continue
+            label = str(fine.get("fine_label_zh") or fine.get("fine_label_en") or "")
+            if label and label not in known:
+                known.add(label)
+                record["fine_labels"].append(fine)
+        record["evidence"].extend(str(x) for x in (row.get("evidence_review_keys") or []) if x)
+    for record in merged.values():
+        record["evidence"] = list(dict.fromkeys(record["evidence"]))
+        rate = (record["mentions"] / analyzed) if analyzed else 0.0
+        record["rate"] = rate
+        if kind in {"scenario", "persona"}:
+            record["confidence"] = "高" if record["mentions"] >= 5 else "中" if record["mentions"] >= 3 else "低"
+        else:
+            record["confidence"] = "高" if record["mentions"] >= 10 and rate >= 0.02 else "中" if record["mentions"] >= 3 and rate >= 0.01 else "低"
+    return sorted(merged.values(), key=lambda item: -int(item["mentions"]))
 
 
 def build_markdown(payload: dict[str, Any]) -> str:
-    product_display, competitor_display = _format_asin_scope(payload)
+    scope_line = _format_analysis_scope(payload)
     funnel = payload.get("评论漏斗") or {}
     model_state = payload.get("模型执行状态") or {}
     aggregates = payload.get("aggregates") or []
@@ -68,10 +102,9 @@ def build_markdown(payload: dict[str, Any]) -> str:
     skipped = int(model_state.get("failed_reviews") or 0) + int(model_state.get("skipped_reviews") or 0)
     lines = [
         "# 亚马逊评论分析业务报告", "",
-        "> 阅读顺序：先看执行摘要和五维结论，再看竞品差异，最后使用证据编号回到原评论核验。", "",
+        "> 阅读顺序：先看执行摘要和五维结论，最后使用证据编号回到原评论核验。", "",
         "## 一、执行摘要", "",
-        f"产品：{product_display}",
-        f"竞品：{competitor_display}",
+        scope_line,
         f"评论范围：原始 {raw_total} 条，去重后 {int(funnel.get('deduplicated_reviews') or analyzed)} 条，实际分析 {analyzed} 条。",
         f"执行结果：{'部分成功。所有比例只以成功分析评论为分母。' if skipped else '选中范围内评论已完成分析。'}",
         f"失败或跳过：{skipped} 条。",
@@ -85,36 +118,23 @@ def build_markdown(payload: dict[str, Any]) -> str:
         f"5. 实际分析：{analyzed} 条", "",
     ]
     section = 3
+    # 不区分产品/竞品：同一母标签跨全部 ASIN 合并成一条，占比按全部已分析评论重算
     for kind, title in TYPE_TITLES.items():
-        rows = sorted((x for x in aggregates if x.get("type") == kind), key=lambda x: x.get("mention_count", 0), reverse=True)[:10]
+        rows = _merge_rows_by_label([x for x in aggregates if x.get("type") == kind], kind, analyzed)[:10]
         lines += [f"## {section}、{title}", ""]
         section += 1
         if not rows:
             lines += ["本次评论中没有形成可靠结论。", ""]
             continue
         for rank, row in enumerate(rows, start=1):
-            fine = "、".join(x.get("fine_label_zh", "") for x in (row.get("fine_labels") or [])[:6] if x.get("fine_label_zh"))
-            evidence = "、".join(str(x) for x in (row.get("evidence_review_keys") or [])[:5])
+            fine = "、".join(str(x.get("fine_label_zh") or "") for x in (row.get("fine_labels") or [])[:6] if x.get("fine_label_zh"))
+            evidence = "、".join(str(x) for x in (row.get("evidence") or [])[:5])
             lines += [
-                f"{rank}. {row.get('canonical_zh') or row.get('canonical_en')}",
-                f"   数据：唯一提及 {int(row.get('mention_count') or 0)} 条；提及率 {float(row.get('mention_rate') or 0):.1%}；置信度 {row.get('confidence') or '未标注'}。",
+                f"{rank}. {row.get('name')}",
+                f"   数据：唯一提及 {int(row.get('mentions') or 0)} 条；提及率 {float(row.get('rate') or 0):.1%}；置信度 {row.get('confidence') or '未标注'}。",
                 f"   主要表达：{fine or '未提供'}。",
                 f"   证据编号：{evidence or '未提供'}。", "",
             ]
-    lines += [f"## {section}、产品与竞品关键差异", "", "产品与竞品分别按完整评论池统计；差异＝产品提及率－竞品评论池提及率。场景、人群和卖点的正负不代表产品好坏；证据不足的差异保留在结构化结果中，但不进入核心排行。", ""]
-    comparison = sorted(
-        (row for row in (payload.get("comparison") or []) if row.get("comparison_eligible") is True),
-        key=lambda x: float(x.get("comparison_score") or 0), reverse=True,
-    )[:12]
-    if not comparison:
-        lines += ["本次任务没有竞品，或暂无证据充分的可排行差异。", ""]
-    for rank, row in enumerate(comparison, start=1):
-        lines += [
-            f"{rank}. 【{row.get('type_zh') or '标签'}】{row.get('canonical_zh') or row.get('canonical_en')}",
-            f"   产品提及率 {float(row.get('product_rate') or 0):.1%}（{int(row.get('product_mentions') or 0)}/{int(row.get('product_review_total') or 0)} 条）；竞品评论池提及率 {float(row.get('competitor_average_rate') or 0):.1%}（{int(row.get('competitor_mentions') or 0)}/{int(row.get('competitor_review_total') or 0)} 条）；差异 {float(row.get('difference') or 0):+.1%}。",
-            f"   方向：{row.get('direction') or '未标注'}。", "",
-        ]
-    section += 1
     lines += ["", f"## {section}、搜索与商品数据", ""]
     products = payload.get("商品") or []
     if products:
@@ -178,7 +198,7 @@ def build_markdown(payload: dict[str, Any]) -> str:
     lines += [
         "",
         "- 高：至少 3 条不同评论支持；中（待确认）：2 条；低（风险提示）：1 条，禁止直接作为自动决策依据。",
-        "- 业务工作簿包含完整统计、图表、产品/竞品对比、单 ASIN 分析和证据索引。",
+        "- 业务工作簿包含完整统计、图表、单 ASIN 分析和证据索引。",
         "- 原始评论工作簿保存评论、去重及是否进入分析的状态。",
         "- 结构化 JSON 是自动化系统使用的完整机器可读结果。", "",
     ]

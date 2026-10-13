@@ -23,7 +23,7 @@ from review_intelligence.providers import ProviderJsonSyntaxError, ProviderOutpu
 from review_intelligence.structured_json import parse_json_value, unwrap_object  # noqa: E402
 
 
-PROMPT_VERSION = "global-label-consolidation-v14"
+PROMPT_VERSION = "global-label-consolidation-v18"
 TAXONOMY_INPUT_CHUNK = 60
 ASSIGNMENT_CHUNK = 20
 CONSOLIDATION_OUTPUT_TOKENS = 6144
@@ -462,8 +462,21 @@ def _estimated_taxonomy_input_tokens(rows: list[dict[str, Any]]) -> int:
     return 2_000 + math.ceil(len(compact.encode("utf-8")) / 3)
 
 
-def _can_use_global_taxonomy(model: str, rows: list[dict[str, Any]]) -> bool:
+# 这几类的细标签量很大，沿用 80 条上限会被"层层压缩"压得过粗；
+# 给它们更大的"一次性"额度，让压缩只做一轮就进入最终分类。
+_GLOBAL_TAXONOMY_BOOST = {
+    "scenario": (260, 14_000),
+    "selling_point": (260, 14_000),
+    "pain_point": (260, 14_000),
+}
+
+
+def _can_use_global_taxonomy(model: str, rows: list[dict[str, Any]], item_type: str = "") -> bool:
     label_limit, token_limit = _taxonomy_input_limits(model)
+    boost = _GLOBAL_TAXONOMY_BOOST.get(item_type)
+    if boost:
+        label_limit = max(label_limit, boost[0])
+        token_limit = max(token_limit, boost[1])
     return len(rows) <= label_limit and _estimated_taxonomy_input_tokens(rows) <= token_limit
 
 
@@ -564,11 +577,19 @@ def _taxonomy_request(
         "the minimal reusable user-perceived phenomenon, need, use case, or audience, rather than "
         "paraphrasing each input. Create a compact vocabulary that covers all supplied labels and stays within the requested "
         "target count unless fewer distinct concepts exist. Never create catch-all parents named general, generic, other, "
-        "miscellaneous, common use, general anchoring, general usage, 通用, 一般, 其他, 杂项, 未分类 or equivalents. Assign "
+        "miscellaneous, common use, general usage, general purpose, 通用, 一般, 其他, 杂项, 未分类 or equivalents. Assign "
         "outliers to the nearest concrete object-family plus task bucket or create a concrete low-frequency bucket. Avoid "
         "generic parents equivalent to product, quality, issue, usage, positive, or negative. Parent IDs must be short stable "
         "ASCII identifiers. Parent labels must be concise, reusable, and bilingual. Return JSON only."
     )
+    granularity_hint = {
+        "scenario": "Split by the core user task and object family. Different core user tasks must stay in "
+                    "separate parent buckets; do not merge distinct tasks into one broad family.",
+        "selling_point": "Split by the specific buyer-perceived benefit. Different benefits must stay in "
+                         "separate parent buckets.",
+        "pain_point": "Split by the specific failure mode or harmful outcome. Different failure modes must "
+                      "stay in separate parent buckets.",
+    }.get(item_type, "")
     request = {
         "model": model,
         "messages": [
@@ -577,6 +598,7 @@ def _taxonomy_request(
                 "voc_type": item_type, "voc_type_zh": TYPE_ZH[item_type],
                 "goal": "Create business-report parent buckets while preserving concrete expressions as fine labels.",
                 "target_parent_count": target_count,
+                **({"granularity": granularity_hint} if granularity_hint else {}),
                 "required_output": {
                     "shape": {"parents": [{"parent_id": "non-empty ASCII ID", "parent_en": "non-empty English", "parent_zh": "非空中文"}]},
                     "minimum_parent_count": 1,
@@ -762,7 +784,7 @@ def consolidate_type(
     try:
         default_taxonomy_chunk, _ = _taxonomy_input_limits(model)
         taxonomy_chunk = max(5, min(default_taxonomy_chunk, taxonomy_chunk_size or default_taxonomy_chunk))
-        if len(rows) <= taxonomy_chunk and _can_use_global_taxonomy(model, rows):
+        if len(rows) <= taxonomy_chunk and _can_use_global_taxonomy(model, rows, item_type):
             parents = _taxonomy_request(transport, model, item_type, rows, timeout, reasoning_effort)
         else:
             # First compress bounded fine-label slices into local concepts, then
@@ -789,7 +811,7 @@ def consolidate_type(
                         # frequent concepts and bias the global compression pass.
                         "mention_count": concept_mentions,
                     })
-            while not _can_use_global_taxonomy(model, local_concepts):
+            while not _can_use_global_taxonomy(model, local_concepts, item_type):
                 next_level: list[dict[str, Any]] = []
                 for start in range(0, len(local_concepts), taxonomy_chunk):
                     chunk = local_concepts[start:start + taxonomy_chunk]

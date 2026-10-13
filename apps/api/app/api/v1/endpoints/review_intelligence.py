@@ -9,8 +9,16 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from app.api.deps import get_current_user
 from app.models.user import User
+from app.services.review_intelligence_jobs import (
+    abandon_job, alex_qa_auto_status, alex_qa_summary, analyze_alex_qa_and_refresh_report,
+    cancel_queued_job, chat_about_job, chat_about_job_stream, claim_agent_job, create_job,
+    delete_alex_qa, get_job, get_market_segments, get_segment_asins, list_market_research_jobs,
+    parse_alex_qa_bytes, parse_alex_qa_text, pause_running_job, preview_alex_qa_scope,
+    register_agent_execution, resolve_alex_qa_export, resolve_download, resume_alex_qa_auto,
+    retry_codex_dispatch, save_manual_variant_override, start_alex_qa_auto, store_alex_qa,
+    generate_alex_question_set, load_alex_question_set, refresh_single_asin_cache,
+)
 from app.schemas.review_intelligence import AlexQaAnalysisResponse, AlexQaAnalyzeRequest, AlexQaAutoRequest, AlexQaAutoStatus, AlexQaScopePreviewResponse, AlexQaSummary, AlexQaTextImportRequest, ReviewChatRequest, ReviewChatResponse, ReviewExecutionStartedRequest, ReviewJobOptions, ReviewJobStatus, ReviewRetryRequest, VariantOverrideConfirmRequest, VariantOverridePreviewRequest
-from app.services.review_intelligence_jobs import abandon_job, alex_qa_auto_status, alex_qa_summary, analyze_alex_qa_and_refresh_report, cancel_queued_job, chat_about_job, chat_about_job_stream, claim_agent_job, create_job, delete_alex_qa, get_job, get_market_segments, get_segment_asins, list_market_research_jobs, parse_alex_qa_bytes, parse_alex_qa_text, pause_running_job, preview_alex_qa_scope, register_agent_execution, resolve_alex_qa_export, resolve_download, resume_alex_qa_auto, retry_codex_dispatch, start_alex_qa_auto, store_alex_qa, refresh_single_asin_cache, save_manual_variant_override
 
 
 router = APIRouter(prefix='/review-intelligence', tags=['review-intelligence'])
@@ -209,6 +217,27 @@ async def import_alex_qa_text(job_id: str, request: AlexQaTextImportRequest, cur
 def read_alex_qa(job_id: str, current_user: User = Depends(get_current_user)) -> AlexQaSummary:
     _existing_job(job_id, current_user)
     return AlexQaSummary(**alex_qa_summary(job_id))
+
+
+@router.get('/jobs/{job_id}/alex-qa/questions')
+def read_alex_questions(job_id: str, current_user: User = Depends(get_current_user)) -> dict:
+    """读取当前任务的问答集（序号 / 问题 / 类型 / 主题 / 来源）。"""
+    from app.services.review_intelligence_jobs import load_alex_question_set
+    _existing_job(job_id, current_user)
+    return load_alex_question_set(job_id)
+
+
+@router.post('/jobs/{job_id}/alex-qa/questions')
+async def create_alex_questions(job_id: str, current_user: User = Depends(get_current_user)) -> dict:
+    """手动生成问答集：两个模型各出候选→去重，落盘并写入总报表「问答集」表。"""
+    from app.services.review_intelligence_jobs import generate_alex_question_set
+    _existing_job(job_id, current_user)
+    try:
+        return await asyncio.to_thread(generate_alex_question_set, job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail='问答集生成失败：%s' % exc) from exc
 
 
 @router.post('/jobs/{job_id}/alex-qa/analyze', response_model=AlexQaAnalysisResponse)
