@@ -1412,13 +1412,20 @@ if (aggregates.length) {
 if (evidenceGroups.size) {
   const indexRows=[];
   const groupHeaderRows=new Map();
+  // 消费者画像维度名与证据行类型名不同（时刻/地点/行为 -> scenario，人物特征 -> persona，购买动机 -> 卖点/痛点/未满足），
+  // 这里做一次映射；匹配不到同类型时**不再回退取任意行**（否则会显示成别维度的细标签）。
+  const evidenceTypeAlias=(name)=>({"使用时刻":"scenario","时刻":"scenario","使用地点":"scenario","地点":"scenario",
+    "行为":"scenario","使用行为":"scenario","人物特征":"persona",
+    "购买动机":"selling_point,pain_point,unmet_need"})[name]||"";
   const pickEvidence=(item,id)=>{
     const matches=evidenceRowsById.get(id)||[];
-    const type=String(item?.type||item?.type_zh||"");
+    const rawType=String(item?.type||item?.type_zh||"");
+    const aliases=new Set([rawType, ...evidenceTypeAlias(rawType).split(",")].filter(Boolean));
     const asins=new Set(String(item?.asin||"").split(/[、,\s]+/).filter(Boolean));
-    return matches.find(row=>(!type||String(row.type||row.type_zh||"")===type)&&(!asins.size||asins.has(String(row.asin||""))))
-      || matches.find(row=>!type||String(row.type||row.type_zh||"")===type)
-      || matches[0]
+    const sameType=(row)=>{const t=String(row.type||""),tz=String(row.type_zh||"");
+      return !aliases.size||aliases.has(t)||aliases.has(tz);};
+    return matches.find(row=>sameType(row)&&(!asins.size||asins.has(String(row.asin||""))))
+      || matches.find(row=>sameType(row))
       || {display_evidence_id:id,validation_status:"证据详情缺失"};
   };
   for (const group of evidenceGroups.values()) {

@@ -1144,6 +1144,9 @@ def _reconcile_stale_record(job_dir: Path, status: dict[str, Any], options: Revi
     """Release a queue slot when the dispatcher or worker has disappeared."""
     settings = get_settings()
     state = str(status.get("status") or "")
+    # 已放弃的任务是终态：任何"自动恢复"都不许把它重新入队。
+    if state == "abandoned" or (job_dir / "abandonment.json").is_file():
+        return False
     stage = str(status.get("stage") or "")
     age = _seconds_since(status.get("updated_at") or status.get("created_at"))
     metrics = dict(status.get("metrics", {}))
@@ -1514,15 +1517,20 @@ def abandon_job(job_id: str) -> dict[str, Any]:
         job_id, status="abandoned", stage="abandoned", metrics=metrics,
         message="任务已放弃，不再调度或执行；缓存与日志保留，但任务不可续跑", error=None,
     )
-    process_stopped = _terminate_worker_process(status) if active_process else False
-    _write_json(_job_dir(job_id) / "abandonment.json", {
+    # 先落"已放弃"标记，再终止工作进程：否则并发的"自动恢复"会把正在被终止的
+    # worker 当成失联，把任务重新入队，出现"放弃后又被重新拉起"。
+    abandonment_path = _job_dir(job_id) / "abandonment.json"
+    abandonment_payload = {
         "job_id": job_id,
         "abandoned_at": datetime.now(timezone.utc).isoformat(),
         "previous_status": metrics["abandoned_from_status"],
         "previous_stage": metrics["abandoned_from_stage"],
         "worker_stop_requested": active_process,
-        "worker_process_stopped": process_stopped,
-    })
+        "worker_process_stopped": False,
+    }
+    _write_json(abandonment_path, abandonment_payload)
+    process_stopped = _terminate_worker_process(status) if active_process else False
+    _write_json(abandonment_path, {**abandonment_payload, "worker_process_stopped": process_stopped})
     _stop_alex_auto(job_id, "abandoned", "主任务已放弃，Rufus/Alex自动采集不会继续")
     return _update(job_id, metrics={**metrics, "worker_process_stopped": process_stopped})
 
@@ -2729,6 +2737,30 @@ def _sort_key_by_type(kind: str, row: dict[str, Any]) -> tuple:
 
 def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
     aggregates = payload.get("aggregates", [])
+    # 证据只挂"细标签自己"的证据：按 (类型, 细标签) 建索引。旧实现挂的是整条母标签
+    # 的证据(evidence_review_keys)，会把大量无关评论挂进来，也会让证据索引显示成别的维度。
+    _dimension_source_type = {
+        "人物特征": "persona", "使用时刻": "scenario", "使用地点": "scenario", "行为": "scenario",
+        "购买动机": "selling_point,pain_point,unmet_need",
+    }
+    _evidence_by_label: dict[tuple[str, str], set[str]] = {}
+    for _ev in payload.get("evidence") or []:
+        if not isinstance(_ev, dict):
+            continue
+        _fid = str(_ev.get("display_evidence_id") or "").strip()
+        if not _fid:
+            continue
+        _t = str(_ev.get("type") or "")
+        for _key in (str(_ev.get("fine_label_zh") or "").strip(), str(_ev.get("fine_label_en") or "").strip()):
+            if _key:
+                _evidence_by_label.setdefault((_t, _key), set()).add(_fid)
+
+    def _evidence_for(type_group: str, label: str) -> set[str]:
+        """取该细标签自己的证据；购买动机跨卖点/痛点/未满足三类。"""
+        out: set[str] = set()
+        for _t in str(type_group).split(","):
+            out |= _evidence_by_label.get((_t.strip(), label), set())
+        return out
     raw = payload.get("原始评论", [])
     model_state = payload.get("模型执行状态") or {}
     effective = int(model_state.get("completed_reviews") or sum(1 for row in raw if row.get("selected_for_analysis")))
@@ -2908,7 +2940,7 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
                             continue
                         record = stats.setdefault(label, {"count": 0, "evidence": set(), "asins": set()})
                         record["count"] += int(fine.get("mention_count") or 0)
-                        record["evidence"].update(str(x) for x in (row.get("evidence_review_keys") or []) if x)
+                        record["evidence"].update(_evidence_for(_dimension_source_type.get(dimension, ""), label))
                         if not record.get("dimension"):
                             record["dimension"] = str(row.get("dimension_name") or "")
                         asin = str(row.get("asin") or "").strip()
@@ -2994,7 +3026,7 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
                         continue
                     record = stats.setdefault(label, {"count": 0, "evidence": set(), "asins": set(), "dimension": ""})
                     record["count"] += int(fine.get("mention_count") or 0)
-                    record["evidence"].update(str(x) for x in (row.get("evidence_review_keys") or []) if x)
+                    record["evidence"].update(_evidence_for(_dimension_source_type.get("购买动机", ""), label))
                     if not record["dimension"]:
                         record["dimension"] = str(row.get("dimension_name") or "")
                     asin = str(row.get("asin") or "").strip()
@@ -3045,7 +3077,15 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
             record.update({
                 "type": "卖点动机" if row.get("type") == "selling_point" else "未满足需求动机",
                 "dimension_15": row.get("dimension_name") or "",
-                "evidence_ids": row.get("evidence_review_keys") or [],
+                "evidence_ids": sorted({
+                    _eid
+                    for _f in (row.get("fine_labels") or [])
+                    if isinstance(_f, dict)
+                    for _eid in _evidence_for(
+                        _dimension_source_type.get("购买动机", ""),
+                        str(_f.get("fine_label_zh") or _f.get("fine_label_en") or "").strip(),
+                    )
+                }),
                 "related_labels": "、".join(x.get("fine_label_zh") or x.get("fine_label_en") or "" for x in (row.get("fine_labels") or []) if isinstance(x, dict)),
                 "asins": row.get("asin") or "",
             })
@@ -3480,8 +3520,8 @@ def _model_variant_display_fields(
 
 _PROFILE_DIMENSION_HINTS = {
     "人物特征": "使用者身份或人群线索",
-    "使用时刻": "时间、季节、天气或时机线索",
-    "使用地点": "地点、场所、区域线索",
+    "使用时刻": "时间性线索：具体时刻、时机、季节、节日、天气、事件时点等；地形、场所、区域、地面条件一律不算时刻（那些属于使用地点）",
+    "使用地点": "地点、场所、区域、地形线索（如沙漠、软土、硬土岩石、农田、坡地、车道、泳池、墓地、海滩、露台等，各自独立成组，不要合并）",
     "行为": "用户实际操作或动作线索",
     "购买动机": (
         "用户为什么选择或购买它（价值驱动）。必须按买家在意的【具体维度】分开成组；"
@@ -3498,7 +3538,7 @@ _PROFILE_DIMENSION_HINTS = {
 _PROFILE_GENERIC_GROUP_WORDS = ("通用", "其他", "各类", "综合", "笼统", "未分类")
 
 
-_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v32-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella"
+_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v38-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella-splitdims-stricttime-placekeengroups"
 
 
 def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict[str, Any]) -> Path | None:
@@ -3556,7 +3596,9 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
         return body.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     calls = (
         (("人物特征",), ("persona",), "人群身份类标签"),
-        (("使用时刻", "使用地点", "行为"), ("scenario",), "使用场景类标签"),
+        (("使用时刻",), ("scenario",), "使用场景类标签"),
+        (("使用地点",), ("scenario",), "使用场景类标签"),
+        (("行为",), ("scenario",), "使用场景类标签"),
         (("购买动机",), ("selling_point", "pain_point", "unmet_need"), "卖点、痛点与未满足需求类标签"),
     )
     digest_input = {
@@ -3604,9 +3646,8 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
             "不许用一个「大类动作 + 大类对象」的组名把几十个不同对象一网打尽"
             "（判断标准：一个组名如果占该维度成员的一半以上，基本就是拆得不够）。"
             "每个组名都必须具体、能直接指导业务动作。\n"
-            "7. 同一个维度内不要重复写同一个编号；但不同维度之间可以共用编号——"
-            "时刻、地点、行为是三个不同视角，同一条评论可以同时提供时间线索、场所线索和动作线索，"
-            "三边都要填满，并各自按自己的视角拆细，不要因为「已在别的维度用过」就跳过。\n"
+            "7. 同一个维度内不要重复写同一个编号；本维度只看自己的视角，"
+            "不要因为某条标签「看起来更像别的视角」就跳过它——只要本视角能从它读出对应线索，就要收进来。\n"
             "格式：\n"
             + json.dumps({dim: [{"含义": "简短概括", "成员": ["编号"]}] for dim in dimensions}, ensure_ascii=False) + "\n\n"
             "标签清单：\n" + "\n".join(f"{index}|{label}" for index, label in enumerate(label_list))
