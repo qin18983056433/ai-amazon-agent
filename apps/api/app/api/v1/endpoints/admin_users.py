@@ -4,23 +4,26 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_admin, get_db
-from app.core.modules import serialize_module_permissions, user_module_permissions
+from app.core.modules import serialize_module_permissions
 from app.core.security import hash_password
 from app.models.user import User
 from app.schemas.admin_users import AdminUserCreate, AdminUserItem, AdminUserUpdate
 from app.services.email_auth import normalize_email
+from app.services.permissions import get_effective_module_permissions
 
 router = APIRouter(prefix='/admin/users', tags=['admin-users'])
 
 
-def _item(user: User) -> AdminUserItem:
+def _item(user: User, db: Session) -> AdminUserItem:
+    module_permissions, permission_mode = get_effective_module_permissions(db, user)
     return AdminUserItem(
         id=user.id,
         username=user.username,
         email=user.email,
         is_active=user.is_active,
         is_superuser=user.is_superuser,
-        module_permissions=user_module_permissions(user),
+        module_permissions=module_permissions,
+        permission_mode=permission_mode,
         gpt_image_2_monthly_limit=user.gpt_image_2_monthly_limit,
         report_person_name=user.report_person_name,
         created_at=user.created_at.isoformat() if user.created_at else '',
@@ -42,7 +45,7 @@ def list_users(
     db: Session = Depends(get_db),
 ) -> list[AdminUserItem]:
     items = db.query(User).order_by(User.created_at.desc()).all()
-    return [_item(item) for item in items]
+    return [_item(item, db) for item in items]
 
 
 @router.post('', response_model=AdminUserItem, status_code=status.HTTP_201_CREATED)
@@ -70,7 +73,7 @@ def create_user(
     db.add(user)
     db.commit()
     db.refresh(user)
-    return _item(user)
+    return _item(user, db)
 
 
 @router.patch('/{user_id}', response_model=AdminUserItem)
@@ -120,7 +123,7 @@ def update_user(
     db.commit()
     db.refresh(user)
 
-    return _item(user)
+    return _item(user, db)
 
 
 @router.delete('/{user_id}')

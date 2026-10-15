@@ -76,7 +76,7 @@ def continue_operations_research_job(
     job = db.query(MarketResearchJob).filter(
         MarketResearchJob.id == job_id,
         MarketResearchJob.created_by == current_user.id,
-    ).first()
+    ).populate_existing().with_for_update().first()
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='调研任务不存在')
     data = payload.model_dump()
@@ -111,7 +111,7 @@ def continue_product_selection_research_job(
     job = db.query(MarketResearchJob).filter(
         MarketResearchJob.id == job_id,
         MarketResearchJob.created_by == current_user.id,
-    ).first()
+    ).populate_existing().with_for_update().first()
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='调研任务不存在')
     data = payload.model_dump()

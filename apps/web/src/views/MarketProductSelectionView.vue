@@ -46,7 +46,7 @@ const canSend = computed(() => {
   // A failed job keeps its real workflow stage for diagnostics and safe retry.
   // Evaluate retryability before stage-specific input requirements; otherwise a
   // failed data_review job would require a new file while its upload field is hidden.
-  if (currentJob.value?.status === 'failed') return currentJob.value.retryable !== false
+  if (currentJob.value?.status === 'failed') return currentJob.value.retryable === true
   if (stage.value === 'raw_data_ready') return !!cleaningKeywords.value.trim()
   if (stage.value === 'clean_review' || stage.value === 'data_review') return composerFiles.value.length === 1
   if (stage.value === 'segmentation_rule_selection') {

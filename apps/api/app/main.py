@@ -7,6 +7,7 @@ from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.db.session import init_db
 from app.services.market_research_service import recover_incomplete_jobs
+from app.services.market_research_execution import stop_polling
 from app.services.flux_image_jobs import recover_incomplete_flux_jobs
 from app.middleware.usage_tracking import UsageTrackingMiddleware
 
@@ -16,7 +17,10 @@ async def lifespan(_: FastAPI):
     init_db()
     recover_incomplete_jobs()
     recover_incomplete_flux_jobs()
-    yield
+    try:
+        yield
+    finally:
+        stop_polling()
 
 
 def create_app() -> FastAPI:

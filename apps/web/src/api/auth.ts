@@ -6,6 +6,7 @@ export interface CurrentUser {
   email: string | null
   is_superuser: boolean
   module_permissions: Record<string, boolean>
+  permission_mode: 'admin' | 'individual' | 'group'
   gpt_image_2_monthly_limit: number | null
   report_person_name: string | null
 }

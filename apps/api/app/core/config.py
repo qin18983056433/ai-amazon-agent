@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     hermes_agent_model: str = "hermes-agent"
     hermes_agent_timeout_seconds: int = 300
     market_research_timeout_seconds: int = 1800
+    # Selection jobs use the existing Hermes /runs API, not a long-lived POST.
+    market_research_async_runs_enabled: bool = True
     market_research_artifact_dir: str = './data/market-research'
     market_research_upload_dir: str = './data/market-research/uploads'
     market_research_hermes_upload_dir: str = ''

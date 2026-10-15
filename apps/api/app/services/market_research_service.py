@@ -18,6 +18,7 @@ from app.services.market_research_artifacts import download_urls
 from app.services.market_research_contract import normalize_market_research_status, validate_market_research_result
 from app.services.market_product_selection_quality import REPORT_QUALITY_VERSION, validate_v11_audits
 from app.services.skill_publish import market_task_admission, runtime_identity
+from app.services.market_research_execution import execution, submit_market_run, start_polling
 
 
 logger = logging.getLogger(__name__)
@@ -87,16 +88,26 @@ def _job_failure_metadata(job: MarketResearchJob) -> tuple[str | None, bool | No
     if job.status != 'failed':
         return None, None
     supports_retry = getattr(job, 'research_type', None) == 'product_selection'
-    structured = _structured_failure_metadata(job.result_json if isinstance(job.result_json, dict) else None)
-    if structured:
-        return structured[0], structured[1] and supports_retry
+    marker = execution(job)
+    if marker.get('state') in {'unknown', 'submitting', 'result_invalid'}:
+        return 'HERMES_STATE_UNKNOWN', False
+    if marker.get('state') in {'queued', 'running', 'waiting_for_approval', 'stopping'}:
+        return 'HERMES_STILL_RUNNING', False
+    if marker.get('state') == 'failed':
+        return 'HERMES_TASK_FAILED', supports_retry
+    if marker.get('state') == 'rejected':
+        return 'HERMES_SUBMIT_REJECTED', supports_retry
     message = str(job.error_message or '').lower()
     if 'cos artifact service' in message:
         return 'COS_ARTIFACT_FAILED', supports_retry
     if 'timed out' in message or 'timeout' in message:
-        return 'HERMES_TIMEOUT', supports_retry
+        return 'HERMES_TIMEOUT', False
     if 'connection failed' in message or 'connection refused' in message:
-        return 'HERMES_CONNECTION_FAILED', supports_retry
+        refused = any(value in message for value in ('connection refused', '10061', 'errno 111'))
+        return 'HERMES_CONNECTION_FAILED', supports_retry and refused
+    structured = _structured_failure_metadata(job.result_json if isinstance(job.result_json, dict) else None)
+    if structured:
+        return structured[0], structured[1] and supports_retry
     return 'MARKET_RESEARCH_FAILED', False
 
 
@@ -105,34 +116,39 @@ def _failure_stage(workflow_action: str, current_stage: str | None = None) -> st
 
 
 def recover_incomplete_jobs() -> int:
-    """Requeue jobs whose in-process worker disappeared during an API restart."""
+    """Resume GET polling only. Never replay unfinished work after a restart."""
     db = SessionLocal()
-    job_ids: list[str] = []
+    attached = 0
     try:
         jobs = db.query(MarketResearchJob).filter(
             MarketResearchJob.status.in_(RECOVERABLE_STATUSES)
-        ).all()
+        ).with_for_update().all()
         for job in jobs:
-            job.status = 'queued'
-            job.stage = 'recovery_queued'
-            job.error_message = None
-            job.finished_at = None
+            marker = execution(job)
+            if marker.get('transport') == 'runs' and marker.get('run_id'):
+                job.status = 'running'
+                job.error_message = None
+                job.finished_at = None
+                attached += 1
+            else:
+                marker.update(state='unknown', note='服务重启前的任务执行状态待确认，未重新排队；请管理员核对 Hermes 原任务。')
+                job.request_json = {**(getattr(job, 'request_json', None) or {}), 'hermes_execution': marker}
+                job.status = 'failed'
+                job.error_message = marker['note']
+                job.finished_at = _utcnow()
             db.add(job)
-            job_ids.append(job.id)
-        if job_ids:
+        if jobs:
             db.commit()
     except Exception:
         db.rollback()
-        logger.exception('Failed to recover incomplete market research jobs')
+        logger.exception('Failed to reconcile incomplete market research jobs')
         return 0
     finally:
         db.close()
-
-    for job_id in job_ids:
-        _executor.submit(run_job, job_id)
-    if job_ids:
-        logger.warning('Recovered %d incomplete market research job(s): %s', len(job_ids), ', '.join(job_ids))
-    return len(job_ids)
+    if attached:
+        start_polling()
+        logger.warning('Resumed status polling only for %d Hermes run(s)', attached)
+    return attached
 
 
 def _prompt_input_files(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -229,6 +245,15 @@ def build_product_selection_prompt(request_id: str, payload: dict[str, Any]) -> 
             'embed_images_during_raw_collection': False,
             'embed_images_after_cleaning': True,
         },
+        'execution_policy': {
+            'reuse_successful_cache': True,
+            'no_runtime_script_copy_from_other_jobs': True,
+            'no_runtime_config_discovery_or_network_diagnostics': True,
+            'vision_failure_policy': 'keep_missing_values_marked_for_human_review',
+            'vision_request_timeout_seconds': 45,
+            'vision_consecutive_failure_limit': 2,
+            'vision_total_budget_seconds': 300,
+        },
         'final_report_quality_contract': {
             'version': PRODUCT_SELECTION_REPORT_QUALITY_CONTRACT_VERSION,
             'segment_order': 'strictly_follow_declared_segmentation_rule_order',
@@ -265,6 +290,9 @@ def build_product_selection_prompt(request_id: str, payload: dict[str, Any]) -> 
         '不得沿用旧产物清单，不得回传签名 URL 或服务器绝对路径。'
         '当 continuation_attempt > 0 时，这是同一 request_id 的后台续执行；必须复用已有分页和 MCP 缓存，'
         '从未完成部分继续，不得重新开始或覆盖已完成的真实数据。'
+        'build_data_summary 的图片属性补充必须有超时和熔断；连续失败达到上限时，'
+        '将未确认字段按既有契约标记“待人工审核”，保留失败原因，生成待审核数据汇总并停在 data_review。'
+        '不得把图片识别失败当成已识别成功，不得猜测参数；不得临时复制其他任务脚本、检索配置/密钥或执行网络诊断命令。'
         '严格返回 skill 规定的结构化 JSON，只输出一个 JSON 对象，不要其他文字。'
     )
 
@@ -440,6 +468,10 @@ def _commit_and_submit(db: Session, job: MarketResearchJob) -> MarketResearchJob
     with market_task_admission(job.research_type):
         skill_name, skill_version, skill_sha256 = runtime_identity(db, job.research_type)
         request_payload = dict(job.request_json or {})
+        previous_execution = request_payload.pop('hermes_execution', None)
+        if previous_execution:
+            attempts = list(request_payload.get('hermes_execution_history') or [])
+            request_payload['hermes_execution_history'] = (attempts + [previous_execution])[-30:]
         history = list(request_payload.get('skill_execution_history') or [])
         identity = {'skill_name': skill_name, 'skill_version': skill_version, 'skill_sha256': skill_sha256}
         if not history or history[-1] != identity:
@@ -559,6 +591,7 @@ def continue_product_selection_job(db: Session, job: MarketResearchJob, payload:
             db.refresh(job)
             return job
         retry_stages = {
+            # Retry eligibility is checked below; unknown upstream state is blocked.
             'collect_raw': ('queued_for_collection_retry', 10),
             'clean_after_raw': ('queued_for_cleaning_retry', 45),
             'build_data_summary': ('queued_for_data_summary_retry', 58),
@@ -567,6 +600,17 @@ def continue_product_selection_job(db: Session, job: MarketResearchJob, payload:
         }
         if failed_action not in retry_stages:
             raise ValueError('该失败任务没有可安全重试的选品阶段')
+        if _job_failure_metadata(job)[1] is not True:
+            raise ValueError('原任务可能仍在 Hermes 执行或结果待核对，禁止重复提交；请管理员核对原会话。')
+        if _job_failure_metadata(job)[0] == 'COS_ARTIFACT_FAILED' and saved_result.get('status') in {'completed', 'partial', 'awaiting_review', 'needs_input'}:
+            phase = {'collect_raw': 'selection_raw', 'clean_after_raw': 'selection_clean',
+                     'build_data_summary': 'selection_data_review', 'accept_data_review': 'selection_rule_prompt'}.get(failed_action, 'final')
+            try:
+                _apply_hermes_result(db, job, saved_result, failed_action, phase, hold_lock=True)
+            except RuntimeError as exc:
+                db.rollback()
+                raise ValueError('原结果仍未通过文件校验，未重新调用 Hermes；请管理员检查 COS 文件。') from exc
+            return job
         next_stage, next_progress = retry_stages[failed_action]
         retry_failed = True
     elif job.status == 'needs_input' and job.stage == 'collect_partial':
@@ -631,7 +675,7 @@ def continue_product_selection_job(db: Session, job: MarketResearchJob, payload:
 def run_job(job_id: str) -> None:
     db = SessionLocal()
     try:
-        job = db.query(MarketResearchJob).filter(MarketResearchJob.id == job_id).first()
+        job = db.query(MarketResearchJob).filter(MarketResearchJob.id == job_id).with_for_update(skip_locked=True).first()
         if job is None or job.status != 'queued':
             return
         job.status = 'running'
@@ -645,6 +689,8 @@ def run_job(job_id: str) -> None:
         job.stage = STAGE_BY_ACTION.get(workflow_action, 'hermes_research')
         job.progress_percent = max(job.progress_percent, PROGRESS_BY_ACTION.get(workflow_action, 60))
         job.started_at = _utcnow()
+        runtime_request['workflow_action'] = workflow_action
+        job.request_json = runtime_request
         db.add(job)
         db.commit()
 
@@ -681,82 +727,14 @@ def run_job(job_id: str) -> None:
             if job.research_type == 'operations'
             else build_product_selection_prompt(job.id, runtime_payload)
         )
+        if job.research_type == 'product_selection' and settings.market_research_async_runs_enabled:
+            submit_market_run(db, job, prompt, workflow_action, cos_phase)
+            return
         result = call_hermes_agent_json(prompt, timeout_seconds=settings.market_research_timeout_seconds)
         if not result:
             raise RuntimeError('Hermes 返回为空或不是有效 JSON')
 
-        if _is_hermes_intermediate_result(result):
-            continuation_attempt = int(runtime_request.get('hermes_continuation_attempt') or 0) + 1
-            if continuation_attempt > MAX_HERMES_CONTINUATIONS:
-                raise RuntimeError(f'Hermes 连续 {MAX_HERMES_CONTINUATIONS} 次只返回中间进度，已停止自动续执行')
-            next_request = dict(job.request_json or {})
-            next_request['hermes_continuation_attempt'] = continuation_attempt
-            job.request_json = next_request
-            job.result_json = result
-            job.status = 'queued'
-            job.stage = STAGE_BY_ACTION.get(workflow_action, 'hermes_research')
-            job.progress_percent = min(95, max(job.progress_percent, PROGRESS_BY_ACTION.get(workflow_action, 60)) + 2)
-            job.error_message = None
-            job.finished_at = None
-            db.add(job)
-            db.commit()
-            logger.info(
-                'Hermes returned intermediate progress for %s action=%s continuation=%d/%d',
-                job.id, workflow_action, continuation_attempt, MAX_HERMES_CONTINUATIONS,
-            )
-            _executor.submit(run_job, job.id)
-            return
-
-        raw_result_status = str(result.get('status') or 'completed').strip().lower()
-        result_status = normalize_market_research_status(raw_result_status)
-        if result_status != raw_result_status:
-            result = dict(result)
-            result['source_status'] = raw_result_status
-            result['status'] = result_status
-        # Preserve the exact Hermes response before contract/COS validation so a
-        # rejected response remains auditable instead of silently retaining an
-        # older successful stage result.
-        job.result_json = result
-        db.add(job)
-        db.commit()
-        if job.research_type == 'product_selection':
-            _validate_product_selection_result(workflow_action, result)
-        else:
-            validate_market_research_result(result, job.research_type, workflow_action)
-        progress = result.get('progress')
-        result_stage = str(progress.get('stage') or '') if isinstance(progress, dict) else ''
-        result_stage = result_stage or str(result.get('stage') or '')
-        should_verify_cos = result_status in {'completed', 'partial', 'awaiting_review'} or (
-            cos_phase == 'selection_raw' and result_status == 'needs_input' and result_stage == 'raw_data_ready'
-        )
-        if settings.market_research_cos_enabled and should_verify_cos:
-            if job.research_type == 'product_selection':
-                artifact_phase = cos_phase
-            else:
-                artifact_phase = ('data_review' if result_status == 'awaiting_review' and result_stage == 'data_review'
-                                  else 'clean' if result_status == 'awaiting_review' else 'final')
-            verify_cos_artifacts(job.id, result, phase=artifact_phase)
-        job.status = result_status if result_status in FINAL_STATUSES else 'completed'
-        job.stage = result_stage or (_failure_stage(workflow_action, job.status) if job.status == 'failed' else job.status)
-        if job.status == 'needs_input' and job.stage == 'collect_partial':
-            job.progress_percent = 10
-        elif job.status in {'awaiting_review', 'needs_input'}:
-            job.progress_percent = 85 if job.stage == 'data_review' else 50
-        else:
-            job.progress_percent = 100
-        job.result_json = result
-        if job.status == 'failed':
-            failure = _structured_failure_metadata(result)
-            if failure:
-                code, retryable, message = failure
-                job.error_message = message
-                logger.warning(
-                    'Hermes market research task failed: job_id=%s action=%s code=%s retryable=%s',
-                    job.id, workflow_action, code, retryable,
-                )
-        job.finished_at = None if job.status in {'awaiting_review', 'needs_input'} else _utcnow()
-        db.add(job)
-        db.commit()
+        _apply_hermes_result(db, job, result, workflow_action, cos_phase)
     except Exception as exc:
         db.rollback()
         logger.exception('Market research job failed: %s', job_id)
@@ -774,9 +752,93 @@ def run_job(job_id: str) -> None:
         db.close()
 
 
+
+def _apply_hermes_result(db: Session, job: MarketResearchJob, result: dict[str, Any], workflow_action: str, cos_phase: str, *, hold_lock: bool = False) -> None:
+    settings = get_settings()
+    runtime_request = dict(job.request_json or {})
+    if _is_hermes_intermediate_result(result):
+        continuation_attempt = int(runtime_request.get('hermes_continuation_attempt') or 0) + 1
+        if continuation_attempt > MAX_HERMES_CONTINUATIONS:
+            raise RuntimeError(f'Hermes 连续 {MAX_HERMES_CONTINUATIONS} 次只返回中间进度，已停止自动续执行')
+        next_request = dict(job.request_json or {})
+        previous_execution = next_request.pop('hermes_execution', None)
+        if previous_execution:
+            next_request['hermes_execution_history'] = (list(next_request.get('hermes_execution_history') or []) + [previous_execution])[-30:]
+        next_request['hermes_continuation_attempt'] = continuation_attempt
+        job.request_json = next_request
+        job.result_json = result
+        job.status = 'queued'
+        job.stage = STAGE_BY_ACTION.get(workflow_action, 'hermes_research')
+        job.progress_percent = min(95, max(job.progress_percent, PROGRESS_BY_ACTION.get(workflow_action, 60)) + 2)
+        job.error_message = None
+        job.finished_at = None
+        db.add(job)
+        db.commit()
+        logger.info(
+            'Hermes returned intermediate progress for %s action=%s continuation=%d/%d',
+            job.id, workflow_action, continuation_attempt, MAX_HERMES_CONTINUATIONS,
+        )
+        _executor.submit(run_job, job.id)
+        return
+
+    raw_result_status = str(result.get('status') or 'completed').strip().lower()
+    result_status = normalize_market_research_status(raw_result_status)
+    if result_status != raw_result_status:
+        result = dict(result)
+        result['source_status'] = raw_result_status
+        result['status'] = result_status
+    # Preserve the exact Hermes response before contract/COS validation so a
+    # rejected response remains auditable instead of silently retaining an
+    # older successful stage result.
+    job.result_json = result
+    db.add(job)
+    if not hold_lock:
+        db.commit()
+    if job.research_type == 'product_selection':
+        _validate_product_selection_result(workflow_action, result)
+    else:
+        validate_market_research_result(result, job.research_type, workflow_action)
+    progress = result.get('progress')
+    result_stage = str(progress.get('stage') or '') if isinstance(progress, dict) else ''
+    result_stage = result_stage or str(result.get('stage') or '')
+    should_verify_cos = result_status in {'completed', 'partial', 'awaiting_review'} or (
+        cos_phase == 'selection_raw' and result_status == 'needs_input' and result_stage == 'raw_data_ready'
+    )
+    if settings.market_research_cos_enabled and should_verify_cos:
+        if job.research_type == 'product_selection':
+            artifact_phase = cos_phase
+        else:
+            artifact_phase = ('data_review' if result_status == 'awaiting_review' and result_stage == 'data_review'
+                              else 'clean' if result_status == 'awaiting_review' else 'final')
+        verify_cos_artifacts(job.id, result, phase=artifact_phase)
+    job.status = result_status if result_status in FINAL_STATUSES else 'completed'
+    job.stage = result_stage or (_failure_stage(workflow_action, job.status) if job.status == 'failed' else job.status)
+    if job.status == 'needs_input' and job.stage == 'collect_partial':
+        job.progress_percent = 10
+    elif job.status in {'awaiting_review', 'needs_input'}:
+        job.progress_percent = 85 if job.stage == 'data_review' else 50
+    else:
+        job.progress_percent = 100
+    job.result_json = result
+    job.error_message = None
+    if job.status == 'failed':
+        failure = _structured_failure_metadata(result)
+        if failure:
+            code, retryable, message = failure
+            job.error_message = message
+            logger.warning(
+                'Hermes market research task failed: job_id=%s action=%s code=%s retryable=%s',
+                job.id, workflow_action, code, retryable,
+            )
+    job.finished_at = None if job.status in {'awaiting_review', 'needs_input'} else _utcnow()
+    db.add(job)
+    db.commit()
+
 def job_to_dict(job: MarketResearchJob) -> dict[str, Any]:
     error_code, retryable = _job_failure_metadata(job)
     public_request = dict(job.request_json or {})
+    marker = public_request.pop('hermes_execution', {})
+    public_request.pop('hermes_execution_history', None)
     public_files = []
     for item in public_request.get('input_files') or []:
         if isinstance(item, dict):
@@ -795,6 +857,7 @@ def job_to_dict(job: MarketResearchJob) -> dict[str, Any]:
         'error_message': job.error_message,
         'error_code': error_code,
         'retryable': retryable,
+        'execution': {key: marker.get(key) for key in ('state', 'note', 'last_checked_at') if key in marker},
         'skill_name': job.skill_name,
         'skill_version': job.skill_version,
         'skill_sha256': job.skill_sha256,

@@ -160,6 +160,7 @@ class MarketResearchJobResponse(BaseModel):
     error_message: str | None = None
     error_code: str | None = None
     retryable: bool | None = None
+    execution: dict[str, Any] = Field(default_factory=dict)
     skill_name: str | None = None
     skill_version: str | None = None
     skill_sha256: str | None = None

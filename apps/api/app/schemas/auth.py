@@ -43,6 +43,7 @@ class UserPublic(BaseModel):
     email: str | None = None
     is_superuser: bool = False
     module_permissions: dict[str, bool]
+    permission_mode: str = 'individual'
     gpt_image_2_monthly_limit: int | None = None
     report_person_name: str | None = None
 

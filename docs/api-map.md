@@ -643,6 +643,8 @@ View 页面
 - 创建新账号
 - 编辑用户名、邮箱、密码、启用状态、管理员权限、十个模块权限、日报人员和图片额度
 - 停用用户
+- 新增、重命名和删除用户组
+- 批量配置用户组成员和十个模块权限
 
 **前端 API**
 
@@ -663,6 +665,20 @@ View 页面
 | `createAdminUser` | `POST` | `/api/v1/admin/users` | `admin_users.py` |
 | `updateAdminUser` | `PATCH` | `/api/v1/admin/users/{userId}` | `admin_users.py` |
 | `deleteAdminUser` | `DELETE` | `/api/v1/admin/users/{userId}` | `admin_users.py` |
+| `fetchAdminUserGroups` | `GET` | `/api/v1/admin/user-groups` | `admin_user_groups.py` |
+| `createAdminUserGroup` | `POST` | `/api/v1/admin/user-groups` | `admin_user_groups.py` |
+| `renameAdminUserGroup` | `PATCH` | `/api/v1/admin/user-groups/{groupId}` | `admin_user_groups.py` |
+| `replaceAdminUserGroupMembers` | `PUT` | `/api/v1/admin/user-groups/{groupId}/members` | `admin_user_groups.py` |
+| `replaceAdminUserGroupPermissions` | `PUT` | `/api/v1/admin/user-groups/{groupId}/permissions` | `admin_user_groups.py` |
+| `deleteAdminUserGroup` | `DELETE` | `/api/v1/admin/user-groups/{groupId}` | `admin_user_groups.py` |
+| `fetchFeaturePermissions` | `GET` | `/api/v1/admin/user-groups/permissions` | `admin_user_groups.py` |
+
+**权限规则**
+
+- 管理员始终拥有全部模块权限。
+- 未纳入用户组管理的账号继续使用原有个人模块权限。
+- 用户首次加入用户组后，按所在组模块权限的并集生效。
+- 已纳入组管理的用户被移出所有组时为零模块权限，不会回退到全权限。
 
 ---
 

@@ -103,12 +103,12 @@ class MarketResearchResultContractTests(unittest.TestCase):
         })
         self.assertEqual(failure, ('HERMES_TASK_FAILED', False, 'failed'))
 
-    def test_timeout_is_publicly_retryable_and_keeps_action_stage(self) -> None:
+    def test_timeout_blocks_duplicate_retry_and_keeps_action_stage(self) -> None:
         job = SimpleNamespace(
             status='failed', research_type='product_selection', result_json={'status': 'awaiting_review'},
             error_message='Hermes-agent connection failed after 1 attempts: timed out',
         )
-        self.assertEqual(_job_failure_metadata(job), ('HERMES_TIMEOUT', True))
+        self.assertEqual(_job_failure_metadata(job), ('HERMES_TIMEOUT', False))
         self.assertEqual(_failure_stage('build_data_summary', 'failed'), 'building_data_summary')
 
     def test_cos_artifact_failure_is_retryable_only_for_product_selection(self) -> None:

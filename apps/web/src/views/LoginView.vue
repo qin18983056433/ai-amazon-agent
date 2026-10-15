@@ -226,8 +226,6 @@ onMounted(() => {
 </template>
 
 <style scoped>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Noto+Sans+SC:wght@400;500;700;800;900&display=swap');
-
 .login-shell {
   --bg: #070b18;
   --surface: rgba(15, 23, 42, 0.82);

@@ -15,6 +15,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_superuser: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    permissions_managed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     current_session_token: Mapped[str | None] = mapped_column(String(512), nullable=True)
     session_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     module_permissions_json: Mapped[str | None] = mapped_column(Text, nullable=True)

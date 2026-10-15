@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends
 
 from app.api.deps import require_module_access
-from app.api.v1.endpoints import admin_skills, admin_users, agent, auth, health, history_admin, image, image_history, image_queue, image_workspace, listing, listing_analysis, listing_workflows, market_research, minimax_h3, product_analytics, reports, template_management, video
+from app.api.v1.endpoints import admin_skills, admin_user_groups, admin_users, agent, auth, health, history_admin, image, image_history, image_queue, image_workspace, listing, listing_analysis, listing_workflows, market_research, minimax_h3, product_analytics, reports, template_management, video
 
 api_router = APIRouter()
 api_router.include_router(health.router)
@@ -16,6 +16,7 @@ api_router.include_router(image_queue.router, dependencies=[Depends(require_modu
 api_router.include_router(template_management.router, dependencies=[Depends(require_module_access('visual'))])
 api_router.include_router(history_admin.router)
 api_router.include_router(admin_users.router)
+api_router.include_router(admin_user_groups.router)
 api_router.include_router(admin_skills.router)
 api_router.include_router(video.router, dependencies=[Depends(require_module_access('visual'))])
 api_router.include_router(minimax_h3.router, dependencies=[Depends(require_module_access('visual'))])

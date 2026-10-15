@@ -8,6 +8,7 @@ class AdminUserItem(BaseModel):
     is_active: bool
     is_superuser: bool
     module_permissions: dict[str, bool]
+    permission_mode: str = 'individual'
     gpt_image_2_monthly_limit: int | None = None
     report_person_name: str | None = None
     created_at: str

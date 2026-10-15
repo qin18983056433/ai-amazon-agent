@@ -120,6 +120,8 @@ def _build_payload(
     n: int = 1,
     quality: str = 'auto',
     size: str = 'auto',
+    operation: str = 'generate',
+    mask_url: str | None = None,
 ) -> dict:
     final_prompt = prompt
     if style_hint:
@@ -130,7 +132,17 @@ def _build_payload(
         'size': size,
         'n': int(max(1, min(3, n))),
     }
-    if reference_image_url:
+    if operation in {'outpaint', 'inpaint'}:
+        if model != PRIMARY_MODEL:
+            raise ValueError('Image edits must use gpt-image-2')
+        if not reference_image_url or not mask_url:
+            raise ValueError('Image edits require both image and mask')
+        # The upstream image agent exposes the official Images edit contract as
+        # image + mask strings. Generation/reference requests keep the existing
+        # images[] contract so this change does not alter ordinary generation.
+        input_payload['image'] = reference_image_url
+        input_payload['mask'] = mask_url
+    elif reference_image_url:
         input_payload['images'] = [reference_image_url]
 
     return {
@@ -212,10 +224,22 @@ def _generate_with_model(
     n: int = 1,
     quality: str = 'auto',
     size: str = 'auto',
+    operation: str = 'generate',
+    mask_url: str | None = None,
 ) -> tuple[list[str], str, dict, str, str]:
     settings = get_settings()
     base_url = settings.image_agent_base_url.rstrip('/')
-    payload = _build_payload(prompt, reference_image_url, style_hint, model=model, n=n, quality=quality, size=size)
+    payload = _build_payload(
+        prompt,
+        reference_image_url,
+        style_hint,
+        model=model,
+        n=n,
+        quality=quality,
+        size=size,
+        operation=operation,
+        mask_url=mask_url,
+    )
     task_id = _submit_task(payload, base_url, settings.image_agent_api_key, settings.image_agent_timeout_seconds)
     status, image_urls, raw = _poll_task(
         task_id,
@@ -408,6 +432,8 @@ def call_image_agent(
     n: int = 1,
     quality: str = 'auto',
     size: str = 'auto',
+    operation: str = 'generate',
+    mask_url: str | None = None,
 ) -> str:
     settings = get_settings()
     if not settings.image_agent_api_key:
@@ -416,12 +442,19 @@ def call_image_agent(
     normalized_n = int(max(1, min(3, n)))
     size_info = inspect_image_size(size)
     normalized_size = size_info.normalized
+    if operation not in {'generate', 'outpaint', 'inpaint'}:
+        raise ValueError(f'Unsupported image operation: {operation}')
+    if operation != 'generate' and not size_info.gpt_image_2_compatible:
+        raise ValueError(f'gpt-image-2 不支持该尺寸：{size_info.incompatibility_reason}')
     last_error: RuntimeError | None = None
     primary_task_id = ''
     fallback_task_id = ''
     primary_attempted = False
 
-    models = (PRIMARY_MODEL, FALLBACK_MODEL) if size_info.gpt_image_2_compatible else (FALLBACK_MODEL,)
+    if operation == 'generate':
+        models = (PRIMARY_MODEL, FALLBACK_MODEL) if size_info.gpt_image_2_compatible else (FALLBACK_MODEL,)
+    else:
+        models = (PRIMARY_MODEL,)
     for model in models:
         try:
             if model == PRIMARY_MODEL:
@@ -434,6 +467,8 @@ def call_image_agent(
                 n=normalized_n,
                 quality=quality,
                 size=normalized_size,
+                operation=operation,
+                mask_url=mask_url,
             )
             if used_model == PRIMARY_MODEL:
                 primary_task_id = task_id
@@ -447,6 +482,8 @@ def call_image_agent(
                 n=normalized_n,
                 quality=quality,
                 size=normalized_size,
+                operation=operation,
+                mask_url=mask_url,
             ), ensure_ascii=False))
             print('[image-agent] raw_response=', json.dumps(raw, ensure_ascii=False))
             print('[image-agent] extracted_image_count=', len(image_urls))
@@ -470,6 +507,8 @@ def call_image_agent(
                         n=normalized_n,
                         quality=quality,
                         size=normalized_size,
+                        operation=operation,
+                        mask_url=mask_url,
                     ),
                 },
                 ensure_ascii=False,

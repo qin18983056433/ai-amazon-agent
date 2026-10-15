@@ -43,8 +43,12 @@ const failureLabels: Record<string, string> = {
   ARTIFACT_UPLOAD_FAILED: '结果文件上传失败',
   HERMES_TIMEOUT: 'Hermes 调用超时',
   HERMES_CONNECTION_FAILED: 'Hermes 连接失败',
+  HERMES_STATE_UNKNOWN: '原任务状态待确认',
+  HERMES_STILL_RUNNING: 'Hermes 原任务仍在执行',
+  HERMES_SUBMIT_REJECTED: 'Hermes 未接收任务',
 }
 const failureLabel = computed(() => failureLabels[props.job?.error_code || ''] || '任务执行失败')
+const uncertainExecution = computed(() => ['HERMES_TIMEOUT', 'HERMES_STATE_UNKNOWN', 'HERMES_STILL_RUNNING'].includes(props.job?.error_code || '') || (props.job?.error_code === 'HERMES_CONNECTION_FAILED' && !props.job.retryable))
 
 async function download(format: 'xlsx' | 'md' | 'report_zip') {
   if (!props.job || downloading.value) return
@@ -145,12 +149,13 @@ function summaryText(): string {
     </div>
     <p v-if="downloadError" class="form-error">{{ downloadError }}</p>
     <p v-if="job.status === 'running' || job.status === 'queued'" class="running-note">
-      当前阶段：{{ job.stage }}。市场调研可能需要数分钟，可离开页面后从历史任务继续查看。
+      当前阶段：{{ job.stage }}。{{ job.execution?.note || '市场调研可能耗时较长，可离开页面后从历史任务继续查看。' }}
     </p>
     <div v-if="job.status === 'failed'" class="message error-message">
       <strong>{{ failureLabel }}</strong>
       <p>{{ job.error_message || '请检查输入和服务状态。' }}</p>
-      <p v-if="job.retryable">原任务的阶段、审核文件和已有缓存会保留，可安全重试当前阶段。</p>
+      <p v-if="uncertainExecution">接口超时或断线不代表 Hermes 已停止。审核文件和已有缓存保留；请管理员核对并接回原任务结果，不要重复提交。</p>
+      <p v-else-if="job.retryable">原任务的阶段、审核文件和已有缓存会保留；修正失败原因后可重试当前阶段。</p>
       <p v-else>该错误未标记为可重试，请先检查错误原因。</p>
     </div>
 

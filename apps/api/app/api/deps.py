@@ -8,6 +8,7 @@ from app.core.security import decode_token
 from app.core.modules import user_has_module_access
 from app.db.session import get_db
 from app.models.user import User
+from app.services.permissions import get_effective_module_permissions
 
 security = HTTPBearer(auto_error=False)
 
@@ -45,8 +46,15 @@ def get_current_admin(current: Annotated[User, Depends(get_current_user)]) -> Us
 
 
 def require_module_access(module_key: str):
-    def dependency(current: Annotated[User, Depends(get_current_user)]) -> User:
-        if not user_has_module_access(current, module_key):
+    def dependency(
+        current: Annotated[User, Depends(get_current_user)],
+        db: Annotated[Session | None, Depends(get_db)] = None,
+    ) -> User:
+        allowed = user_has_module_access(current, module_key)
+        if db is not None:
+            permissions, _ = get_effective_module_permissions(db, current)
+            allowed = permissions.get(module_key, False)
+        if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail='当前账号没有此模块的访问权限，请联系管理员',

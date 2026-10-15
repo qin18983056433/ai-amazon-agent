@@ -1,0 +1,5 @@
+ALTER TABLE image_jobs
+    ADD COLUMN IF NOT EXISTS operation VARCHAR(32) NOT NULL DEFAULT 'generate';
+
+ALTER TABLE image_jobs
+    ADD COLUMN IF NOT EXISTS mask_image_url VARCHAR(2048);

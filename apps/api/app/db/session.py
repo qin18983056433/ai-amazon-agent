@@ -19,6 +19,7 @@ def init_db() -> None:
     from app.models import listing_workflow  # noqa: F401
     from app.models import market_research  # noqa: F401
     from app.models import user  # noqa: F401
+    from app.models import user_group  # noqa: F401
     from app.models import video_generation  # noqa: F401
     from app.models import image_workspace  # noqa: F401
     from app.models import image_quota  # noqa: F401
@@ -47,6 +48,11 @@ def ensure_user_columns() -> None:
                 conn.execute(text("ALTER TABLE users ADD COLUMN is_superuser BOOLEAN NOT NULL DEFAULT 0"))
             else:
                 conn.execute(text("ALTER TABLE users ADD COLUMN is_superuser BOOLEAN NOT NULL DEFAULT false"))
+        if "permissions_managed" not in columns:
+            if settings.database_url.startswith("sqlite"):
+                conn.execute(text("ALTER TABLE users ADD COLUMN permissions_managed BOOLEAN NOT NULL DEFAULT 0"))
+            else:
+                conn.execute(text("ALTER TABLE users ADD COLUMN permissions_managed BOOLEAN NOT NULL DEFAULT false"))
         if "current_session_token" not in columns:
             conn.execute(text("ALTER TABLE users ADD COLUMN current_session_token VARCHAR(512)"))
         if "session_updated_at" not in columns:
@@ -149,6 +155,10 @@ def ensure_image_workspace_columns() -> None:
                 conn.execute(text("ALTER TABLE image_jobs ADD COLUMN task_id_fallback VARCHAR(128)"))
             if "error_message" not in columns:
                 conn.execute(text("ALTER TABLE image_jobs ADD COLUMN error_message TEXT"))
+            if "operation" not in columns:
+                conn.execute(text("ALTER TABLE image_jobs ADD COLUMN operation VARCHAR(32) NOT NULL DEFAULT 'generate'"))
+            if "mask_image_url" not in columns:
+                conn.execute(text("ALTER TABLE image_jobs ADD COLUMN mask_image_url VARCHAR(2048)"))
             if "nas_archived" not in columns:
                 if settings.database_url.startswith("sqlite"):
                     conn.execute(text("ALTER TABLE image_jobs ADD COLUMN nas_archived BOOLEAN NOT NULL DEFAULT 0"))
