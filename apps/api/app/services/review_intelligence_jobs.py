@@ -3538,7 +3538,7 @@ _PROFILE_DIMENSION_HINTS = {
 _PROFILE_GENERIC_GROUP_WORDS = ("通用", "其他", "各类", "综合", "笼统", "未分类")
 
 
-_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v40-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella-splitdims-stricttime-placekeengroups-batched-synonym"
+_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v47-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella-splitdims-stricttime-placekeengroups-batched-synonym4"
 
 # 提炼时的分批上限与断连退避重试间隔（秒）。单批标签数过大（900+）会把本地
 # 模型压垮/断连，因此分批喂；合并用"拼接"（同义组后并），不做二次压缩。
@@ -3546,44 +3546,140 @@ _PROFILE_DIMENSION_CHUNK = 200
 _PROFILE_RETRY_BACKOFF = (5, 15, 30)
 # 组数达到这个量才做"同义合并"（少的时候没必要调模型）
 _PROFILE_SYNONYM_MERGE_MIN_GROUPS = 6
+# 单个代表组名最多收纳的组名数（含自己），防止出现「一网打尽」的兜底组
+_PROFILE_SYNONYM_MERGE_MAX_MEMBERS = 5
+# 不许把别的组并进这些兜底组名（会把信息压没）
+_PROFILE_MERGE_SINK_WORDS = ("物体", "各类", "其他", "综合", "笼统", "未分类", "杂项")
+# 只由一个笼统词构成、不能当集合点的组名（精确匹配）：
+# 例如使用地点里出现「户外」「地面」，会把具体场所全吸进去，必须挡住。
+_PROFILE_MERGE_SINK_EXACT = (
+    "户外", "地面", "场所", "场地", "地方", "环境", "区域", "位置", "地带",
+    "物品", "东西", "物件", "设备", "工具", "材料", "用途", "情况",
+)
 
+
+
+def _char_overlap(left: str, right: str) -> float:
+    """两个组名的字符重合度（确定性，用于超限时挑选最接近代表名的成员）。"""
+    a, b = set(left), set(right)
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
 
 
 def _canonicalise_profile_groups(
-    invoke, dimension: str, groups: dict[str, list[str]], floor: int,
+    invoke, dimension: str, groups: dict[str, list[str]], floor: int | None = None,
 ) -> dict[str, list[str]]:
-    """把同一维度里「表达同一个意思」的组名合并到代表组名上。
+    """分批提炼之后的兜底归并：把「表达同一个意思」的组名并到代表组名上。
 
-    只合近义/同义，不同概念一律保留；合并后组数不得低于 floor
-    （floor = 各批里单批产出的最大组数，低于它说明压过头，放弃合并）。
+    设计要点：
+    - 只合近义/同义，指向不同对象或目的的一律保留，避免变粗；
+    - 单次调用会抖（同一份输入有时并、有时返回恒等映射），所以每轮跑两次取并集；
+    - 代表组名必须原样来自清单；不许把别的组并进「物体/各类/其他…」这类兜底名；
+    - 单个组最多收纳 _PROFILE_SYNONYM_MERGE_MAX_MEMBERS 个，超限的把字符重合度低的
+      成员还原成自己，防止出现「一网打尽」的粗组；
+    - 合并后组数低于 floor 视为压过头，放弃合并、保持原样（绝不因为合并丢组）。
     """
     names = list(groups.keys())
     if len(names) < _PROFILE_SYNONYM_MERGE_MIN_GROUPS:
         return groups
-    prompt = (
-        "严格只输出 JSON（不要解释文字、不要 Markdown 标题或列表）。\n"
-        f"下面是「{dimension}」维度已经分好的组名与成员数量。\n"
-        "请找出其中**表达同一个意思**的组名（同义、近义、只是说法不同，例如「大风天气」和「应对大风天气」），"
-        "把它们合并到同一个**代表组名**上；**表达不同概念的组一律不要合并**。\n"
-        "每个组名都要出现在输出里（自己就是代表的，就把代表写成它自己）。\n"
-        "格式：\n"
-        + json.dumps({"组名": "代表组名"}, ensure_ascii=False)
-        + "\n\n组名清单（组名 | 成员数）：\n"
-        + "\n".join(f"{name} | {len(groups[name])}" for name in names)
-        + "\n\n再次强调：只输出上面的 JSON，不要任何解释文字。"
-    )
-    try:
-        text = (invoke(prompt) or "").strip()
-        text = re.sub(r",(\s*[\]}])", r"\1", text)
-        mapping = json.loads(text)
-    except Exception:  # noqa: BLE001 - 合并失败就保持原样，绝不丢组
-        return groups
-    if not isinstance(mapping, dict):
-        return groups
+    name_set = set(names)
+    if floor is None:
+        floor = max(3, (len(names) * 2 + 9) // 10)
+
+    target = {name: name for name in names}
+
+    def _members(rep: str) -> list[str]:
+        collected: list[str] = []
+        for name in names:
+            if target[name] != rep:
+                continue
+            for member in groups[name]:
+                if member not in collected:
+                    collected.append(member)
+        return collected
+
+    def _ask(current: list[str]) -> dict[str, str]:
+        prompt = (
+            "严格只输出 JSON（不要解释文字、不要 Markdown 标题或列表）。\n"
+            f"下面是「{dimension}」维度已分好的全部组名。请把**意思相同或几乎相同**的组名合并到同一个代表组名上。\n"
+            "判断标准：只要两个组名指向同一种东西、同一个动作或同一种好处，只是用词、语序、详略、侧重不同"
+            "（例如「固定围栏防狗」和「固定狗用围栏」、「结构坚固不弯曲」和「材质坚固抗弯折」），就合并；"
+            "指向明显不同的对象或目的的不要合并。\n"
+            "下面的「示例标签」说明该组实际收纳了哪些细标签，判断时据此对齐语义。\n"
+            "\n要求：\n"
+            "1. 代表组名必须**从给出的组名里原样选一个**，不许自己新造名字；\n"
+            f"2. 一个代表组名最多收纳 {_PROFILE_SYNONYM_MERGE_MAX_MEMBERS} 个组名（含它自己）；\n"
+            "3. 不许把别的组并进「物体」「各类」「其他」「综合」这类笼统组名里；\n"
+            "4. 每个组名都要出现，且只能归属一个代表（自己就是代表的就写自己）。\n"
+            "\n格式：\n"
+            + json.dumps({"组名": "代表组名"}, ensure_ascii=False)
+            + "\n\n组名清单（组名 | 成员数 | 示例标签）：\n"
+            + "\n".join(
+                f"{rep} | {len(_members(rep))} | " + "、".join(_members(rep)[:6])
+                for rep in current
+            )
+            + "\n\n再次强调：只输出上面的 JSON，不要任何解释文字。"
+        )
+        try:
+            text = (invoke(prompt) or "").strip()
+            text = re.sub(r",(\s*[\]}])", r"\1", text)
+            parsed = json.loads(text)
+        except Exception:  # noqa: BLE001 - 合并失败就保持原样，绝不丢组
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        step: dict[str, str] = {}
+        for name in current:
+            rep = str(parsed.get(name) or name).strip() or name
+            if rep == name or rep not in name_set:
+                continue
+            if rep in _PROFILE_MERGE_SINK_EXACT:
+                continue
+            if any(word in rep for word in _PROFILE_MERGE_SINK_WORDS):
+                continue
+            step[name] = rep
+        return step
+
+    def _resolve(name: str, step: dict[str, str]) -> str:
+        for _ in range(10):
+            nxt = step.get(name)
+            if not nxt or nxt == name:
+                break
+            name = nxt
+        return name
+
+    for _round in range(2):
+        current = sorted({target[name] for name in names})
+        if len(current) < _PROFILE_SYNONYM_MERGE_MIN_GROUPS:
+            break
+        step: dict[str, str] = {}
+        for _attempt in range(2):  # 单次判断会抖，跑两次取并集
+            step.update(_ask(current))
+        if not step:
+            break
+        changed = False
+        for name in names:
+            resolved = _resolve(target[name], step)
+            if resolved != target[name]:
+                changed = True
+            target[name] = resolved
+        if not changed:
+            break
+
+    buckets: dict[str, list[str]] = {}
+    for name in names:
+        buckets.setdefault(target[name], []).append(name)
+    for rep, members in list(buckets.items()):
+        if len(members) <= _PROFILE_SYNONYM_MERGE_MAX_MEMBERS:
+            continue
+        ranked = sorted(members, key=lambda item: (-_char_overlap(item, rep), item))
+        for name in ranked[_PROFILE_SYNONYM_MERGE_MAX_MEMBERS:]:
+            target[name] = name
+
     merged: dict[str, list[str]] = {}
     for name in names:
-        target = str(mapping.get(name) or name).strip() or name
-        bucket = merged.setdefault(target, [])
+        bucket = merged.setdefault(target[name], [])
         for member in groups[name]:
             if member not in bucket:
                 bucket.append(member)
@@ -3716,7 +3812,26 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
         label_set = set(label_list)
         chunks = [label_list[i:i + _PROFILE_DIMENSION_CHUNK] for i in range(0, len(label_list), _PROFILE_DIMENSION_CHUNK)]
         merged_labels: dict[str, dict[str, list[str]]] = {}
-        batch_group_counts: dict[str, int] = {}
+
+        def _prior_names() -> str:
+            """把前面批次已经产出的组名交给模型，能从源头减少跨批近义。"""
+            block = ""
+            for dim in dimensions:
+                prior = [
+                    name
+                    for name in sorted(merged_labels.get(dim, {}))
+                    if name not in _PROFILE_MERGE_SINK_EXACT
+                ]
+                if not prior:
+                    continue
+                block += (
+                    f"\n「{dim}」前面批次已经产出的组名：\n"
+                    + "、".join(prior)
+                    + "\n凡能归入上面某个已有组名的条目，**必须原样复用该组名**（一个字都不要改），"
+                    "只有确实是新的意思才另起组名。\n"
+                )
+            return block
+
         chunk_failed = False
         cleaned = ""
         for chunk in chunks:
@@ -3727,7 +3842,8 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
                 + "".join("- " + dim + "：" + _PROFILE_DIMENSION_HINTS.get(dim, "") + "\n" for dim in dimensions)
                 + "规则：\n"
                 "1. 同一个意思或相近意思的标签必须归并成同一条（同义/近义不许拆开、不许重复出现）。\n"
-                "2. 「含义」用不超过 12 个字概括，不要照抄某一条标签原文。\n"
+                "2. 「含义」用不超过 12 个字概括，不要照抄某一条标签原文；"
+                "但若能归入上面列出的已有组名，就直接用那个已有组名，不要改写成近义说法。\n"
                 "3. 「成员」只能写清单里真实存在的编号，同一个维度内同一个编号只能出现在一条里；不确定就不要写，宁可少写不凑数。\n"
                 "4. 禁止用「通用」「其他」「各类」「综合」这类笼统组名；"
                 "任何能被更具体说法替代的概括词都不许当组名"
@@ -3745,7 +3861,8 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
                 "不要因为某条标签「看起来更像别的视角」就跳过它——只要本视角能从它读出对应线索，就要收进来。\n"
                 "格式：\n"
                 + json.dumps({dim: [{"含义": "简短概括", "成员": ["编号"]}] for dim in dimensions}, ensure_ascii=False) + "\n\n"
-                "标签清单：\n" + "\n".join(f"{index}|{label}" for index, label in enumerate(chunk))
+                + _prior_names()
+                + "标签清单：\n" + "\n".join(f"{index}|{label}" for index, label in enumerate(chunk))
                 + "\n\n再次强调：只输出上面的 JSON，不要任何解释文字。"
             )
             parsed_chunk: Any = None
@@ -3776,7 +3893,6 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
                 continue
             for dimension in dimensions:
                 groups_norm = _normalise_profile_groups(parsed_chunk.get(dimension), chunk)
-                batch_group_counts[dimension] = max(batch_group_counts.get(dimension, 0), len(groups_norm))
                 bucket = merged_labels.setdefault(dimension, {})
                 for name, labels in groups_norm.items():
                     target = bucket.setdefault(name, [])
@@ -3789,9 +3905,7 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
             failed_scopes.append(description)
             continue
         for _dimension, _groups in list(merged_labels.items()):
-            merged_labels[_dimension] = _canonicalise_profile_groups(
-                _invoke, _dimension, _groups, max(1, batch_group_counts.get(_dimension, 1)),
-            )
+            merged_labels[_dimension] = _canonicalise_profile_groups(_invoke, _dimension, _groups)
         parsed = {
             dimension: [
                 {"含义": name, "成员": [label_list.index(label) for label in labels if label in label_set]}
