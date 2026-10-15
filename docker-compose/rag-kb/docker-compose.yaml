@@ -1,0 +1,27 @@
+# 评论分析 RAG 向量知识库（带数据版）
+#
+# 启动：docker compose -f docker-compose/rag-kb/docker-compose.yaml up -d --build
+# 端口：宿主机 5433 -> 容器 5432（和 docker-compose/pgvector 一致，二者二选一）
+# 卷  ：agent-rag-pg-data（与 pgvector 那份同名，方便直接接管已有数据）
+#
+# 数据从哪来：把「导出向量库数据.ps1」生成（或共享盘拷贝）的 init/rag-kb.dump
+#             放在本目录 init/ 下，再执行上面的 build 命令即可带上数据。
+#             没有 dump 时构建出来的就是空库，等价于 docker-compose/pgvector。
+
+services:
+  rag-kb:
+    build: .
+    image: leping/rag-kb:latest
+    container_name: agent-rag-pgvector
+    restart: unless-stopped
+    ports:
+      - '5433:5432'
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent_dev_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-amazon_agent_rag}
+    volumes:
+      - agent-rag-pg-data:/var/lib/postgresql/data
+
+volumes:
+  agent-rag-pg-data: {}
