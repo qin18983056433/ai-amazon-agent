@@ -2,7 +2,7 @@
 #
 # 启动：docker compose -f docker-compose/rag-kb/docker-compose.yaml up -d
 # 端口：宿主机 5433 -> 容器 5432
-# 卷  ：agent-rag-pg-data（与 docker-compose/pgvector 那份同名，可直接接管已有环境）
+# 卷  ：agent-rag-pg-data（沿用原约定，可直接接管已存在的容器和数据）
 # 库名：amazon_agent_rag（可用环境变量 POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB 覆盖）
 #
 # 说明：这里只做"把库跑起来"。表结构由后端启动时自动执行
