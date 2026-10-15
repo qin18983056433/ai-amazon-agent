@@ -3538,12 +3538,58 @@ _PROFILE_DIMENSION_HINTS = {
 _PROFILE_GENERIC_GROUP_WORDS = ("通用", "其他", "各类", "综合", "笼统", "未分类")
 
 
-_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v39-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella-splitdims-stricttime-placekeengroups-batched"
+_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v40-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella-splitdims-stricttime-placekeengroups-batched-synonym"
 
 # 提炼时的分批上限与断连退避重试间隔（秒）。单批标签数过大（900+）会把本地
 # 模型压垮/断连，因此分批喂；合并用"拼接"（同义组后并），不做二次压缩。
 _PROFILE_DIMENSION_CHUNK = 200
 _PROFILE_RETRY_BACKOFF = (5, 15, 30)
+# 组数达到这个量才做"同义合并"（少的时候没必要调模型）
+_PROFILE_SYNONYM_MERGE_MIN_GROUPS = 6
+
+
+
+def _canonicalise_profile_groups(
+    invoke, dimension: str, groups: dict[str, list[str]], floor: int,
+) -> dict[str, list[str]]:
+    """把同一维度里「表达同一个意思」的组名合并到代表组名上。
+
+    只合近义/同义，不同概念一律保留；合并后组数不得低于 floor
+    （floor = 各批里单批产出的最大组数，低于它说明压过头，放弃合并）。
+    """
+    names = list(groups.keys())
+    if len(names) < _PROFILE_SYNONYM_MERGE_MIN_GROUPS:
+        return groups
+    prompt = (
+        "严格只输出 JSON（不要解释文字、不要 Markdown 标题或列表）。\n"
+        f"下面是「{dimension}」维度已经分好的组名与成员数量。\n"
+        "请找出其中**表达同一个意思**的组名（同义、近义、只是说法不同，例如「大风天气」和「应对大风天气」），"
+        "把它们合并到同一个**代表组名**上；**表达不同概念的组一律不要合并**。\n"
+        "每个组名都要出现在输出里（自己就是代表的，就把代表写成它自己）。\n"
+        "格式：\n"
+        + json.dumps({"组名": "代表组名"}, ensure_ascii=False)
+        + "\n\n组名清单（组名 | 成员数）：\n"
+        + "\n".join(f"{name} | {len(groups[name])}" for name in names)
+        + "\n\n再次强调：只输出上面的 JSON，不要任何解释文字。"
+    )
+    try:
+        text = (invoke(prompt) or "").strip()
+        text = re.sub(r",(\s*[\]}])", r"\1", text)
+        mapping = json.loads(text)
+    except Exception:  # noqa: BLE001 - 合并失败就保持原样，绝不丢组
+        return groups
+    if not isinstance(mapping, dict):
+        return groups
+    merged: dict[str, list[str]] = {}
+    for name in names:
+        target = str(mapping.get(name) or name).strip() or name
+        bucket = merged.setdefault(target, [])
+        for member in groups[name]:
+            if member not in bucket:
+                bucket.append(member)
+    if len(merged) < floor:
+        return groups
+    return merged
 
 
 def _normalise_profile_groups(raw: Any, chunk_labels: list[str]) -> dict[str, list[str]]:
@@ -3670,6 +3716,7 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
         label_set = set(label_list)
         chunks = [label_list[i:i + _PROFILE_DIMENSION_CHUNK] for i in range(0, len(label_list), _PROFILE_DIMENSION_CHUNK)]
         merged_labels: dict[str, dict[str, list[str]]] = {}
+        batch_group_counts: dict[str, int] = {}
         chunk_failed = False
         cleaned = ""
         for chunk in chunks:
@@ -3729,6 +3776,7 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
                 continue
             for dimension in dimensions:
                 groups_norm = _normalise_profile_groups(parsed_chunk.get(dimension), chunk)
+                batch_group_counts[dimension] = max(batch_group_counts.get(dimension, 0), len(groups_norm))
                 bucket = merged_labels.setdefault(dimension, {})
                 for name, labels in groups_norm.items():
                     target = bucket.setdefault(name, [])
@@ -3740,6 +3788,10 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
             _append_audit_event(job_id, "profile_dimension_batch_incomplete", {"scope": description, "chunks": len(chunks)})
             failed_scopes.append(description)
             continue
+        for _dimension, _groups in list(merged_labels.items()):
+            merged_labels[_dimension] = _canonicalise_profile_groups(
+                _invoke, _dimension, _groups, max(1, batch_group_counts.get(_dimension, 1)),
+            )
         parsed = {
             dimension: [
                 {"含义": name, "成员": [label_list.index(label) for label in labels if label in label_set]}
