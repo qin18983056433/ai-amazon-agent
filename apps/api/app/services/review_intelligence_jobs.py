@@ -3538,7 +3538,50 @@ _PROFILE_DIMENSION_HINTS = {
 _PROFILE_GENERIC_GROUP_WORDS = ("通用", "其他", "各类", "综合", "笼统", "未分类")
 
 
-_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v38-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella-splitdims-stricttime-placekeengroups"
+_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v39-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella-splitdims-stricttime-placekeengroups-batched"
+
+# 提炼时的分批上限与断连退避重试间隔（秒）。单批标签数过大（900+）会把本地
+# 模型压垮/断连，因此分批喂；合并用"拼接"（同义组后并），不做二次压缩。
+_PROFILE_DIMENSION_CHUNK = 200
+_PROFILE_RETRY_BACKOFF = (5, 15, 30)
+
+
+def _normalise_profile_groups(raw: Any, chunk_labels: list[str]) -> dict[str, list[str]]:
+    """把单批输出（编号->组名，或 [{含义,成员}]）统一成 {组名: [标签原文]}。"""
+    out: dict[str, list[str]] = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            try:
+                index = int(key)
+            except (TypeError, ValueError):
+                continue
+            if index < 0 or index >= len(chunk_labels):
+                continue
+            name = str(value or "").strip()[:20]
+            if not name:
+                continue
+            bucket = out.setdefault(name, [])
+            if chunk_labels[index] not in bucket:
+                bucket.append(chunk_labels[index])
+    elif isinstance(raw, list):
+        for entry in raw:
+            row = entry if isinstance(entry, dict) else {"成员": entry}
+            name = str(row.get("含义") or row.get("meaning") or "").strip()[:20]
+            members = row.get("成员") if isinstance(row.get("成员"), list) else [row.get("成员")]
+            for item in members:
+                try:
+                    index = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if index < 0 or index >= len(chunk_labels):
+                    continue
+                label = chunk_labels[index]
+                bucket = out.setdefault(name or label, [])
+                if label not in bucket:
+                    bucket.append(label)
+    return out
+
+
 
 
 def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict[str, Any]) -> Path | None:
@@ -3586,7 +3629,7 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
                 "format": "json",
                 "options": {"temperature": 0, "num_predict": 60000, "num_ctx": 65536},
             },
-            timeout=300,
+            timeout=600,
         )
         envelope = response.json()
         body = ""
@@ -3596,9 +3639,8 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
         return body.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     calls = (
         (("人物特征",), ("persona",), "人群身份类标签"),
-        (("使用时刻",), ("scenario",), "使用场景类标签"),
-        (("使用地点",), ("scenario",), "使用场景类标签"),
-        (("行为",), ("scenario",), "使用场景类标签"),
+        # 场景标签只传一次：一次调用同时产出 时刻/地点/行为 三块（不再一个维度一次）
+        (("使用时刻", "使用地点", "行为"), ("scenario",), "使用场景类标签"),
         (("购买动机",), ("selling_point", "pain_point", "unmet_need"), "卖点、痛点与未满足需求类标签"),
     )
     digest_input = {
@@ -3625,76 +3667,88 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
         if not label_counts:
             continue
         label_list = sorted(label_counts)
-        prompt = (
-            "严格只输出 JSON（不要解释文字、不要 Markdown 标题或列表）。\n"
-            f"下面是评论分析产出的【{description}】（格式：编号|标签原文）。\n"
-            "请提炼出互不相同的条目，并给出每条包含的编号：\n"
-            + "".join("- " + dim + "：" + _PROFILE_DIMENSION_HINTS.get(dim, "") + "\n" for dim in dimensions)
-            + "规则：\n"
-            "1. 同一个意思或相近意思的标签必须归并成同一条（同义/近义不许拆开、不许重复出现）。\n"
-            "2. 「含义」用不超过 12 个字概括，不要照抄某一条标签原文。\n"
-            "3. 「成员」只能写清单里真实存在的编号，同一个维度内同一个编号只能出现在一条里；不确定就不要写，宁可少写不凑数。\n"
-            "4. 禁止用「通用」「其他」「各类」「综合」这类笼统组名；"
-            "任何能被更具体说法替代的概括词都不许当组名"
-            "（例如「节日」要写成具体是哪个节日，「各类活动」要写成具体活动，"
-            "「多个场景」要写成具体场景）；"
-            "成员指向明显不同要点的必须分到不同组（同义/近义仍要合并，两者不冲突）。\n"
-            "5. 同一维度内组名不许意思重复：两个组名若表达同一个意思（例如「价格实惠」和「性价比高」），"
-            "必须合并成同一个组名。\n"
-            "6. 组数不限：只要指向不同的对象、场景或目的，就必须拆成不同的组；"
-            "同一种动作作用在明显不同的对象上，也必须拆开，"
-            "不许用一个「大类动作 + 大类对象」的组名把几十个不同对象一网打尽"
-            "（判断标准：一个组名如果占该维度成员的一半以上，基本就是拆得不够）。"
-            "每个组名都必须具体、能直接指导业务动作。\n"
-            "7. 同一个维度内不要重复写同一个编号；本维度只看自己的视角，"
-            "不要因为某条标签「看起来更像别的视角」就跳过它——只要本视角能从它读出对应线索，就要收进来。\n"
-            "格式：\n"
-            + json.dumps({dim: [{"含义": "简短概括", "成员": ["编号"]}] for dim in dimensions}, ensure_ascii=False) + "\n\n"
-            "标签清单：\n" + "\n".join(f"{index}|{label}" for index, label in enumerate(label_list))
-            + "\n\n再次强调：只输出上面的 JSON，不要任何解释文字。"
-        )
-        parsed: Any = None
+        label_set = set(label_list)
+        chunks = [label_list[i:i + _PROFILE_DIMENSION_CHUNK] for i in range(0, len(label_list), _PROFILE_DIMENSION_CHUNK)]
+        merged_labels: dict[str, dict[str, list[str]]] = {}
+        chunk_failed = False
         cleaned = ""
-        # format=json 已挡掉非法语法，剩下的失败多为长度截断或服务端抖动，因此重试一次
-        for attempt in range(2):
-            try:
-                cleaned = _invoke(prompt)
-            except Exception as exc:  # noqa: BLE001 - 该类提炼失败不影响其它维度
-                cleaned = ""
-                _append_audit_event(job_id, "profile_dimension_model_failed", {"scope": description, "error": f"{type(exc).__name__}: {exc}"[:200]})
-            if cleaned:
-                # 兜底清洗：模型仍可能写尾随逗号（严格 JSON 不允许）
-                cleaned = re.sub(r",(\s*[\]}])", r"\1", cleaned)
+        for chunk in chunks:
+            prompt = (
+                "严格只输出 JSON（不要解释文字、不要 Markdown 标题或列表）。\n"
+                f"下面是评论分析产出的【{description}】（格式：编号|标签原文）。\n"
+                "请提炼出互不相同的条目，并给出每条包含的编号：\n"
+                + "".join("- " + dim + "：" + _PROFILE_DIMENSION_HINTS.get(dim, "") + "\n" for dim in dimensions)
+                + "规则：\n"
+                "1. 同一个意思或相近意思的标签必须归并成同一条（同义/近义不许拆开、不许重复出现）。\n"
+                "2. 「含义」用不超过 12 个字概括，不要照抄某一条标签原文。\n"
+                "3. 「成员」只能写清单里真实存在的编号，同一个维度内同一个编号只能出现在一条里；不确定就不要写，宁可少写不凑数。\n"
+                "4. 禁止用「通用」「其他」「各类」「综合」这类笼统组名；"
+                "任何能被更具体说法替代的概括词都不许当组名"
+                "（例如「节日」要写成具体是哪个节日，「各类活动」要写成具体活动，"
+                "「多个场景」要写成具体场景）；"
+                "成员指向明显不同要点的必须分到不同组（同义/近义仍要合并，两者不冲突）。\n"
+                "5. 同一维度内组名不许意思重复：两个组名若表达同一个意思（例如「价格实惠」和「性价比高」），"
+                "必须合并成同一个组名。\n"
+                "6. 组数不限：只要指向不同的对象、场景或目的，就必须拆成不同的组；"
+                "同一种动作作用在明显不同的对象上，也必须拆开，"
+                "不许用一个「大类动作 + 大类对象」的组名把几十个不同对象一网打尽"
+                "（判断标准：一个组名如果占该维度成员的一半以上，基本就是拆得不够）。"
+                "每个组名都必须具体、能直接指导业务动作。\n"
+                "7. 同一个维度内不要重复写同一个编号；本维度只看自己的视角，"
+                "不要因为某条标签「看起来更像别的视角」就跳过它——只要本视角能从它读出对应线索，就要收进来。\n"
+                "格式：\n"
+                + json.dumps({dim: [{"含义": "简短概括", "成员": ["编号"]}] for dim in dimensions}, ensure_ascii=False) + "\n\n"
+                "标签清单：\n" + "\n".join(f"{index}|{label}" for index, label in enumerate(chunk))
+                + "\n\n再次强调：只输出上面的 JSON，不要任何解释文字。"
+            )
+            parsed_chunk: Any = None
+            for attempt in range(len(_PROFILE_RETRY_BACKOFF) + 1):
                 try:
-                    parsed = json.loads(cleaned)
-                    break
-                except Exception:  # noqa: BLE001
-                    parsed = None
-            if attempt == 0:
-                _append_audit_event(job_id, "profile_dimension_model_retry", {"scope": description, "chars": len(cleaned)})
-        if parsed is None:
-            # 两次都拿不到完整 JSON：尽量保留已完整的组（截断修复）
-            repaired = None
-            cut = len(cleaned)
-            while cleaned and cut > 0:
-                cut = cleaned.rfind("}", 0, cut)
-                if cut <= 0:
-                    break
-                try:
-                    repaired = json.loads(cleaned[:cut] + "]}")
-                    break
-                except Exception:
-                    continue
-            if repaired is None:
+                    cleaned = _invoke(prompt)
+                except Exception as exc:  # noqa: BLE001 - 该类提炼失败不影响其它维度
+                    cleaned = ""
+                    _append_audit_event(job_id, "profile_dimension_model_failed", {"scope": description, "attempt": attempt + 1, "error": f"{type(exc).__name__}: {exc}"[:200]})
+                if cleaned:
+                    cleaned = re.sub(r",(\s*[\]}])", r"\1", cleaned)
+                    try:
+                        parsed_chunk = json.loads(cleaned)
+                        break
+                    except Exception:  # noqa: BLE001
+                        parsed_chunk = None
+                if attempt < len(_PROFILE_RETRY_BACKOFF):
+                    _append_audit_event(job_id, "profile_dimension_model_retry", {"scope": description, "attempt": attempt + 1, "chars": len(cleaned)})
+                    time.sleep(_PROFILE_RETRY_BACKOFF[attempt])
+            if parsed_chunk is None:
                 _append_audit_event(job_id, "profile_dimension_model_unparsed", {"scope": description, "preview": cleaned[:160]})
-                failed_scopes.append(description)
+                chunk_failed = True
                 continue
-            _append_audit_event(job_id, "profile_dimension_model_truncated_repaired", {"scope": description, "kept_chars": cut})
+            if isinstance(parsed_chunk, dict) and isinstance(parsed_chunk.get("维度"), dict):
+                parsed_chunk = parsed_chunk["维度"]
+            if not isinstance(parsed_chunk, dict):
+                chunk_failed = True
+                continue
+            for dimension in dimensions:
+                groups_norm = _normalise_profile_groups(parsed_chunk.get(dimension), chunk)
+                bucket = merged_labels.setdefault(dimension, {})
+                for name, labels in groups_norm.items():
+                    target = bucket.setdefault(name, [])
+                    for label in labels:
+                        if label not in target:
+                            target.append(label)
+        if chunk_failed:
+            # 任一批失败就不写这一类的残次结果（宁缺毋滥），由上层显示"暂无可用数据"。
+            _append_audit_event(job_id, "profile_dimension_batch_incomplete", {"scope": description, "chunks": len(chunks)})
             failed_scopes.append(description)
-            parsed = repaired
-        if isinstance(parsed, dict) and isinstance(parsed.get("维度"), dict):
-            parsed = parsed["维度"]
-        if not isinstance(parsed, dict):
+            continue
+        parsed = {
+            dimension: [
+                {"含义": name, "成员": [label_list.index(label) for label in labels if label in label_set]}
+                for name, labels in groups.items()
+            ]
+            for dimension, groups in merged_labels.items()
+        }
+        if not parsed or not any(parsed.values()):
+            failed_scopes.append(description)
             continue
         dropped: list[str] = []
         # 时刻/地点/行为是三个不同视角，允许同一条评论的编号同时出现在不同维度；

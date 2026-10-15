@@ -23,7 +23,7 @@ from review_intelligence.providers import ProviderJsonSyntaxError, ProviderOutpu
 from review_intelligence.structured_json import parse_json_value, unwrap_object  # noqa: E402
 
 
-PROMPT_VERSION = "global-label-consolidation-v18"
+PROMPT_VERSION = "global-label-consolidation-v19"
 TAXONOMY_INPUT_CHUNK = 60
 ASSIGNMENT_CHUNK = 20
 CONSOLIDATION_OUTPUT_TOKENS = 6144
@@ -774,6 +774,27 @@ def _partial_model_provenance(
     }
 
 
+
+TAXONOMY_BATCH_SIZE = 200
+
+
+def _merge_batch_parents(parents: list[dict[str, str]]) -> list[dict[str, str]]:
+    """把各批的分类结果拼接合并：同名组只保留一个，不同概念一律保留。
+
+    只做"同名"这种确定性合并（不调模型、不压缩），所以组数只会少于等于
+    各批之和、绝不会因为合并而变粗；真正的同义合并交给后面的
+    reconciliation 一步（它带"合并后不得低于下限"的护栏）。
+    """
+    seen: dict[tuple[str, str], dict[str, str]] = {}
+    for row in parents:
+        key = (str(row.get("parent_en") or "").strip().casefold(), str(row.get("parent_zh") or "").strip())
+        if key not in seen:
+            seen[key] = row
+    return [
+        {"parent_id": f"p{index:03d}", "parent_en": row["parent_en"], "parent_zh": row["parent_zh"]}
+        for index, row in enumerate(seen.values(), 1)
+    ]
+
 def consolidate_type(
     transport, model: str, item_type: str, rows: list[dict[str, Any]], timeout: float,
     reasoning_effort: str = "", taxonomy_chunk_size: int | None = None,
@@ -784,56 +805,16 @@ def consolidate_type(
     try:
         default_taxonomy_chunk, _ = _taxonomy_input_limits(model)
         taxonomy_chunk = max(5, min(default_taxonomy_chunk, taxonomy_chunk_size or default_taxonomy_chunk))
-        if len(rows) <= taxonomy_chunk and _can_use_global_taxonomy(model, rows, item_type):
-            parents = _taxonomy_request(transport, model, item_type, rows, timeout, reasoning_effort)
-        else:
-            # First compress bounded fine-label slices into local concepts, then
-            # build one global taxonomy from concepts only. Original labels are
-            # still assigned exhaustively below, so no evidence is discarded.
-            local_concepts: list[dict[str, Any]] = []
-            for start in range(0, len(rows), taxonomy_chunk):
-                chunk = rows[start:start + taxonomy_chunk]
-                chunk_parents = _taxonomy_request(
-                    transport, model, item_type, chunk, timeout, reasoning_effort,
-                )
-                concept_mentions = max(
-                    1,
-                    sum(int(row.get("mention_count", 0)) for row in chunk)
-                    // max(1, len(chunk_parents)),
-                )
-                for parent in chunk_parents:
-                    local_concepts.append({
-                        "label_id": f"concept-{len(local_concepts) + 1:04d}",
-                        "fine_label_en": parent["parent_en"],
-                        "fine_label_zh": parent["parent_zh"],
-                        # This is only a taxonomy weighting hint. Do not copy the
-                        # whole slice count onto every parent, which would inflate
-                        # frequent concepts and bias the global compression pass.
-                        "mention_count": concept_mentions,
-                    })
-            while not _can_use_global_taxonomy(model, local_concepts, item_type):
-                next_level: list[dict[str, Any]] = []
-                for start in range(0, len(local_concepts), taxonomy_chunk):
-                    chunk = local_concepts[start:start + taxonomy_chunk]
-                    chunk_parents = _taxonomy_request(
-                        transport, model, item_type, chunk, timeout, reasoning_effort,
-                    )
-                    concept_mentions = max(
-                        1,
-                        sum(int(row.get("mention_count", 0)) for row in chunk)
-                        // max(1, len(chunk_parents)),
-                    )
-                    for parent in chunk_parents:
-                        next_level.append({
-                            "label_id": f"concept-{len(next_level) + 1:04d}",
-                            "fine_label_en": parent["parent_en"],
-                            "fine_label_zh": parent["parent_zh"],
-                            "mention_count": concept_mentions,
-                        })
-                local_concepts = next_level
-            parents = _taxonomy_request(
-                transport, model, item_type, local_concepts, timeout, reasoning_effort,
-            )
+        # 分批直接分类：每批自己出分类，再把各批结果按名称拼接合并。
+        # 旧的"层层压缩"会把组数压没（85 条 -> 3 组），这里彻底不用它。
+        batch_size = max(20, min(TAXONOMY_BATCH_SIZE, max(taxonomy_chunk, TAXONOMY_BATCH_SIZE)))
+        batches = [rows[start:start + batch_size] for start in range(0, len(rows), batch_size)]
+        collected: list[dict[str, str]] = []
+        for batch in batches:
+            collected.extend(_taxonomy_request(
+                transport, model, item_type, batch, timeout, reasoning_effort,
+            ))
+        parents = _merge_batch_parents(collected)
         parent_by_id = {row["parent_id"]: row for row in parents}
         assignments: list[dict[str, str]] = []
         chunk_size = max(5, min(ASSIGNMENT_CHUNK, assignment_chunk_size or ASSIGNMENT_CHUNK))
