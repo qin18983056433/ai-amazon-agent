@@ -1,13 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 
 const args = Object.fromEntries(process.argv.slice(2).map((item, index, all) =>
   item.startsWith("--") ? [item.slice(2), all[index + 1]] : ["", ""]));
 const modules = args["node-modules"] || process.env.ARTIFACT_TOOL_NODE_MODULES;
 if (!modules) throw new Error("--node-modules or ARTIFACT_TOOL_NODE_MODULES is required");
-const require = createRequire(path.join(modules, "package.json"));
-const { FileBlob, SpreadsheetFile, Workbook } = require("@oai/artifact-tool");
+const { FileBlob, SpreadsheetFile, Workbook } = await import(pathToFileURL(path.join(modules, "@oai", "artifact-tool", "dist", "artifact_tool.mjs")).href);
 
 const action = args.action;
 if (action === "extract") {
