@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends
 
 from app.api.deps import require_module_access
-from app.api.v1.endpoints import admin_skills, admin_user_groups, admin_users, agent, auth, health, history_admin, image, image_history, image_queue, image_workspace, listing, listing_analysis, listing_workflows, market_research, minimax_h3, product_analytics, reports, template_management, video
+from app.api.v1.endpoints import admin_skills, admin_user_groups, admin_users, agent, auth, health, history_admin, image, image_history, image_queue, image_workspace, listing, listing_analysis, listing_workflows, market_research, minimax_h3, product_analytics, reports, review_intelligence, review_rag, template_management, video
 
 api_router = APIRouter()
 api_router.include_router(health.router)
@@ -23,4 +23,6 @@ api_router.include_router(minimax_h3.router, dependencies=[Depends(require_modul
 api_router.include_router(market_research.router, dependencies=[Depends(require_module_access('market_competitor'))])
 api_router.include_router(reports.router)
 api_router.include_router(agent.router)
+api_router.include_router(review_intelligence.router)
+api_router.include_router(review_rag.router)
 api_router.include_router(product_analytics.router)

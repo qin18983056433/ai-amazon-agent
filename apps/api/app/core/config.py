@@ -9,8 +9,12 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://agent:agent_dev_change_me@127.0.0.1:5432/amazon_agent"
     secret_key: str = "dev-only-change-in-production"
     access_token_expire_minutes: int = 60 * 24 * 7
-    cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173,http://0.0.0.0:5173"
+    cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173,http://0.0.0.0:5173,http://192.168.10.80:5173"
 
+    teable_base_url: str = "http://192.168.10.19:3000"
+    teable_api_key: str = ""
+
+    # 邮箱验证码登录（SMTP）
     smtp_host: str = ""
     smtp_port: int = 465
     smtp_username: str = ""
@@ -25,36 +29,30 @@ class Settings(BaseSettings):
     reports_service_base_url: str = "http://192.168.10.19:8001"
     reports_service_timeout_seconds: int = 60
 
-    teable_base_url: str = "http://192.168.10.19:3000"
-    teable_api_key: str = ""
+    # ---- 市场调研 ----
+    market_research_timeout_seconds: int = 1800
+    # Selection jobs use the existing Hermes /runs API, not a long-lived POST.
+    market_research_async_runs_enabled: bool = True
+    market_research_artifact_dir: str = "./data/market-research"
+    market_research_upload_dir: str = "./data/market-research/uploads"
+    market_research_hermes_upload_dir: str = ""
+    market_research_hermes_artifact_dir: str = "/home/leping/.hermes/artifacts"
+    market_research_artifact_mirror_dir: str = ""
+    market_research_cos_enabled: bool = False
+    market_research_cos_service_base_url: str = "http://192.168.10.12:8899"
+    market_research_cos_internal_token: str = ""
+    market_research_cos_url_ttl_seconds: int = 7200
+    market_research_cos_request_timeout_seconds: int = 180
+    market_research_cos_trust_env_proxy: bool = False
 
     hermes_agent_base_url: str = "http://192.168.10.19:8642/v1"
     hermes_agent_api_key: str = ""
     hermes_agent_model: str = "hermes-agent"
     hermes_agent_timeout_seconds: int = 300
-    market_research_timeout_seconds: int = 1800
-    # Selection jobs use the existing Hermes /runs API, not a long-lived POST.
-    market_research_async_runs_enabled: bool = True
-    market_research_artifact_dir: str = './data/market-research'
-    market_research_upload_dir: str = './data/market-research/uploads'
-    market_research_hermes_upload_dir: str = ''
-    market_research_hermes_artifact_dir: str = '/home/leping/.hermes/artifacts'
-    market_research_artifact_mirror_dir: str = ''
-    market_research_cos_enabled: bool = False
-    market_research_cos_service_base_url: str = 'http://192.168.10.12:8899'
-    market_research_cos_internal_token: str = ''
-    market_research_cos_url_ttl_seconds: int = 7200
-    market_research_cos_request_timeout_seconds: int = 180
-    market_research_cos_trust_env_proxy: bool = False
-    skill_catalog_root: str = ''
-    skill_management_root: str = './data/skill-management'
-    skill_manager_base_url: str = 'http://hermes-skill-manager:8787'
-    skill_manager_internal_token: str = ''
-    skill_manager_timeout_seconds: int = 120
-    skill_git_sync_enabled: bool = False
-    skill_git_github_token: str = ''
-    skill_git_repository: str = 'amazonAgent/leping'
-    skill_git_base_branch: str = 'main'
+    # 本机 Hermes 会话库（run 状态只在网关内存里，网关重启后靠它找回已产出的回答）
+    hermes_state_db_path: str = ""
+    # 单题采集多久没有任何进展才算卡死（真实问答常跑 5~45 分钟，不能按总时长掐）
+    review_intelligence_alex_idle_timeout_seconds: int = 240
 
     image_agent_base_url: str = "https://api.ephone.ai/v1"
     image_agent_api_key: str = ""
@@ -67,7 +65,76 @@ class Settings(BaseSettings):
     image_agent_total_wait_timeout_seconds: int = 900
     minimax_h3_timeout_seconds: int = 60
 
-    image_upload_base_url: str = "http://127.0.0.1:8899"
+    review_intelligence_workspace: str = "data/review-intelligence"
+    review_intelligence_skill_root: str = ""
+    review_intelligence_python: str = ""
+    review_intelligence_node: str = "node"
+    review_intelligence_node_modules: str = ""
+    review_intelligence_model_endpoint: str = "http://192.168.10.14:11434/api/chat"
+    review_intelligence_model_id: str = "qwen3.8:27b"
+    review_intelligence_model_version: str = "local"
+    review_intelligence_prompt_version: str = "extract-v6"
+    review_intelligence_enable_model: bool = True
+    review_intelligence_executor: str = "local_skill_worker"
+    review_intelligence_codex_command: str = "codex.cmd"
+    review_intelligence_local_job_limit: int = 1
+    # One active task per remote provider account prevents separate jobs from
+    # multiplying the in-job model concurrency and triggering shared 429 limits.
+    review_intelligence_deepseek_job_limit: int = 1
+    review_intelligence_cloud_job_limit: int = 1
+    review_intelligence_total_job_limit: int = 2
+    review_intelligence_queue_poll_seconds: float = 1.0
+    review_intelligence_average_job_minutes: int = 20
+    # ---- 评论分析 RAG 知识库（pgvector 向量检索）----
+    # 独立库 URL：留空则回退主库 database_url。生产可指向带 pgvector 的库。
+    review_rag_database_url: str = ""
+    review_rag_embedding_enabled: bool = True
+    # 向量库优先当评论缓存：库里已有该 ASIN 的评论时，直接用它并跳过 MCP 抓取。
+    # 关闭方式：REVIEW_RAG_PREFER_VECTOR_STORE=false
+    review_rag_prefer_vector_store: bool = True
+    # 向量库缓存下限：没有历史抓取记录时，库里条数低于该值就不当作缓存命中（避免只存了几条就跳过 MCP 导致覆盖偏少）
+    review_rag_cache_min_rows: int = 20
+    review_rag_embedding_endpoint: str = "http://192.168.10.14:11434"
+    review_rag_embedding_model: str = "qwen3-embedding:latest"
+    # qwen3-embedding:latest 实际输出 4096 维；建表脚本据此动态替换 vector(n)
+    review_rag_embedding_dim: int = 4096
+    review_rag_embedding_timeout_seconds: int = 60
+
+    review_intelligence_hermes_rescue_enabled: bool = True
+    # Normal Skill stages use deterministic checks without spending Hermes tokens.
+    # Enable only for diagnostics; production defaults to exception-triggered rescue.
+    review_intelligence_hermes_stage_supervision_enabled: bool = False
+    review_intelligence_hermes_rescue_max_attempts: int = 2
+    review_intelligence_hermes_partial_threshold: float = 0.3
+    review_intelligence_dispatch_stale_seconds: int = 600
+    review_intelligence_worker_stale_seconds: int = 3600
+    review_intelligence_alex_auto_enabled: bool = True
+    review_intelligence_alex_resume_on_startup: bool = False
+    review_intelligence_alex_skill_root: str = "skills/amazon-alexa-qa"
+    # Skill 管理相关
+    skill_catalog_root: str = ""
+    skill_management_root: str = "./data/skill-management"
+    skill_manager_base_url: str = "http://hermes-skill-manager:8787"
+    skill_manager_internal_token: str = ""
+    skill_manager_timeout_seconds: int = 120
+    skill_git_sync_enabled: bool = False
+    skill_git_github_token: str = ""
+    skill_git_repository: str = "amazonAgent/leping"
+    skill_git_base_branch: str = "main"
+    sellersprite_mcp_url: str = ""
+    xydc_mcp_url: str = ""
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.deepseek.com/v1/chat/completions"
+    deepseek_model_id: str = "deepseek-v4-pro"
+    deepseek_flash_model_id: str = "deepseek-flash"
+    ephone_api_key: str = ""
+    ephone_base_url: str = "https://api.ephone.ai/v1/chat/completions"
+    ephone_model_id: str = "gpt-5.6-sol"
+    ephone_extraction_reasoning_effort: str = "none"
+    ephone_reasoning_effort: str = "medium"
+    deepseek_pro_reasoning_effort: str = ""
+
+    image_upload_base_url: str = "http://192.168.10.12:8899"
     image_upload_timeout_seconds: int = 120
     image_direct_upload_enabled: bool = True
     image_direct_upload_ttl_seconds: int = 600

@@ -1,0 +1,12 @@
+{
+  "internal_model": {
+    "base_url": "http://YOUR_OLLAMA_HOST:11434/",
+    "protocol": "ollama_chat",
+    "endpoint_path": "/api/chat",
+    "model_id": "YOUR_MODEL_ID",
+    "model_version": "YOUR_MODEL_VERSION",
+    "enabled": false,
+    "default_timeout_seconds": 300,
+    "safe_concurrency": 2
+  }
+}

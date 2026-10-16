@@ -5,7 +5,7 @@ import { fetchMe, type CurrentUser } from '../api/auth'
 const user = ref<CurrentUser | null>(null)
 const cards = [
   { key: 'market_competitor', title: '市场调研与竞对分析', accent: 'Research', description: '运营市场调研、选品市场分析与竞品证据归档。', to: '/workspace/market-research', developed: true },
-  { key: 'review_demand', title: '评论与需求', accent: 'Demand', description: '评论聚合、消费者需求与痛点洞察工作区。', developed: false },
+  { key: 'review_demand', title: '评论与需求', accent: 'Demand', description: '评论聚合、消费者需求与痛点洞察工作区。', to: '/workspace/review-insights', developed: true },
   { key: 'offsite_product', title: '站外与产品改进', accent: 'Product', description: '站外趋势、产品机会与迭代建议。', developed: false },
   { key: 'listing_draft', title: 'Listing 粗稿', accent: 'Draft', description: '从基础资料、评论、关键词和市场证据生成 Listing 草稿。', to: '/listing', developed: true },
   { key: 'keyword_promotion', title: '关键词库与推广计划', accent: 'Keywords', description: '关键词资产、分层策略与推广计划。', developed: false },
