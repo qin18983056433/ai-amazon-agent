@@ -1,0 +1,27 @@
+# 评论分析 RAG 向量知识库（空库版）
+#
+# 启动：docker compose -f docker-compose/rag-kb/docker-compose.yaml up -d
+# 端口：宿主机 5433 -> 容器 5432
+# 卷  ：agent-rag-pg-data（沿用原约定，可直接接管已存在的容器和数据）
+# 库名：amazon_agent_rag（可用环境变量 POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB 覆盖）
+#
+# 说明：这里只做"把库跑起来"。表结构由后端启动时自动执行
+#       apps/api/sql/2026-09-add-review-rag.sql 创建，不需要手动建表。
+#       评论数据会在跑评论分析任务时自动沉淀进来。
+
+services:
+  rag-kb:
+    image: pgvector/pgvector:pg16
+    container_name: agent-rag-pgvector
+    restart: unless-stopped
+    ports:
+      - '5433:5432'
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent_dev_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-amazon_agent_rag}
+    volumes:
+      - agent-rag-pg-data:/var/lib/postgresql/data
+
+volumes:
+  agent-rag-pg-data: {}
