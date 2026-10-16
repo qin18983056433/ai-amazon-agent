@@ -13,7 +13,7 @@ const options = reactive<ReviewJobOptions>({
   competitor_children: false, fetch_sales_trend: false, sales_trend_months: 12, keyword_enrichment_limit: 20,
   max_batch_tokens: 50000, max_reviews_per_batch: 50, concurrency: 4, timeout_seconds: 300, max_attempts: 2,
   mcp_requests_per_minute: 40,
-  cache_mode: 'prefer', cache_ttl_hours: 720, checkpoint_pages: 5, dynamic_scheduling: true, execution_owner: 'hermes', hermes_rescue: true,
+  cache_mode: 'prefer', cache_ttl_hours: 720, checkpoint_pages: 5, dynamic_scheduling: true, execution_owner: 'local_skill_worker', hermes_rescue: true,
   market_job_id: '', market_segment: '', market_top_n: 20, market_analysis_mode: 'manual'
 })
 const competitorText = ref('')
@@ -52,7 +52,7 @@ const ignoredAsins = ref<string[]>([])
 const busy = ref(false)
 const resuming = ref(false)
 const resumeModelChoice = ref<ReviewJobOptions['model_choice']>('local_qwen')
-const resumeExecutionOwner = ref<ReviewJobOptions['execution_owner']>('hermes')
+const resumeExecutionOwner = ref<ReviewJobOptions['execution_owner']>('local_skill_worker')
 const enrichmentDrawer = ref(false)
 const resumeDefaultsJobId = ref('')
 const advanced = ref(false)

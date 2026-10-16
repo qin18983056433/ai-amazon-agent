@@ -82,6 +82,10 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-amazon_agent}
       REVIEW_RAG_DATABASE_URL: ${REVIEW_RAG_DATABASE_URL:-postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD}@rag-kb:5432/${REVIEW_RAG_POSTGRES_DB:-amazon_agent_rag}}
+      REVIEW_INTELLIGENCE_SKILL_ROOT: /app/skills/review-intelligence
+      REVIEW_INTELLIGENCE_ALEX_SKILL_ROOT: /app/skills/amazon-alexa-qa
+      REVIEW_INTELLIGENCE_NODE: /usr/bin/node
+      REVIEW_INTELLIGENCE_NODE_MODULES: ${REVIEW_INTELLIGENCE_NODE_MODULES:-}
       CORS_ORIGINS: https://agent.csleping.com,http://127.0.0.1:18080
       REPORTS_SERVICE_BASE_URL: ${REPORTS_SERVICE_BASE_URL:-http://host.docker.internal:8001}
       MARKET_RESEARCH_ARTIFACT_DIR: /app/data/market-research

@@ -8,6 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid 10001 --create-home app
 
@@ -18,6 +22,8 @@ COPY --chown=10001:10001 apps/api/app ./app
 COPY --chown=10001:10001 apps/api/sql ./sql
 COPY --chown=10001:10001 workflows /workflows
 COPY --chown=10001:10001 hermes-skills /app/hermes-skills
+COPY --chown=10001:10001 skills/review-intelligence /app/skills/review-intelligence
+COPY --chown=10001:10001 skills/amazon-alexa-qa /app/skills/amazon-alexa-qa
 
 RUN mkdir -p /app/data/market-research/uploads \
     && chown -R 10001:10001 /app
