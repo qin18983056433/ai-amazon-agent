@@ -135,8 +135,13 @@ def _skill_root(skill_name: str, root: Path | None = None) -> Path:
         custom = Path(custom_path).expanduser()
         if not custom.is_absolute():
             catalog_root = _catalog_root(root)
-            candidates = [catalog_root / custom]
-            if custom.parts and custom.parts[0].lower() == 'skills':
+            # Catalog paths are repository-relative (for example
+            # ``hermes-skills/foo`` and ``skills/bar``), while production
+            # config points SKILL_CATALOG_ROOT at ``/app/hermes-skills``.
+            # Resolve from both the configured catalog root and its app root;
+            # otherwise the former becomes ``/app/hermes-skills/hermes-skills``.
+            candidates = [catalog_root / custom, catalog_root.parent / custom]
+            if custom.parts and custom.parts[0].lower() in {'skills', 'hermes-skills'}:
                 candidates.append(catalog_root / Path(*custom.parts[1:]))
             custom = next((candidate for candidate in candidates if candidate.is_dir()), candidates[0])
         candidate = custom.resolve()
