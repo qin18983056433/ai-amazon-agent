@@ -35,6 +35,24 @@ async def lifespan(_: FastAPI):
         except Exception as e:
             print(f"⚠️ 自动恢复采集任务失败: {e}")
     asyncio.create_task(_resume_alex_tasks())
+
+    async def _review_cos_maintenance():
+        settings = get_settings()
+        await asyncio.sleep(30)
+        while True:
+            try:
+                from app.services.review_intelligence_jobs import (
+                    cleanup_expired_review_artifacts,
+                    retry_pending_cos_deletes,
+                )
+                cleared = await asyncio.to_thread(retry_pending_cos_deletes)
+                expired = await asyncio.to_thread(cleanup_expired_review_artifacts)
+                if cleared or expired.get("expired"):
+                    print(f"COS maintenance: retried={cleared} expired={expired.get('expired')}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"COS maintenance failed: {exc}")
+            await asyncio.sleep(max(3600, int(settings.review_cos_cleanup_interval_seconds)))
+    asyncio.create_task(_review_cos_maintenance())
     yield
 
 

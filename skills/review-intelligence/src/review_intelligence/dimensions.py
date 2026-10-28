@@ -7,6 +7,7 @@ DIMENSIONS: dict[str, tuple[str, str, str]] = {
     "S01": ("scenario", "使用对象", "Usage object"),
     "S02": ("scenario", "使用地点", "Usage location"),
     "S03": ("scenario", "使用任务", "Usage task"),
+    "S04": ("scenario", "使用时刻", "Usage occasion"),
     "N01": ("pain_point", "质量失效", "Quality failure"),
     "N02": ("pain_point", "安装或操作困难", "Installation or operation difficulty"),
     "N03": ("pain_point", "规格或适配不符", "Specification or fit mismatch"),

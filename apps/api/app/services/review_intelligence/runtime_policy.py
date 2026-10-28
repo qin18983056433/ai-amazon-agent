@@ -14,7 +14,7 @@ def queue_lane(options: RuntimeOptions) -> str:
     """Map one model account to its scheduler capacity lane."""
     if options.model_choice.startswith("deepseek_"):
         return "deepseek"
-    return "cloud" if options.model_choice == "gpt_5_6_sol" else "local"
+    return "cloud" if options.model_choice in {"gpt_5_6_sol", "gpt_6_1_sol"} else "local"
 
 
 def runtime_scheduling(options: RuntimeOptions) -> tuple[int, int]:
@@ -25,7 +25,7 @@ def runtime_scheduling(options: RuntimeOptions) -> tuple[int, int]:
         return min(options.max_reviews_per_batch, 50), min(options.concurrency, 4)
     if options.model_choice == "deepseek_v4_pro":
         return min(options.max_reviews_per_batch, 40), min(options.concurrency, 4)
-    if options.model_choice == "gpt_5_6_sol":
+    if options.model_choice in {"gpt_5_6_sol", "gpt_6_1_sol"}:
         return min(options.max_reviews_per_batch, 20), min(options.concurrency, 4)
     # The local 27B model is memory-bound. Two streams retain useful
     # throughput without multiplying long-context KV-cache pressure.

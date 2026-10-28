@@ -21,8 +21,8 @@ from app.db.rag_session import engine as rag_engine
 logger = logging.getLogger(__name__)
 
 _SQL_FILE = Path(__file__).resolve().parents[3] / "sql" / "2026-09-add-review-rag.sql"
-# SQL 脚本中的维度占位，建表时替换为 config.review_rag_embedding_dim
-_DIM_PLACEHOLDER = "vector(1024)"
+# SQL 脚本中的维度占位，建表时替换为 config.review_rag_storage_dim
+_DIM_PLACEHOLDER = "halfvec(4000)"
 
 
 def ensure_review_rag_schema(engine: Engine | None = None) -> bool:
@@ -32,10 +32,10 @@ def ensure_review_rag_schema(engine: Engine | None = None) -> bool:
         logger.error("找不到 RAG 建表脚本: %s", _SQL_FILE)
         return False
     try:
-        dim = get_settings().review_rag_embedding_dim
+        dim = get_settings().review_rag_storage_dim
         sql = _SQL_FILE.read_text(encoding="utf-8")
-        # 用实际 embedding 维度替换占位，保证与模型输出维度一致
-        sql = sql.replace(_DIM_PLACEHOLDER, f"vector({dim})")
+        # 用实际存储维度替换占位；模型输出维度可大于存储维度
+        sql = sql.replace(_DIM_PLACEHOLDER, f"halfvec({dim})")
         with engine.begin() as conn:
             conn.execute(text(sql))
         logger.info("RAG 知识库表结构已就绪（vector 维度 %d）", dim)

@@ -31,6 +31,11 @@ def is_embedding_enabled() -> bool:
     return _settings().review_rag_embedding_enabled
 
 
+def storage_dim() -> int:
+    settings = _settings()
+    return max(1, int(getattr(settings, "review_rag_storage_dim", settings.review_rag_embedding_dim)))
+
+
 def embed_texts(texts: list[str]) -> list[list[float]]:
     """对一批文本生成向量。返回与输入顺序一致的向量列表。"""
     if not texts:
@@ -62,7 +67,16 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
         raise EmbeddingUnavailable(
             f"embedding 返回数量不符: 期望 {len(texts)}, 实际 {len(embeddings) if isinstance(embeddings, list) else 'none'}"
         )
-    return [list(map(float, vec)) for vec in embeddings]
+    dim = storage_dim()
+    result: list[list[float]] = []
+    for vec in embeddings:
+        values = list(map(float, vec))
+        if len(values) < dim:
+            raise EmbeddingUnavailable(
+                f"embedding 维度不足: 需要 {dim}, 实际 {len(values)}"
+            )
+        result.append(values[:dim])
+    return result
 
 
 def embed_one(text: str) -> list[float]:

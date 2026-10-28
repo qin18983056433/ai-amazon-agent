@@ -89,6 +89,7 @@ class StatusResponse(BaseModel):
     embedding_endpoint: str
     embedding_model: str
     embedding_dim: int
+    embedding_storage_dim: int
     pgvector_available: bool
     review_count: int
     # 去重后的真实评论数（视图 review_documents_dedup）：同一评论挂多个 ASIN 时只算一次
@@ -226,6 +227,7 @@ def status(
         embedding_endpoint=settings.review_rag_embedding_endpoint,
         embedding_model=settings.review_rag_embedding_model,
         embedding_dim=settings.review_rag_embedding_dim,
+        embedding_storage_dim=settings.review_rag_storage_dim,
         pgvector_available=_pgvector_available(db),
         review_count=int(review_count),
         unique_review_count=int(unique_review_count),

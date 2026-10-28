@@ -20,6 +20,7 @@ class User(Base):
     module_permissions_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     gpt_image_2_monthly_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     report_person_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    wecom_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

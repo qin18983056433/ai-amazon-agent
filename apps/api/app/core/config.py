@@ -41,6 +41,13 @@ class Settings(BaseSettings):
     market_research_cos_request_timeout_seconds: int = 180
     market_research_cos_trust_env_proxy: bool = False
 
+    # ---- 评论分析 COS 归档 ----
+    review_cos_enabled: bool = True
+    review_cos_prefix: str = "review-intelligence"
+    review_cos_include_structured_json: bool = False
+    review_cos_retention_days: int = 365
+    review_cos_cleanup_interval_seconds: int = 86400
+
     hermes_agent_base_url: str = "http://192.168.10.19:8642/v1"
     hermes_agent_api_key: str = ""
     hermes_agent_model: str = "hermes-agent"
@@ -69,7 +76,13 @@ class Settings(BaseSettings):
     review_intelligence_model_endpoint: str = "http://192.168.10.14:11434/api/chat"
     review_intelligence_model_id: str = "qwen3.8:27b"
     review_intelligence_model_version: str = "local"
-    review_intelligence_prompt_version: str = "extract-v6"
+    review_intelligence_prompt_version: str = "extract-v20"
+    # 画像的「使用地点/使用时刻」组名合并阈值（向量相似度；越大越保守）
+    review_intelligence_profile_merge_threshold: float = 0.75
+    # 使用地点单独用更高阈值（0.75 会把「花园」并进「户外」）
+    review_intelligence_location_merge_threshold: float = 0.75
+    # 购买动机单独用更低阈值（正反说法更远，实测 0.73）
+    review_intelligence_motive_merge_threshold: float = 0.73
     review_intelligence_enable_model: bool = True
     review_intelligence_executor: str = "local_skill_worker"
     review_intelligence_codex_command: str = "codex.cmd"
@@ -97,6 +110,8 @@ class Settings(BaseSettings):
     review_rag_embedding_model: str = "qwen3-embedding:latest"
     # qwen3-embedding:latest 实际输出 4096 维；建表脚本据此动态替换 vector(n)
     review_rag_embedding_dim: int = 4096
+    # 存库/索引维度：4096 超出 pgvector halfvec HNSW 的 4000 上限
+    review_rag_storage_dim: int = 4000
     review_rag_embedding_timeout_seconds: int = 60
 
     review_intelligence_hermes_rescue_enabled: bool = True
@@ -107,6 +122,14 @@ class Settings(BaseSettings):
     review_intelligence_hermes_partial_threshold: float = 0.3
     review_intelligence_dispatch_stale_seconds: int = 600
     review_intelligence_worker_stale_seconds: int = 3600
+    # 企业微信自建应用通知（评论分析状态与结果摘要）
+    wecom_notify_enabled: bool = False
+    wecom_corp_id: str = ""
+    wecom_agent_id: str = ""
+    wecom_corp_secret: str = ""
+    wecom_notify_statuses: str = "completed,failed"
+    wecom_web_base_url: str = ""
+    wecom_timeout_seconds: int = 8
     review_intelligence_alex_auto_enabled: bool = True
     review_intelligence_alex_resume_on_startup: bool = False
     review_intelligence_alex_skill_root: str = "skills/amazon-alexa-qa"
@@ -128,7 +151,7 @@ class Settings(BaseSettings):
     deepseek_flash_model_id: str = "deepseek-flash"
     ephone_api_key: str = ""
     ephone_base_url: str = "https://api.ephone.ai/v1/chat/completions"
-    ephone_model_id: str = "gpt-5.6-sol"
+    ephone_model_id: str = "gpt-6.1-sol"
     ephone_extraction_reasoning_effort: str = "none"
     ephone_reasoning_effort: str = "medium"
     deepseek_pro_reasoning_effort: str = ""

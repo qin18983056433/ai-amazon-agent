@@ -62,6 +62,8 @@ def ensure_user_columns() -> None:
             conn.execute(text("ALTER TABLE users ADD COLUMN gpt_image_2_monthly_limit INTEGER"))
         if "report_person_name" not in columns:
             conn.execute(text("ALTER TABLE users ADD COLUMN report_person_name VARCHAR(128)"))
+        if "wecom_user_id" not in columns:
+            conn.execute(text("ALTER TABLE users ADD COLUMN wecom_user_id VARCHAR(128)"))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email_unique ON users (email) WHERE email IS NOT NULL"))
         report_people = {
             'wyx': '王玉轩',

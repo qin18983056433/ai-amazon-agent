@@ -89,7 +89,7 @@ def main() -> int:
     local.add_argument("--endpoint", required=True)
     local.add_argument("--model-id", required=True)
     local.add_argument("--model-version", required=True)
-    local.add_argument("--prompt-version", default="extract-v6")
+    local.add_argument("--prompt-version", default="extract-v8")
     local.add_argument("--concurrency", type=int, default=1)
     local.add_argument("--timeout-seconds", type=float, default=120.0)
     local.add_argument("--max-attempts", type=int, default=2)

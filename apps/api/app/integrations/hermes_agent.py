@@ -277,7 +277,7 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     return {}
 
 
-def call_hermes_agent_json(message: str) -> dict[str, Any]:
+def call_hermes_agent_json(message: str, timeout_seconds: int | None = None) -> dict[str, Any]:
     data = _call_chat_completion(
         [
             {'role': 'system', 'content': '你是乐萍电商内部结构化任务执行器。严格执行请求，只返回一个完整JSON对象，不要代码围栏、思考过程或额外文字。'},
@@ -286,6 +286,7 @@ def call_hermes_agent_json(message: str) -> dict[str, Any]:
         extra={'temperature': 0, 'response_format': {'type': 'json_object'}},
         retries=0,
         refused_retries=2,
+        timeout_seconds=timeout_seconds,
     )
     raw = _extract_message_content(data)
     parsed = _parse_json_object(raw)

@@ -94,6 +94,15 @@ onMounted(() => {
           </div>
           <strong>进入工作区 →</strong>
         </RouterLink>
+        <RouterLink class="module-choice history" to="/workspace/review-insights/history">
+          <span class="choice-index">02</span>
+          <div>
+            <p>History</p>
+            <h2>历史分析记录</h2>
+            <span>查看以往的评论分析任务，随时调取报告与证据，也可以删除不再需要的记录。</span>
+          </div>
+          <strong>查看记录 →</strong>
+        </RouterLink>
       </section>
 
       <aside class="scope-note">
@@ -145,6 +154,7 @@ onMounted(() => {
 .module-choice div > span { color: #94a3b8; line-height: 1.7; }
 .module-choice > strong { align-self: end; color: #a5f3fc; }
 .operations { background: linear-gradient(180deg,rgba(6,95,70,.62),rgba(15,23,42,.67)); }
+.history { background: linear-gradient(180deg,rgba(30,64,175,.5),rgba(15,23,42,.67)); }
 .scope-note { margin-top: 18px; border: 1px solid rgba(148,163,184,.14); border-radius: 18px; padding: 16px 18px; color: #cbd5e1; background: rgba(2,6,23,.28); }
 .scope-note p { margin: 6px 0 0; color: #94a3b8; line-height: 1.7; }
 @media (max-width:900px){.agent-map-grid{grid-template-columns:1fr}.agent-map-heading{align-items:flex-start;flex-direction:column}.agent-map-card footer{align-items:flex-start;flex-direction:column}}

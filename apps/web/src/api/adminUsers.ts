@@ -9,6 +9,7 @@ export interface AdminUserItem {
   module_permissions: Record<string, boolean>
   gpt_image_2_monthly_limit: number | null
   report_person_name: string | null
+  wecom_user_id: string | null
   created_at: string
 }
 
@@ -21,6 +22,18 @@ export interface AdminUserPayload {
   module_permissions: Record<string, boolean>
   gpt_image_2_monthly_limit: number | null
   report_person_name?: string | null
+  wecom_user_id?: string | null
+}
+
+export interface WecomSyncResult {
+  member_count: number
+  matched: number
+  updated: number
+  ambiguous: number
+  unmatched: number
+  skipped_existing: number
+  ambiguous_users: Array<{ username: string; report_person_name: string | null; candidates: string[] }>
+  unmatched_users: Array<{ username: string; report_person_name: string | null }>
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -67,5 +80,11 @@ export async function updateAdminUser(userId: number, payload: AdminUserPayload)
 export async function deleteAdminUser(userId: number): Promise<{ ok: true }> {
   return requestJson<{ ok: true }>(`/api/v1/admin/users/${userId}`, {
     method: 'DELETE',
+  })
+}
+
+export async function syncAdminUserWecomIds(): Promise<WecomSyncResult> {
+  return requestJson<WecomSyncResult>('/api/v1/admin/users/sync-wecom', {
+    method: 'POST',
   })
 }

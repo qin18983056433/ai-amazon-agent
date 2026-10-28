@@ -34,14 +34,20 @@ ALTER TABLE review_chunks
 -- view; source rows remain available for ASIN-level analysis.
 DROP VIEW IF EXISTS review_documents_dedup;
 CREATE VIEW review_documents_dedup AS
-SELECT DISTINCT ON (COALESCE(parent_asin, asin), content_hash)
+SELECT DISTINCT ON (
+           COALESCE(parent_asin, asin),
+           content_hash,
+           COALESCE(raw_payload->>'author', '')
+       )
        id, source_review_id, source_name, parent_asin, asin,
        review_title, review_body, review_rating, review_date,
        verified_purchase, raw_payload, content_hash,
        first_seen_at, last_seen_at, source_version,
        is_deleted_source, workspace_id, market
 FROM review_documents
-ORDER BY COALESCE(parent_asin, asin), content_hash, last_seen_at DESC, id DESC;
+ORDER BY COALESCE(parent_asin, asin), content_hash,
+         COALESCE(raw_payload->>'author', ''),
+         last_seen_at DESC, id DESC;
 
 CREATE INDEX IF NOT EXISTS idx_review_documents_market
     ON review_documents (market);

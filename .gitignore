@@ -32,3 +32,9 @@ deploy/linux/*.tar.gz
 # OS
 Thumbs.db
 .DS_Store
+
+# Runtime artifacts
+*.log
+*.tmp
+*.inspect.ndjson
+.pytest_cache/
