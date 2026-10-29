@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { abandonReviewJob, cancelReviewJob, createReviewJob, createReviewJobs, downloadReviewFile, getCompletedMarketResearchJobs, getMarketResearchSegments, getMarketSegmentAsins, getReviewJob, pauseReviewJob, retryReviewJob, type MarketResearchJobSummary, type ReviewJobOptions, type ReviewJobStatus, type ReviewModelChoice } from '../api/reviewIntelligenceJobs'
+import { abandonReviewJob, cancelReviewJob, createReviewJob, createReviewJobs, downloadReviewFile, getCompletedMarketResearchJobs, getMarketResearchSegments, getMarketSegmentAsins, getReviewJob, listReviewJobs, pauseReviewJob, retryReviewJob, type MarketResearchJobSummary, type ReviewJobOptions, type ReviewJobStatus, type ReviewModelChoice } from '../api/reviewIntelligenceJobs'
 import AiAssistantOrb from '../components/AiAssistantOrb.vue'
 import { generateAlexQuestions, getAlexQuestions, type AlexQuestionItem } from '../api/reviewIntelligenceJobs'
 import { fetchMe } from '../api/auth'
@@ -417,6 +417,31 @@ async function openBatchJob(item: { model: ReviewModelChoice; job: ReviewJobStat
     error.value = e instanceof Error ? e.message : '打开模型任务失败'
   }
 }
+
+async function restoreBatchGroup() {
+  const batch = String((job.value?.metrics as Record<string, unknown> | undefined)?.batch_id || '')
+  if (!batch) return
+  batchId.value = batch
+  if (batchJobs.value.length > 1) return
+  try {
+    const items = await listReviewJobs(200)
+    const siblings = items.filter(item => item.batch_id === batch)
+    if (siblings.length < 2) return
+    const entries = await Promise.all(siblings.map(async item => ({
+      model: (item.model_choice || 'local_qwen') as ReviewModelChoice,
+      job: await getReviewJob(item.job_id),
+    })))
+    batchJobs.value = entries
+  } catch {
+    batchJobs.value = []
+  }
+}
+function onBatchSwitch(event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  const entry = batchJobs.value.find(item => item.job.job_id === value)
+  if (entry) void openBatchJob(entry)
+}
+
 function startPolling() {
   if (pollTimer) window.clearInterval(pollTimer)
   pollTimer = window.setInterval(refresh, 1500)
@@ -566,17 +591,43 @@ onMounted(async () => {
   // 支持用网址直接打开某个任务：/workspace/review-insights/operations?job=<任务编号>
   // 页面原来只认 localStorage 里那一个 id，新跑完的任务得靠改浏览器存储才能显示。
   const queryJobId = String(route.query.job || route.query.review_job_id || '').trim()
-  const savedJobId = queryJobId || localStorage.getItem(JOB_STORAGE_KEY)
-  if (!savedJobId) return
+  if (queryJobId) {
+    // 历史记录的"查看"：允许跨用户打开
+    try {
+      job.value = await getReviewJob(queryJobId)
+      syncResumeDefaults(job.value)
+      await restoreBatchGroup()
+      busy.value = !['completed', 'failed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)
+      if (!['completed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)) startPolling()
+      const mine = await listReviewJobs(200, true).catch(() => [])
+      if (mine.some(item => item.job_id === queryJobId)) localStorage.setItem(JOB_STORAGE_KEY, queryJobId)
+      else localStorage.removeItem(JOB_STORAGE_KEY)
+    } catch {
+      job.value = null
+      error.value = `找不到任务 ${queryJobId}，可能已被删除`
+    }
+    return
+  }
+  // 普通打开：只展示当前用户自己的任务
+  let mineJobs: Awaited<ReturnType<typeof listReviewJobs>> = []
+  try { mineJobs = await listReviewJobs(200, true) } catch { mineJobs = [] }
+  // 只取最近一次跑完（completed / completed_partial）的任务，没有就留空
+  const candidate = mineJobs.find(item => ['completed', 'completed_partial'].includes(String(item.status)))
+  if (!candidate) {
+    job.value = null
+    localStorage.removeItem(JOB_STORAGE_KEY)
+    return
+  }
   try {
-    job.value = await getReviewJob(savedJobId)
-    if (queryJobId) localStorage.setItem(JOB_STORAGE_KEY, queryJobId)
+    job.value = await getReviewJob(candidate.job_id)
+    localStorage.setItem(JOB_STORAGE_KEY, candidate.job_id)
     syncResumeDefaults(job.value)
+    await restoreBatchGroup()
     busy.value = !['completed', 'failed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)
     if (!['completed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)) startPolling()
   } catch {
-    if (queryJobId) error.value = `打不开任务 ${queryJobId}（编号不存在或产物已清理）`
-    else localStorage.removeItem(JOB_STORAGE_KEY)
+    job.value = null
+    localStorage.removeItem(JOB_STORAGE_KEY)
   }
 })
 onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
@@ -732,21 +783,9 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       <small v-if="!busy && needsFiles && files.length === 0" class="start-hint">不传文件也能开始：评论会按 ASIN 从 RAG 库/MCP 自动取；上传文件则优先用文件、缺的走 MCP 补抓。</small>
     </section>
 
-    <section v-if="batchJobs.length > 1" class="panel batch-panel">
-      <div class="section-title">
-        <div><span>02</span><h2>本次多模型任务</h2></div>
-        <small>同一批输入 · {{ batchId ? `批次 ${batchId.slice(0, 8)}` : '并行对比' }}</small>
-      </div>
-      <div class="batch-model-grid">
-        <article v-for="item in batchJobs" :key="item.job.job_id" class="batch-model-card" :class="{ active: job?.job_id === item.job.job_id }">
-          <div><b>{{ modelLabel(item.model) }}</b><small>{{ jobStatusLabel(item.job.status) }} · {{ item.job.job_id.slice(0, 8) }}</small></div>
-          <button type="button" @click="openBatchJob(item)">{{ job?.job_id === item.job.job_id ? '当前任务' : '查看' }}</button>
-        </article>
-      </div>
-    </section>
 
     <section v-if="job" class="panel progress-panel">
-      <div class="section-title"><div><span>02</span><h2>Skill 执行进度</h2></div><div class="progress-actions"><button v-if="job.status === 'running'" type="button" @click="pauseRunning">暂停任务</button><button v-if="!['completed', 'cancelled', 'abandoned'].includes(job.status)" class="danger-button" type="button" @click="abandonCurrent">放弃任务</button><button type="button" @click="refresh">刷新状态</button><b>{{ job.progress }}%</b></div></div>
+      <div class="section-title"><div><span>02</span><h2>Skill 执行进度</h2></div><div class="progress-actions"><select v-if="batchJobs.length > 1" class="batch-switch" :value="job?.job_id" @change="onBatchSwitch" title="切换模型任务"><option v-for="item in batchJobs" :key="item.job.job_id" :value="item.job.job_id">{{ modelLabel(item.model) }} · {{ jobStatusLabel(item.job.status) }} · {{ item.job.progress }}%</option></select><button v-if="job.status === 'running'" type="button" @click="pauseRunning">暂停任务</button><button v-if="!['completed', 'cancelled', 'abandoned'].includes(job.status)" class="danger-button" type="button" @click="abandonCurrent">放弃任务</button><button type="button" @click="refresh">刷新状态</button><b>{{ job.progress }}%</b></div></div>
       <div class="progress-track"><i :style="{ width: `${job.progress}%` }"></i></div>
       <p>{{ job.message }}</p>
       <div v-if="job.status === 'queued' && job.stage === 'queued'" class="queue-state">
@@ -842,7 +881,7 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
 .auto-variant-note{grid-column:1/-1;display:flex;flex-direction:column;justify-content:center;gap:5px;padding:14px 16px;border:1px solid rgba(52,211,153,.25);border-radius:12px;background:rgba(6,95,70,.14)}.auto-variant-note b{color:#a7f3d0;font-size:13px}.auto-variant-note small{color:#94a3b8;line-height:1.45}
 .advanced-grid label small{display:block;margin-top:6px;color:#94a3b8;font-size:11px;line-height:1.5}.model-load-advice{grid-column:1/-1;margin:0;padding:11px 13px;border:1px solid rgba(96,165,250,.25);border-radius:10px;background:rgba(30,58,138,.14);color:#bfdbfe;font-size:12px;line-height:1.6}.model-load-advice b{margin-right:8px;color:#f8fafc}
 .chart{border-color:rgba(148,163,184,.16);background:rgba(2,6,23,.24)}.difference{border-color:rgba(148,163,184,.13)}.difference b{color:#6ee7b7}.difference b.negative{color:#fca5a5}.downloads button{border:1px solid rgba(96,165,250,.35);background:rgba(30,58,138,.3);color:#dbeafe}
-.progress-actions{display:flex;align-items:center;gap:12px}.progress-actions button{border:1px solid rgba(148,163,184,.3);background:rgba(15,23,42,.55);color:#cbd5e1;border-radius:8px;padding:7px 11px;cursor:pointer}
+.batch-switch{width:auto;max-width:280px;}.progress-actions{display:flex;align-items:center;gap:12px}.progress-actions button{border:1px solid rgba(148,163,184,.3);background:rgba(15,23,42,.55);color:#cbd5e1;border-radius:8px;padding:7px 11px;cursor:pointer}
 .progress-actions .danger-button{border-color:rgba(248,113,113,.5);color:#fecaca;background:rgba(127,29,29,.22)}.abandoned-note{margin-top:12px;padding:12px;border:1px solid rgba(248,113,113,.35);border-radius:10px;background:rgba(127,29,29,.18);color:#fecaca}
 .funnel{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0;color:#cbd5e1;font-size:13px}.funnel span{padding:7px 10px;border:1px solid rgba(96,165,250,.2);border-radius:8px;background:rgba(30,58,138,.12)}.funnel b{color:#f8fafc}.funnel i{color:#64748b;font-style:normal}.cache-note{color:#6ee7b7!important}
 .hermes-stage-list{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;padding:12px;border:1px solid rgba(139,92,246,.3);border-radius:10px;background:rgba(76,29,149,.12)}.hermes-stage-list>b{width:100%;color:#ddd6fe}.hermes-stage-list>span{padding:6px 9px;border-radius:7px;background:rgba(30,41,59,.7);color:#c4b5fd;font-size:12px}.hermes-stage-list small{color:#94a3b8}

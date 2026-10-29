@@ -424,12 +424,15 @@ export interface ReviewJobHistoryItem {
   effective_reviews?: number
   model_choice?: string
   downloads?: Record<string, string>
+  batch_id?: string
+  owner_name?: string
+  owner_id?: number | null
   can_delete?: boolean
 }
 
-export async function listReviewJobs(limit = 100): Promise<ReviewJobHistoryItem[]> {
+export async function listReviewJobs(limit = 100, mine = false): Promise<ReviewJobHistoryItem[]> {
   const result = await parse<{ jobs?: ReviewJobHistoryItem[] }>(
-    await fetch(`${ROOT}/jobs?limit=${encodeURIComponent(String(limit))}`, { cache: 'no-store', headers: authHeaders() }),
+    await fetch(`${ROOT}/jobs?limit=${encodeURIComponent(String(limit))}${mine ? '&mine=true' : ''}`, { cache: 'no-store', headers: authHeaders() }),
   )
   return result.jobs || []
 }

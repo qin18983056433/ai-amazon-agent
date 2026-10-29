@@ -182,6 +182,7 @@ onBeforeUnmount(() => {
             <thead>
               <tr>
                 <th>时间</th>
+                <th>用户</th>
                 <th>产品 ASIN</th>
                 <th>模式</th>
                 <th>状态</th>
@@ -195,6 +196,7 @@ onBeforeUnmount(() => {
                   <div>{{ formatTime(job.updated_at || job.created_at) }}</div>
                   <small>{{ job.job_id.slice(0, 8) }}</small>
                 </td>
+                <td>{{ job.owner_name || '-' }}</td>
                 <td><span class="asin-pill">{{ job.product_asin || '—' }}</span></td>
                 <td>{{ modeText(job.market_analysis_mode) }}</td>
                 <td><span class="status-chip" :class="job.status">{{ statusText[job.status] || job.status || '—' }}</span></td>

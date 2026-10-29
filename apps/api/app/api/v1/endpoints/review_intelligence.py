@@ -161,15 +161,18 @@ def _existing_job(job_id: str, current_user: User) -> dict:
     job = get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail='任务不存在')
-    owner_id = job.get('owner_id')
-    if owner_id is None or int(owner_id) != int(current_user.id):
-        raise HTTPException(status_code=404, detail='任务不存在')
     return job
 
 
 @router.get('/jobs')
-def list_review_jobs(limit: int = 100, current_user: User = Depends(get_current_user)) -> dict:
-    return {'jobs': list_jobs(owner_id=current_user.id, limit=limit)}
+def list_review_jobs(limit: int = 100, mine: bool = False, current_user: User = Depends(get_current_user)) -> dict:
+    jobs = list_jobs(owner_id=current_user.id if mine else None, limit=limit)
+    for job in jobs:
+        owner_id = job.get('owner_id')
+        job['can_delete'] = bool(job.get('can_delete')) and (
+            current_user.is_superuser or owner_id is None or int(owner_id) == int(current_user.id)
+        )
+    return {'jobs': jobs}
 
 
 @router.delete('/jobs/{job_id}')
@@ -178,10 +181,10 @@ def delete_review_job(job_id: str, current_user: User = Depends(get_current_user
     if job is None:
         raise HTTPException(status_code=404, detail='任务不存在')
     owner_id = job.get('owner_id')
-    if owner_id is not None and int(owner_id) != int(current_user.id):
-        raise HTTPException(status_code=404, detail='任务不存在')
+    if not current_user.is_superuser and owner_id is not None and int(owner_id) != int(current_user.id):
+        raise HTTPException(status_code=403, detail='只能删除自己的任务')
     try:
-        return delete_job(job_id, owner_id=current_user.id)
+        return delete_job(job_id)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

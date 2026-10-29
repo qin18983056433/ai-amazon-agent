@@ -1266,6 +1266,16 @@ def _run_cos_sync(job_id: str, directory: Path) -> None:
     _archive_job_to_cos(job_id, directory)
 
 
+def _archive_job_now(job_id: str, directory: Path) -> None:
+    """任务进程是短生命周期的，归档必须同步执行，避免守护线程随进程退出被丢弃。"""
+    if not review_cos_store.is_enabled():
+        return
+    try:
+        _archive_job_to_cos(job_id, directory)
+    except Exception as exc:  # noqa: BLE001 - 归档失败不影响任务结果
+        logger.warning("review cos archive failed job=%s error=%s", job_id, exc)
+
+
 def _schedule_cos_sync(job_id: str, directory: Path, delay: float = 4.0) -> None:
     """产物变化后合并触发一次 COS 同步（只上传变化的文件）。"""
     if not review_cos_store.is_enabled():
@@ -1728,12 +1738,28 @@ def get_job(job_id: str) -> dict[str, Any] | None:
 _HISTORY_ACTIVE_STATUSES = {"queued", "running", "dispatching_agent", "waiting_codex"}
 
 
+
+def _owner_name_map() -> dict[int, str]:
+    try:
+        from app.db.session import SessionLocal
+        from app.models.user import User
+
+        db = SessionLocal()
+        try:
+            return {int(user.id): str(user.username) for user in db.query(User).all()}
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 - 取不到用户名时回退
+        return {}
+
+
 def list_jobs(owner_id: int | None = None, limit: int = 100) -> list[dict[str, Any]]:
     """列出评论分析历史任务，按更新时间倒序。"""
     jobs_root = _root() / "jobs"
     if not jobs_root.is_dir():
         return []
     rows: list[dict[str, Any]] = []
+    owner_names = _owner_name_map()
     for directory in jobs_root.iterdir():
         if not directory.is_dir():
             continue
@@ -1775,6 +1801,9 @@ def list_jobs(owner_id: int | None = None, limit: int = 100) -> list[dict[str, A
             "effective_reviews": int(kpis.get("effective_reviews") or 0),
             "model_choice": str((status.get("metrics") or {}).get("model_choice") or options.get("model_choice") or ""),
             "downloads": {key: value for key, value in downloads.items() if isinstance(value, str) and value},
+            "batch_id": str((status.get("metrics") or {}).get("batch_id") or ""),
+            "owner_name": owner_names.get(int(job_owner), "") if job_owner is not None else "",
+            "owner_id": int(job_owner) if job_owner is not None else None,
             "can_delete": state not in _HISTORY_ACTIVE_STATUSES,
         })
     rows.sort(key=lambda row: str(row.get("updated_at") or row.get("created_at") or ""), reverse=True)
@@ -6793,6 +6822,7 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         current_scope["actual_asin_count"] = int(final_metrics.get("resolved_asins") or 0)
         final_message = f"部分成功：已分析 {execution_summary['completed_reviews']} / {total_reviews} 条，失败评论已跳过，可下载结果" if partial_success else "分析完成，可查看摘要并下载结果"
         _update(job_id, status="completed", stage="completed_partial" if partial_success else "completed", progress=100, processed=execution_summary["completed_reviews"], total=total_reviews, metrics=final_metrics, analysis_scope=current_scope, message=final_message, summary=summary, downloads=downloads)
+        _archive_job_now(job_id, directory)
     except JobPausedError:
         current = get_job(job_id) or {}
         metrics = dict(current.get("metrics", {}))
