@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import re
 from typing import Literal
@@ -53,7 +53,9 @@ class ReviewJobOptions(BaseModel):
     @field_validator('product_asin')
     @classmethod
     def validate_product_asin(cls, value: str) -> str:
-        token = value.strip().upper()
+        token = (value or '').strip().upper()
+        if not token:
+            return ''
         if len(token) != 10 or not token.isalnum():
             raise ValueError('产品ASIN必须是10位字母数字')
         return token

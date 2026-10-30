@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     email_code_cooldown_seconds: int = 60
     email_code_daily_limit: int = 10
 
+    # 评论分析任务邮件推送（复用上面的 SMTP；收件人取任务发起人的 user.email）
+    email_notify_enabled: bool = True
+    email_notify_statuses: str = "completed,completed_partial,failed"
+
     reports_service_base_url: str = "http://192.168.10.19:8001"
     reports_service_timeout_seconds: int = 60
 
@@ -76,11 +80,12 @@ class Settings(BaseSettings):
     review_intelligence_model_endpoint: str = "http://192.168.10.14:11434/api/chat"
     review_intelligence_model_id: str = "qwen3.8:27b"
     review_intelligence_model_version: str = "local"
-    review_intelligence_prompt_version: str = "extract-v20"
+    review_intelligence_prompt_version: str = "extract-v21"
     # 画像的「使用地点/使用时刻」组名合并阈值（向量相似度；越大越保守）
     review_intelligence_profile_merge_threshold: float = 0.75
+    review_intelligence_persona_merge_threshold: float = 0.82
     # 使用地点单独用更高阈值（0.75 会把「花园」并进「户外」）
-    review_intelligence_location_merge_threshold: float = 0.75
+    review_intelligence_location_merge_threshold: float = 0.80
     # 购买动机单独用更低阈值（正反说法更远，实测 0.73）
     review_intelligence_motive_merge_threshold: float = 0.73
     review_intelligence_enable_model: bool = True

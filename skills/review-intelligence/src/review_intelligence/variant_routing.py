@@ -876,9 +876,6 @@ def route_parent_csvs(
         headers = ["ASIN", "评论ID", "评论时间", "星级", "标题", "内容", "型号", "图片链接", "视频链接", "图片数量", "视频数量", "来源", "父体ASIN", "子体归属状态", "子体归属原因"]
         for child in children:
             routed_rows = child_rows.get(child, [])
-            output = output_dir / f"mcp-{child}.csv"
-            with output.open("w", newline="", encoding="utf-8-sig") as stream:
-                writer = csv.DictWriter(stream, fieldnames=headers, extrasaction="ignore"); writer.writeheader(); writer.writerows(routed_rows)
             representative = assigned_variants.get(child, Counter()).most_common(1)
             mcp_spec = parse_variant_spec(representative[0][0]) if representative else VariantSpec()
             merged_spec = _merge_specs(mcp_spec, specs[child])
@@ -938,13 +935,16 @@ def route_parent_csvs(
                 })
         kept_rows = parent_only.get(parent, [])
         if kept_rows:
-            output = output_dir / f"mcp-{parent}.csv"
-            with output.open("w", newline="", encoding="utf-8-sig") as stream:
-                writer = csv.DictWriter(stream, fieldnames=headers, extrasaction="ignore")
-                writer.writeheader()
-                writer.writerows(kept_rows)
-            child_rows[parent] = kept_rows
+            # 父体 ASIN 可能同时是别的父体的子体：这里只累积不写盘，
+            # 否则同一文件名会被后一次写入覆盖，丢掉已归属的子体行。
+            child_rows[parent] = [*child_rows.get(parent, []), *kept_rows]
         summary.append({"父体ASIN": parent, "子ASIN": "未归属", "商品标题": "", "识别规格": {}, "归属评论数": sum(counts[key] for key in ("unidentified", "ambiguous", "low_relevance")), "状态统计": dict(counts)})
+    for asin, rows in child_rows.items():
+        output = output_dir / f"mcp-{asin}.csv"
+        with output.open("w", newline="", encoding="utf-8-sig") as stream:
+            writer = csv.DictWriter(stream, fieldnames=headers, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
     normalized = normalize_variant_catalog(summary, product_payload)
     result: dict[str, Any] = {**normalized, "评论子体归属": audit, "输出文件": [str(output_dir / f"mcp-{asin}.csv") for asin in child_rows]}
     # 护栏：父体带 ≥2 个子体却没有任何"可用于筛选"的字段 → 明确告警，绝不静默（供应商换返回形态时能立刻看见）

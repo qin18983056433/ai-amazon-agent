@@ -157,6 +157,19 @@ def test_wecom_notification(current_user: User = Depends(get_current_user)) -> d
     return {'sent': True}
 
 
+@router.post('/email/test')
+def test_email_notification(current_user: User = Depends(get_current_user)) -> dict:
+    from app.services.email_notifier import send_test_email
+    email = str(getattr(current_user, 'email', '') or '').strip()
+    if not email:
+        raise HTTPException(status_code=422, detail='当前账号尚未绑定邮箱')
+    try:
+        send_test_email(email, current_user.username)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f'邮件测试推送失败：{exc}') from exc
+    return {'sent': True, 'to': email}
+
+
 def _existing_job(job_id: str, current_user: User) -> dict:
     job = get_job(job_id)
     if job is None:

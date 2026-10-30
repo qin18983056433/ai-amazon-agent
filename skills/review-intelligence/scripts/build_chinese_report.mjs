@@ -255,7 +255,11 @@ const fineSummary = value => {
   return shown.join("、");
 };
 const evidenceKeys = value => {
-  const keys = new Set((value?.evidence_review_keys || []).filter(Boolean).map(String));
+  // 证据导航必须与「提及评论数」同口径：聚合行的 evidence_review_keys 就是
+  // 提到该母标签的独立评论，直接用；只有老数据缺这个字段时才回退到扫证据表。
+  const explicit = [...new Set((value?.evidence_review_keys || []).filter(Boolean).map(String))];
+  if (explicit.length) return explicit;
+  const keys = new Set();
   const asins = new Set(String(value?.asin || "").split(/[、,\s]+/).filter(Boolean));
   const type = String(value?.type || value?.type_zh || "");
   const label = String(value?.canonical_en || value?.canonical_zh || "");
@@ -1416,7 +1420,7 @@ if (evidenceGroups.size) {
   // 这里做一次映射；匹配不到同类型时**不再回退取任意行**（否则会显示成别维度的细标签）。
   const evidenceTypeAlias=(name)=>({"使用时刻":"scenario","时刻":"scenario","使用地点":"scenario","地点":"scenario",
     "行为":"scenario","使用行为":"scenario","人物特征":"persona",
-    "购买动机":"selling_point,pain_point,unmet_need"})[name]||"";
+    "购买动机":"selling_point,unmet_need"})[name]||"";
   const pickEvidence=(item,id)=>{
     const matches=evidenceRowsById.get(id)||[];
     const rawType=String(item?.type||item?.type_zh||"");

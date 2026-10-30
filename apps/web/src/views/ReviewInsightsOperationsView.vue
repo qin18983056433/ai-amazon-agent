@@ -465,12 +465,14 @@ async function start() {
   const rawTokens = normalizeAsins([options.product_asin, competitorText.value].join(','))
   const validAsins = rawTokens.filter(asin => /^[A-Z0-9]{10}$/.test(asin))
   ignoredAsins.value = rawTokens.filter(asin => !/^[A-Z0-9]{10}$/.test(asin))
-  if (!validAsins.length) {
+  const fileOnlyMode = options.source_mode !== 'mcp' && files.value.length > 0
+  if (!validAsins.length && !fileOnlyMode) {
     error.value = '请至少输入 1 个 10 位 ASIN（产品、竞品都行；数量不限）。'
     return
   }
+  // 只上传文件时允许 ASIN 留空，由后端从文件里的 ASIN 列自动识别
   const duplicated = validAsins.length !== rawTokens.length
-  options.product_asin = validAsins[0]
+  options.product_asin = validAsins[0] || ''
   competitorText.value = validAsins.slice(1).join(', ')
   if (duplicated && ignoredAsins.value.length) {
     console.warn('已忽略非 10 位 ASIN：', ignoredAsins.value)
@@ -661,7 +663,7 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       <label v-if="needsFiles" class="drop-zone">
         <input type="file" multiple accept=".xlsx,.csv" @change="onFiles" />
         <b>上传 XLSX / CSV 评论文件（可选）</b>
-        <span>{{ files.length ? `已选择 ${files.length} 个文件：${files.map(f => f.name).join('、')}` : '不传文件也可以：评论会按 ASIN 从 RAG 库/MCP 自动取（库里已有的直接复用，没有的现抓并入库）；传了文件则优先用文件，文件里缺的再走 MCP 补抓' }}</span>
+        <span>{{ files.length ? `已选择 ${files.length} 个文件：${files.map(f => f.name).join('、')}` : '不传文件也可以：评论会按 ASIN 从 RAG 库/MCP 自动取（库里已有的直接复用，没有的现抓并入库）；传了文件就只分析文件里的评论（不再从 RAG/MCP 补）' }}</span>
       </label>
 
       <!-- 产品 ASIN 输入 -->
