@@ -317,6 +317,13 @@ const overviewGroups = computed(() => {
   // 没有数据时不渲染空板块，避免把比较结果误当成购买动机。
   return groups.filter(group => group.key !== 'difference' || group.items.length > 0)
 })
+const overviewExpanded = ref<Record<string, boolean>>({})
+const overviewExpansionKey = (key: string) => (key.startsWith('profile-') ? 'profile-all' : key)
+const overviewExpandedVisible = (group: any) => group.items.slice(0, overviewExpanded.value[overviewExpansionKey(group.key)] ? 10 : 5)
+const toggleOverview = (key: string) => {
+  const target = overviewExpansionKey(key)
+  overviewExpanded.value = { ...overviewExpanded.value, [target]: !overviewExpanded.value[target] }
+}
 const overviewPercent = (item: any) => `${(Number(item?.rate || 0) * 100).toFixed(2)}%`
 const profileOverviewGroups = computed(() => overviewGroups.value.filter(group => group.key.startsWith('profile-')))
 const nonProfileOverviewGroups = computed(() => overviewGroups.value.filter(group => !group.key.startsWith('profile-')))
@@ -833,11 +840,11 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       </div>
       <div class="result-overview-grid">
         <article v-if="profileOverviewGroups.length" class="result-card result-card-persona profile-overview-card">
-          <header><span class="result-icon">♙</span><h3>消费者画像</h3><span class="result-card-menu">⌘</span></header>
+          <header><span class="result-icon">♙</span><h3>消费者画像</h3><button v-if="profileOverviewGroups.some(group => group.items.length > 5)" class="result-more" :class="{ expanded: overviewExpanded['profile-all'] }" type="button" @click="toggleOverview('profile-all')">{{ overviewExpanded['profile-all'] ? "收起" : "更多" }}</button></header>
           <div class="profile-overview-grid">
             <section v-for="group in profileOverviewGroups" :key="group.key" class="profile-subcard">
               <h4><span class="result-icon">{{ group.icon }}</span>{{ group.title }}</h4>
-              <div v-for="(item, index) in group.items.slice(0, 5)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
+              <div v-for="(item, index) in overviewExpandedVisible(group)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
                 <strong :title="item.name">{{ item.name }}</strong>
                 <div class="result-rate"><span>{{ overviewPercent(item) }}</span><i><em :style="{ width: barWidth(item.rate || 0) }"></em></i></div>
               </div>
@@ -846,9 +853,9 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
           </div>
         </article>
         <article v-for="group in nonProfileOverviewGroups" :key="group.key" class="result-card" :class="`result-card-${group.tone}`">
-          <header><span class="result-icon">{{ group.icon }}</span><h3>{{ group.title }}</h3><span class="result-card-menu">⌘</span></header>
+          <header><span class="result-icon">{{ group.icon }}</span><h3>{{ group.title }}</h3><button v-if="group.items.length > 5" class="result-more" :class="{ expanded: overviewExpanded[group.key] }" type="button" @click="toggleOverview(group.key)">{{ overviewExpanded[group.key] ? "收起" : "更多" }}</button></header>
           <div class="result-card-head"><span>描述</span><span>占比</span><span>原因</span></div>
-          <div v-for="(item, index) in group.items.slice(0, 5)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
+          <div v-for="(item, index) in overviewExpandedVisible(group)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
             <strong :title="item.name">{{ item.name }}</strong>
             <div class="result-rate"><span>{{ overviewPercent(item) }}</span><i><em :style="{ width: barWidth(item.rate || 0) }"></em></i></div>
             <p :title="group.key === 'difference' ? overviewMotiveReason(item) : overviewReason(item)">{{ group.key === 'difference' ? overviewMotiveReason(item) : overviewReason(item) }}</p>
@@ -869,7 +876,7 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
 .bar.teal i{background:#0ea5e9}
 .bar.purple i{background:#8b5cf6}
 .chart-grid.five-col{grid-template-columns:repeat(5,1fr)}
-@media(max-width:1200px){.chart-grid.five-col{grid-template-columns:1fr 1fr}}.bar b{text-align:right}.difference{display:flex;justify-content:space-between;border-bottom:1px solid #edf0f1;padding:10px 0;font-size:13px}.difference b{color:#087565}.difference b.negative{color:#c45555}.downloads{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}.downloads button{border:0;text-decoration:none;background:#142d3c;color:#fff;padding:11px 15px;border-radius:9px;font-size:13px;font-weight:700;cursor:pointer}@media(max-width:900px){.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr 1fr}.hero{align-items:flex-start}.kpis{grid-template-columns:1fr 1fr}}@media(max-width:620px){.review-page{padding:20px 14px}.hero{display:block}.status-dot{display:inline-block;margin-top:14px}.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr}.segmented{width:100%;overflow:auto}.kpis{grid-template-columns:1fr 1fr}}
+@media(max-width:1200px){.chart-grid.five-col{grid-template-columns:1fr 1fr}}.bar b{text-align:right}.difference{display:flex;justify-content:space-between;border-bottom:1px solid #edf0f1;padding:10px 0;font-size:13px}.difference b{color:#087565}.difference b.negative{color:#c45555}.result-more{margin-left:auto;display:inline-flex;align-items:center;gap:4px;padding:0;border:0;background:transparent;color:#93c5fd;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap}.result-more::after{content:'\25BE';font-size:9px;line-height:1;opacity:.8;transition:transform .2s}.result-more.expanded::after{transform:rotate(180deg)}.result-more:hover{color:#dbeafe;text-decoration:underline}.downloads{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}.downloads button{border:0;text-decoration:none;background:#142d3c;color:#fff;padding:11px 15px;border-radius:9px;font-size:13px;font-weight:700;cursor:pointer}@media(max-width:900px){.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr 1fr}.hero{align-items:flex-start}.kpis{grid-template-columns:1fr 1fr}}@media(max-width:620px){.review-page{padding:20px 14px}.hero{display:block}.status-dot{display:inline-block;margin-top:14px}.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr}.segmented{width:100%;overflow:auto}.kpis{grid-template-columns:1fr 1fr}}
 .review-page{min-height:calc(100vh - 84px);max-width:none;margin:0;padding:40px max(24px,calc((100vw - 1180px)/2)) 70px;color:#f8fafc;background:radial-gradient(circle at 12% 0%,rgba(96,165,250,.16),transparent 30%),linear-gradient(180deg,#070b18 0%,#0f172a 58%,#08111f 100%)}
 .hero h1,.section-title h2,.chart h3,.kpis strong{color:#f8fafc}.hero p,.progress-panel p{color:#cbd5e1}.eyebrow{color:#93c5fd}.status-dot{border:1px solid rgba(52,211,153,.3);background:rgba(6,95,70,.22);color:#6ee7b7}
 .panel,.results{border:1px solid rgba(148,163,184,.15);border-radius:20px;background:linear-gradient(180deg,rgba(15,23,42,.85),rgba(15,23,42,.65));box-shadow:0 20px 60px rgba(0,0,0,.25);padding:28px}

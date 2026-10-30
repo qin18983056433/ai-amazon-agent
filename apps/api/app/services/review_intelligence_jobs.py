@@ -3542,11 +3542,11 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
             motive_rows.append(record)
     return {
         "kpis": {"raw_reviews": len(raw), "effective_reviews": effective, "core_scenes": len(scenes), "priority_pains": len([x for x in pains if (x.get("mention_rate") or 0) >= 0.05])},
-        "top_pains": [item(x) for x in pains[:5]],
-        "top_selling": [item(x) for x in selling[:5]],
-        "top_unmet": [item(x) for x in unmet[:5]],
-        "top_scenes": [item(x) for x in scenes[:5]],
-        "top_personas": [item(x) for x in personas[:5]],
+        "top_pains": [item(x) for x in pains[:10]],
+        "top_selling": [item(x) for x in selling[:10]],
+        "top_unmet": [item(x) for x in unmet[:10]],
+        "top_scenes": [item(x) for x in scenes[:10]],
+        "top_personas": [item(x) for x in personas[:10]],
         # 新增报表数据源：仅透传分析引擎明确产出的结构化结果，不从
         # 现有五维/16维标签臆造消费者画像或购买动机。
         "consumer_profile": profile_rows,
