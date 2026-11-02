@@ -16,11 +16,20 @@ import requests
 
 from app.core.config import get_settings
 from app.integrations.image_agent import ImageAgentCompletedOutputError, ImageAgentPollingError, ImageAgentSubmissionError, call_flux2_agent, call_image_agent
-from app.integrations.image_upload import upload_image_from_url
+from app.integrations.image_upload import upload_image_bytes, upload_image_from_url
 from app.models.image_workspace import ImageJob
 from app.models.user import User
 from app.schemas.image_workspace import ImageJobCreate, ImageJobResponse
 from app.services.image_quota import consume_gpt_image_2_quota, ensure_gpt_image_2_quota
+from app.services.image_editing import (
+    ImageEditOutputError,
+    ImageEditValidationError,
+    ValidatedImageEdit,
+    composite_generated_output,
+    download_generated_output,
+    validate_generated_output_bytes,
+    validate_image_edit_urls,
+)
 from app.services.image_size import inspect_image_size
 
 
@@ -32,6 +41,8 @@ def build_image_job_response(job: ImageJob, folder_name: str | None = None) -> I
         size=job.size,
         n=job.n,
         input_images=json.loads(job.input_images_json or '[]'),
+        operation=job.operation,
+        mask=job.mask_image_url,
         output_images=json.loads(job.output_images_json or '[]'),
         model_requested=job.model_requested,
         model_used=job.model_used,
@@ -108,6 +119,8 @@ def _archive_image_job_to_nas(job: ImageJob, user: User) -> tuple[bool, str, str
             'storage_retry_count': job.storage_retry_count,
             'storage_error_message': job.storage_error_message,
             'input_images': input_images,
+            'operation': job.operation,
+            'mask_image_url': job.mask_image_url,
             'output_images': output_images,
             'created_at': job.created_at.isoformat() if job.created_at else None,
             'updated_at': job.updated_at.isoformat() if job.updated_at else None,
@@ -122,6 +135,15 @@ def _archive_image_job_to_nas(job: ImageJob, user: User) -> tuple[bool, str, str
                 (input_dir / f'ref-{index}{_guess_suffix_from_url(image_url)}').write_bytes(payload)
             except Exception:
                 continue
+
+        if job.mask_image_url:
+            try:
+                mask_payload = _download_binary(job.mask_image_url, settings.nas_archive_timeout_seconds)
+                (input_dir / f'mask{_guess_suffix_from_url(job.mask_image_url)}').write_bytes(mask_payload)
+            except Exception:
+                # Archiving is best-effort and must not turn an already completed
+                # paid image edit into a failed generation job.
+                pass
 
         for index, image_url in enumerate(output_images, start=1):
             payload = _download_binary(image_url, settings.nas_archive_timeout_seconds)
@@ -164,6 +186,56 @@ def _persist_images_with_retry(output_images: list[str], user_id: int) -> tuple[
     return persisted_output_images, storage_persisted, storage_retry_count, storage_error_message
 
 
+def _persist_edited_images_with_retry(
+    output_images: list[str],
+    user_id: int,
+    edit: ValidatedImageEdit,
+    operation: str = 'inpaint',
+) -> tuple[list[str], bool, int, str | None]:
+    settings = get_settings()
+    persisted_output_images: list[str] = []
+    storage_retry_count = 0
+
+    for index, url in enumerate(output_images, start=1):
+        try:
+            generated_bytes = download_generated_output(url, settings.image_upload_timeout_seconds)
+            if operation == 'outpaint':
+                extension, content_type = validate_generated_output_bytes(generated_bytes, edit)
+                persisted_bytes = generated_bytes
+            else:
+                extension, content_type = 'png', 'image/png'
+                persisted_bytes = composite_generated_output(generated_bytes, edit)
+        except ImageEditOutputError as exc:
+            return persisted_output_images, False, storage_retry_count, f'编辑结果校验失败：{exc}'
+
+        uploaded_url: str | None = None
+        last_error: str | None = None
+        for attempt in range(1, MAX_STORAGE_RETRIES + 1):
+            try:
+                uploaded_url = upload_image_bytes(
+                    f'image-edit-{user_id}-{index}.{extension}',
+                    persisted_bytes,
+                    content_type,
+                )
+                storage_retry_count += attempt - 1
+                break
+            except RuntimeError as exc:
+                last_error = str(exc)
+                if attempt < MAX_STORAGE_RETRIES:
+                    time.sleep(0.6 * attempt)
+
+        if uploaded_url is None:
+            return (
+                persisted_output_images,
+                False,
+                storage_retry_count + MAX_STORAGE_RETRIES,
+                last_error or '编辑结果 COS 持久化失败',
+            )
+        persisted_output_images.append(uploaded_url)
+
+    return persisted_output_images, True, storage_retry_count, None
+
+
 def generate_image_job(
     db: Session,
     current_user: User,
@@ -178,6 +250,40 @@ def generate_image_job(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     normalized_size = size_info.normalized
+    validated_edit: ValidatedImageEdit | None = None
+    if payload.operation != 'generate':
+        if selected_model.lower() != 'gpt-image-2':
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail='扩图和局部修改仅支持 gpt-image-2 模型',
+            )
+        if not size_info.gpt_image_2_compatible:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f'gpt-image-2 不支持该尺寸：{size_info.incompatibility_reason}',
+            )
+        if size_info.width is None or size_info.height is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail='扩图和局部修改必须提供明确的宽x高尺寸，不能使用 auto',
+            )
+        settings = get_settings()
+        try:
+            validated_edit = validate_image_edit_urls(
+                payload.images[0],
+                str(payload.mask),
+                settings.image_upload_timeout_seconds,
+            )
+        except ImageEditValidationError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        if (validated_edit.width, validated_edit.height) != (size_info.width, size_info.height):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f'编辑尺寸必须与源图和 Mask 一致；请求为 {size_info.width}x{size_info.height}，'
+                    f'实际为 {validated_edit.width}x{validated_edit.height}'
+                ),
+            )
     if selected_model.lower() == 'gpt-image-2':
         try:
             ensure_gpt_image_2_quota(db, current_user, payload.n)
@@ -200,6 +306,8 @@ def generate_image_job(
                 n=payload.n,
                 quality=payload.quality,
                 size=normalized_size,
+                operation=payload.operation,
+                mask_url=payload.mask,
             )
         parsed = json.loads(raw)
     except ImageAgentSubmissionError as exc:
@@ -228,14 +336,31 @@ def generate_image_job(
         raise HTTPException(status_code=499, detail='FLUX2 generation cancelled')
 
     output_images = [str(item) for item in parsed.get('image_urls', []) if str(item)]
-    output_images, storage_persisted, storage_retry_count, storage_error_message = _persist_images_with_retry(output_images, current_user.id)
+    generated_output_count = len(output_images)
+    if validated_edit is not None:
+        output_images, storage_persisted, storage_retry_count, storage_error_message = _persist_edited_images_with_retry(
+            output_images,
+            current_user.id,
+            validated_edit,
+            payload.operation,
+        )
+    else:
+        output_images, storage_persisted, storage_retry_count, storage_error_message = _persist_images_with_retry(output_images, current_user.id)
 
     model_used = str(parsed.get('model') or selected_model)
+    if payload.operation != 'generate' and model_used.lower() != 'gpt-image-2':
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f'图片编辑上游返回了非 gpt-image-2 模型：{model_used}',
+        )
     fallback_used = model_used == 'gpt-image-2-dev'
     task_id_primary = str(parsed.get('task_id_primary') or parsed.get('flux_job_id') or '') or None
     task_id_fallback = str(parsed.get('task_id_fallback') or '') or None
-    if output_images and selected_model.lower() == 'gpt-image-2':
-        consume_gpt_image_2_quota(db, current_user, len(output_images))
+    if generated_output_count and selected_model.lower() == 'gpt-image-2':
+        # Quota follows the upstream images that were actually generated. A
+        # later safety-composite/storage failure must not make a paid request
+        # invisible to quota accounting.
+        consume_gpt_image_2_quota(db, current_user, generated_output_count)
 
     job = existing_job or ImageJob(created_by=current_user.id)
     job.prompt = payload.prompt
@@ -243,6 +368,8 @@ def generate_image_job(
     job.size = normalized_size
     job.n = payload.n
     job.input_images_json = json.dumps(payload.images, ensure_ascii=False)
+    job.operation = payload.operation
+    job.mask_image_url = payload.mask
     job.output_images_json = json.dumps(output_images, ensure_ascii=False)
     job.model_requested = selected_model
     job.model_used = model_used
@@ -256,7 +383,7 @@ def generate_image_job(
     job.status = 'completed' if output_images else 'failed'
     job.task_id_primary = task_id_primary or job.task_id_primary
     job.task_id_fallback = task_id_fallback
-    job.error_message = '' if output_images else str(parsed.get('error') or 'No images returned')
+    job.error_message = '' if output_images else str(storage_error_message or parsed.get('error') or 'No images returned')
     job.folder_id = payload.folder_id
     db.add(job)
     db.commit()

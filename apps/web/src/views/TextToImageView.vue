@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import * as XLSX from 'xlsx'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { cancelFluxJob, createImageJob, getImageJob, type ImageJob } from '../api/imageWorkspace'
 import { fetchImageQuota } from '../api/imageQuota'
 import { uploadReferenceImages } from '../api/image'
+import ImageMaskEditor, { type ImageEditExport, type ImageEditMode } from '../components/ImageMaskEditor.vue'
 import {
   createPromptTemplate,
   createImageReferenceTemplate,
@@ -30,6 +30,7 @@ import {
 } from '../api/imageQueue'
 
 const mode = ref<'single' | 'queue'>('single')
+const imageOperation = ref<'generate' | ImageEditMode>('generate')
 const prompt = ref('')
 const selectedModel = ref('gpt-image-2')
 const quality = ref('auto')
@@ -51,6 +52,21 @@ const resultImages = ref<string[]>([])
 const resultCountInfo = ref('')
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const lightboxUrl = ref('')
+const editReady = ref(false)
+const editUploading = ref(false)
+const editUploadProgress = ref('')
+type ImageMaskEditorHandle = { exportFiles: () => Promise<ImageEditExport>; reset: () => void }
+const imageMaskEditorRef = ref<ImageMaskEditorHandle | null>(null)
+const isEditOperation = computed(() => imageOperation.value !== 'generate')
+
+watch(imageOperation, (operation, previousOperation) => {
+  if (operation !== 'generate') {
+    selectedModel.value = 'gpt-image-2'
+    uploadedImages.value = []
+  } else if (previousOperation && previousOperation !== 'generate') {
+    size.value = '1600x1600'
+  }
+})
 
 type SizeInspection = {
   normalized: string
@@ -250,14 +266,45 @@ async function loadQuota() {
 async function submitJob() {
   if (!prompt.value.trim() || loading.value) return
   error.value = ''
-  const inspectedSize = inspectSizeInput(size.value)
+  if (isEditOperation.value && !editReady.value) {
+    error.value = imageOperation.value === 'inpaint' ? '请上传源图并涂抹需要修改的区域' : '请上传源图并设置有效的扩图范围'
+    return
+  }
+  let inspectedSize = inspectSizeInput(size.value)
   if (inspectedSize.error) {
     error.value = inspectedSize.error
     return
   }
   size.value = inspectedSize.normalized
+  // Do not keep the previous batch in the result panel while a new request is
+  // uploading/processing. The API returns only once, after final persistence;
+  // retaining these URLs made an old image look like an interim result.
+  resultImages.value = []
+  resultCountInfo.value = ''
   loading.value = true
   try {
+    let jobImages = uploadedImages.value
+    let maskUrl: string | null = null
+    if (isEditOperation.value) {
+      const editor = imageMaskEditorRef.value
+      if (!editor) throw new Error('图片编辑器尚未准备好')
+      editUploading.value = true
+      editUploadProgress.value = '正在导出源图与 Mask…'
+      const editPackage = await editor.exportFiles()
+      inspectedSize = inspectSizeInput(editPackage.size)
+      if (inspectedSize.error || !inspectedSize.gptImage2Compatible) {
+        throw new Error(inspectedSize.error || `GPT Image 2 不支持该编辑尺寸：${inspectedSize.incompatibilityReason}`)
+      }
+      size.value = inspectedSize.normalized
+      const uploaded = await uploadReferenceImages([editPackage.sourceFile, editPackage.maskFile], (progress) => {
+        const stage = { preparing: '准备凭证', uploading: '直传 COS', verifying: '校验文件', fallback: '兼容上传', completed: '已完成' }[progress.stage]
+        editUploadProgress.value = `${stage}：${progress.fileName} · ${progress.completed}/${progress.total} · ${progress.percent}%`
+      })
+      const sourceUrl = uploaded.items[0]?.url
+      maskUrl = uploaded.items[1]?.url || null
+      if (!sourceUrl || !maskUrl) throw new Error('源图或 Mask 上传后未返回有效地址')
+      jobImages = [sourceUrl]
+    }
     const requestedCount = Math.min(3, Math.max(1, Number(n.value) || 1))
     if (selectedModel.value === 'gpt-image-2' && !quotaUnlimited.value && (quotaRemaining.value ?? 0) <= 0) {
       error.value = '本月运营 AI 作图额度已用完，请等待下月刷新或联系领导审批增加额度'
@@ -280,7 +327,9 @@ async function submitJob() {
     }
     let job = await createImageJob({
       prompt: prompt.value.trim(),
-      images: uploadedImages.value,
+      images: jobImages,
+      operation: imageOperation.value,
+      mask: maskUrl,
       quality: selectedModel.value === 'FLUX2' ? 'auto' : quality.value.trim() || 'auto',
       size: inspectedSize.normalized,
       model: selectedModel.value,
@@ -292,7 +341,8 @@ async function submitJob() {
       job = await waitForFluxJob(job, controller?.signal)
     }
     resultImages.value = job.output_images
-    resultCountInfo.value = `请求 ${requestedCount} 张，实际返回 ${job.output_images.length} 张；使用模型：${job.model_used}`
+    const operationLabel = imageOperation.value === 'outpaint' ? '扩图' : imageOperation.value === 'inpaint' ? '局部修改' : '生图'
+    resultCountInfo.value = `${operationLabel}请求 ${requestedCount} 张，实际返回 ${job.output_images.length} 张；使用模型：${job.model_used}`
     if (job.model_used === 'gpt-image-2' && !quotaUnlimited.value && quotaRemaining.value !== null) {
       quotaRemaining.value = Math.max(0, quotaRemaining.value - job.output_images.length)
     }
@@ -310,6 +360,8 @@ async function submitJob() {
   } finally {
     activeFluxController = null
     fluxCancelling.value = false
+    editUploading.value = false
+    editUploadProgress.value = ''
     loading.value = false
     fluxJobId.value = ''
   }
@@ -497,6 +549,7 @@ function useImageTemplate(content: string) {
 
 function resetForm() {
   prompt.value = ''
+  imageOperation.value = 'generate'
   selectedModel.value = 'gpt-image-2'
   quality.value = 'auto'
   size.value = '1600x1600'
@@ -504,6 +557,8 @@ function resetForm() {
   uploadedImages.value = []
   resultImages.value = []
   resultCountInfo.value = ''
+  editReady.value = false
+  imageMaskEditorRef.value?.reset()
 }
 
 function applySizeOption(option: string) {
@@ -649,6 +704,7 @@ async function onImportQueueSheet(event: Event) {
   queueError.value = ''
   queueSuccess.value = ''
   try {
+    const XLSX = await import('xlsx')
     const buffer = await file.arrayBuffer()
     const workbook = XLSX.read(buffer, { type: 'array' })
     const sheetName = workbook.SheetNames[0]
@@ -683,7 +739,8 @@ function applyImportedQueueRows() {
   queueSuccess.value = queueImportMode.value === 'replace' ? '已用表格内容覆盖当前任务列表' : '已将表格内容追加到当前任务列表'
 }
 
-function downloadQueueTemplate() {
+async function downloadQueueTemplate() {
+  const XLSX = await import('xlsx')
   const rows = [
     {
       prompt: '一张极简风格客厅海报图，柔和自然光，电商主图质感',
@@ -948,9 +1005,19 @@ onUnmounted(() => {
           <h2>生图参数</h2>
         </div>
 
+        <div class="field">
+          <span>任务类型</span>
+          <div class="operation-tabs">
+            <button type="button" class="operation-tab" :class="{ active: imageOperation === 'generate' }" @click="imageOperation = 'generate'">文字/参考图生成</button>
+            <button type="button" class="operation-tab" :class="{ active: imageOperation === 'outpaint' }" @click="imageOperation = 'outpaint'">扩图</button>
+            <button type="button" class="operation-tab" :class="{ active: imageOperation === 'inpaint' }" @click="imageOperation = 'inpaint'">局部修改</button>
+          </div>
+          <small v-if="isEditOperation" class="field-tip">扩图和局部修改固定使用 GPT Image 2，不会调用或回退到 FLUX2。</small>
+        </div>
+
         <label class="field">
           <span>模型</span>
-          <select v-model="selectedModel">
+          <select v-model="selectedModel" :disabled="isEditOperation">
             <option value="gpt-image-2">gpt-image-2</option>
             <option value="FLUX2">FLUX2</option>
           </select>
@@ -983,7 +1050,7 @@ onUnmounted(() => {
             </select>
           </label>
 
-          <div class="field">
+          <div v-if="!isEditOperation" class="field">
             <span>尺寸</span>
             <small v-if="selectedModel === 'FLUX2'" class="field-tip">FLUX2 建议使用 1024x1024 左右尺寸</small>
             <small class="field-tip subtle-tip">支持 x、X、×、* 分隔符，输入后会自动统一为“宽x高”格式。</small>
@@ -998,6 +1065,11 @@ onUnmounted(() => {
             <small v-if="sizeInspection.error" class="size-message size-error">{{ sizeInspection.error }}</small>
             <small v-else-if="sizeRoutingWarning" class="size-message size-warning">{{ sizeRoutingWarning }}</small>
           </div>
+          <div v-else class="field">
+            <span>输出尺寸</span>
+            <div class="derived-size">{{ size || '由编辑画布确定' }}</div>
+            <small class="field-tip">源图会规范化为 GPT Image 2 支持的 16px 倍数尺寸；扩图尺寸由扩展画布计算。</small>
+          </div>
         </div>
 
         <div class="field-row two-columns">
@@ -1006,7 +1078,7 @@ onUnmounted(() => {
             <input v-model.number="n" type="number" min="1" max="3" />
           </label>
 
-          <div class="field">
+          <div v-if="!isEditOperation" class="field">
             <span>参考图</span>
             <div class="upload-box">
               <div class="upload-head">
@@ -1018,11 +1090,24 @@ onUnmounted(() => {
               <p v-if="uploadProgress" class="muted upload-progress">{{ uploadProgress }}</p>
             </div>
           </div>
+          <div v-else class="field edit-mode-note">
+            <span>编辑输入</span>
+            <small>编辑器会导出同尺寸 PNG 源图与 Alpha Mask，并在提交时分别上传。</small>
+          </div>
         </div>
 
-        <div v-if="uploadedImages.length" class="thumb-grid">
+        <div v-if="!isEditOperation && uploadedImages.length" class="thumb-grid">
           <img v-for="url in uploadedImages" :key="url" :src="url" alt="参考图" @click="openLightbox(url)" />
         </div>
+
+        <ImageMaskEditor
+          v-if="isEditOperation"
+          ref="imageMaskEditorRef"
+          :mode="imageOperation as ImageEditMode"
+          @ready-change="editReady = $event"
+          @size-change="size = $event"
+        />
+        <p v-if="editUploadProgress" class="muted upload-progress">{{ editUploadProgress }}</p>
 
         <div class="action-row">
           <button class="ghost-btn" type="button" @click="resetForm">重置参数</button>
@@ -1037,7 +1122,9 @@ onUnmounted(() => {
               <span class="stop-icon">◉</span>
               {{ fluxCancelling ? '停止中…' : '停止' }}
             </button>
-            <button class="primary-btn" type="button" :disabled="loading || !prompt.trim() || !!sizeInspection.error" @click="submitJob">{{ loading ? '生成中…' : '开始生成' }}</button>
+            <button class="primary-btn" type="button" :disabled="loading || editUploading || !prompt.trim() || !!sizeInspection.error || (isEditOperation && !editReady)" @click="submitJob">
+              {{ loading ? (editUploading ? '准备图片中…' : '生成中…') : imageOperation === 'outpaint' ? '开始扩图' : imageOperation === 'inpaint' ? '开始局部修改' : '开始生成' }}
+            </button>
           </div>
         </div>
         <p v-if="error" class="error">{{ error }}</p>
@@ -1053,6 +1140,7 @@ onUnmounted(() => {
             <img :src="url" alt="生成结果" />
           </button>
         </div>
+        <div v-else-if="loading" class="empty-state">正在处理最新任务，完成后将直接显示最终结果。</div>
         <div v-else class="empty-state">完成生成后，这里会显示最新一批图片结果。</div>
       </div>
     </section>
@@ -1412,6 +1500,12 @@ pre { margin: 0; }
 .field { display: grid; gap: .55rem; min-width: 0; }
 .field > span { font-weight: 700; }
 .field-tip { color: #94a3b8; font-size: .82rem; }
+.operation-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .6rem; }
+.operation-tab { min-height: 44px; border: 1px solid rgba(148,163,184,.18); border-radius: 14px; padding: .65rem .75rem; color: #cbd5e1; background: rgba(2,6,23,.35); font: inherit; font-weight: 700; cursor: pointer; }
+.operation-tab.active { border-color: rgba(96,165,250,.55); color: #dbeafe; background: linear-gradient(135deg,rgba(37,99,235,.24),rgba(124,58,237,.18)); }
+.derived-size { min-height: 48px; display: flex; align-items: center; border: 1px solid rgba(148,163,184,.18); border-radius: 16px; padding: 0 .95rem; color: #dbeafe; background: rgba(2,6,23,.4); font-weight: 800; }
+.edit-mode-note { align-content: start; min-height: 128px; border: 1px dashed rgba(96,165,250,.25); border-radius: 18px; padding: 1rem; background: rgba(59,130,246,.06); }
+.edit-mode-note small { color: #cbd5e1; line-height: 1.6; }
 .subtle-tip { margin-top: -.12rem; color: #cbd5e1; font-size: .8rem; line-height: 1.5; }
 .notice-card { display: grid; gap: .45rem; padding: .9rem 1rem; border: 1px solid rgba(250,204,21,.18); border-radius: 18px; background: rgba(250,204,21,.06); }
 .notice-text { margin: 0; color: #fde68a; line-height: 1.6; }
@@ -1499,5 +1593,5 @@ textarea { resize: vertical; min-height: 160px; }
 .compact-actions .danger-link { padding: .45rem .7rem; font-size: .8rem; }
 .lightbox-panel img { width: 100%; max-height: 85vh; object-fit: contain; border-radius: 24px; background: rgba(15,23,42,.9); }
 @media (max-width: 1180px) { .queue-grid, .workspace-grid { grid-template-columns: 1fr; } .prompt-template-grid { grid-template-columns: 1fr; } .compact-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .three-columns { grid-template-columns: 1fr; } }
-@media (max-width: 720px) { .workspace-shell { padding: 24px 14px 48px; } .hero { flex-direction: column; align-items: start; } .two-columns, .thumb-grid, .result-grid, .queue-shared-images { grid-template-columns: 1fr; } .compact-grid { grid-template-columns: 1fr; } .mode-tabs { flex-direction: column; } }
+@media (max-width: 720px) { .workspace-shell { padding: 24px 14px 48px; } .hero { flex-direction: column; align-items: start; } .two-columns, .thumb-grid, .result-grid, .queue-shared-images, .operation-tabs { grid-template-columns: 1fr; } .compact-grid { grid-template-columns: 1fr; } .mode-tabs { flex-direction: column; } }
 </style>

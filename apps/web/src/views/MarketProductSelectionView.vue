@@ -16,11 +16,12 @@ import {
 type ChatRole = 'assistant' | 'user'
 interface ChatMessage { id: string; role: ChatRole; text: string; files?: string[]; notice?: string }
 
-const GREETING = '你好，我是乐萍市场分析智能体。请输入需要调研的产品原始市场关键词，例如 rebar stakes、landscape staples、tent stakes、钢筋钉或草坪钉。我会先生成原始市场数据，再依次完成清洗、两次人工审核和细分市场报告 😊'
+const GREETING = '你好，我是乐萍市场分析智能体。请先选择精准词或泛词，再输入产品原始市场关键词，例如 rebar stakes。精准词采集后保留全部商品、嵌入图片，直接交由人工清洗审核；泛词先按清洗关键词自动清洗再嵌图。之后均需两次人工审核，再生成细分市场报告。'
 const SITE_NOTICE = '⚠ 开始任务前请先确认下方“目标站点”，原始市场数据与后续分析都会严格使用该站点。'
 const messages = ref<ChatMessage[]>([{ id: 'greeting', role: 'assistant', text: GREETING, notice: SITE_NOTICE }])
 const messageInput = ref('')
 const marketplace = ref('US')
+const keywordType = ref<'exact' | 'broad'>('broad')
 const cleaningKeywords = ref('')
 const composerFiles = ref<UploadedResearchFile[]>([])
 const segmentationMode = ref<'built_in' | 'custom'>('built_in')
@@ -46,7 +47,7 @@ const canSend = computed(() => {
   // A failed job keeps its real workflow stage for diagnostics and safe retry.
   // Evaluate retryability before stage-specific input requirements; otherwise a
   // failed data_review job would require a new file while its upload field is hidden.
-  if (currentJob.value?.status === 'failed') return currentJob.value.retryable !== false
+  if (currentJob.value?.status === 'failed') return currentJob.value.retryable === true
   if (stage.value === 'raw_data_ready') return !!cleaningKeywords.value.trim()
   if (stage.value === 'clean_review' || stage.value === 'data_review') return composerFiles.value.length === 1
   if (stage.value === 'segmentation_rule_selection') {
@@ -68,7 +69,7 @@ function assistantMessage(job: MarketResearchJob): string {
   const result = job.result || {}
   if (job.status === 'needs_input' && job.stage === 'raw_data_ready') return String(result.assistant_message || '原始产品市场数据文件已生成，请在右侧下载。请输入数据清洗关键词后继续。')
   if (job.status === 'needs_input' && job.stage === 'collect_partial') return String(result.assistant_message || '原始数据采集未完整，本次没有生成残缺文件。点击发送即可按原任务断点重试。')
-  if (job.status === 'awaiting_review' && job.stage === 'clean_review') return String(result.assistant_message || '自动清洗和图片嵌入已完成。请在右侧下载清洗表，人工审核图片后上传修改完成的表格。')
+  if (job.status === 'awaiting_review' && job.stage === 'clean_review') return String(result.assistant_message || (job.request.keyword_type === 'exact' ? '全部商品已保留并嵌入图片。请下载审核表，人工查看图片、删除不相关商品后，上传审核后的表格。' : '自动清洗和图片嵌入已完成。请在右侧下载清洗表，人工审核图片后上传修改完成的表格。'))
   if (job.status === 'awaiting_review' && job.stage === 'data_review') return String(result.assistant_message || '数据汇总表已生成。请人工核对：可以修改待复核内容，也可以删除不相关商品整行；系统将以“数据汇总”中最终保留的 ASIN 作为报告范围。')
   if (job.status === 'needs_input' && job.stage === 'data_review') return String(result.assistant_message || '上传的数据汇总未通过权威文件校验，请根据提示重新上传本任务对应的审核表。')
   if (job.status === 'needs_input' && job.stage === 'segmentation_rule_selection') return String(result.assistant_message || '数据汇总审核已通过。请选择钢筋钉细分规则，或输入自定义细分市场规则。')
@@ -168,6 +169,7 @@ async function send() {
       if (!keyword) throw new Error('请输入产品原始市场关键词')
       currentJob.value = await createProductSelectionResearch({
         product_name: keyword,
+        keyword_type: keywordType.value,
         marketplace: marketplace.value,
         keyword,
         competitor_asins: [],
@@ -176,7 +178,7 @@ async function send() {
         input_files: [],
         user_message: text,
       })
-      append('assistant', `已收到关键词“${keyword}”，正在获取 ${marketplace.value} 站全部精准匹配商品分页。原始表只保留关键字段和图片 URL。`)
+      append('assistant', `已收到${keywordType.value === 'exact' ? '精准词' : '泛词'}“${keyword}”，正在获取 ${marketplace.value} 站全部商品分页。${keywordType.value === 'exact' ? '采集完成后保留全部商品并嵌入图片，直接进入人工清洗审核。' : '原始表生成后，请提供清洗关键词，执行自动清洗并嵌图后进入人工审核。'}`)
     }
     messageInput.value = ''
     cleaningKeywords.value = ''
@@ -266,6 +268,11 @@ onUnmounted(stopPolling)
               <button type="button" @click="retryPollingNow">立即重连</button>
             </div>
             <div v-if="!waitingForAction || currentJob?.status === 'completed' || currentJob?.status === 'failed'" class="cleaning-keyword-line selection-option-line marketplace-selector">
+              <label for="selection-keyword-type">关键词类型</label>
+              <select id="selection-keyword-type" v-model="keywordType" :disabled="sending || currentJob?.status === 'running' || currentJob?.status === 'queued'">
+                <option value="exact">精准词（嵌图后直接人工审核）</option>
+                <option value="broad">泛词（自动清洗后人工审核）</option>
+              </select>
               <label for="selection-marketplace">目标站点</label>
               <select id="selection-marketplace" v-model="marketplace">
                 <option v-for="code in ['US','JP','UK','DE','FR','IT','ES','CA']" :key="code" :value="code">{{ code }}</option>

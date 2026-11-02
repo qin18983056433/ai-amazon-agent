@@ -252,7 +252,7 @@ class MarketResearchCosContractTests(unittest.TestCase):
         self.assertEqual(continued.request_json['workflow_action'], 'collect_raw')
         self.assertEqual(continued.stage, 'queued_for_collection_retry')
 
-    def test_failed_data_summary_can_retry_without_replacing_previous_result(self) -> None:
+    def test_confirmed_failed_data_summary_can_retry_without_replacing_previous_result(self) -> None:
         class FakeDb:
             def add(self, _job): pass
             def commit(self): pass
@@ -261,7 +261,8 @@ class MarketResearchCosContractTests(unittest.TestCase):
         previous = {'artifacts': [{'type': 'cleaned_xlsx'}]}
         job = SimpleNamespace(
             id='mr-' + ('c' * 32), research_type='product_selection', status='failed', stage='failed',
-            request_json={'workflow_action': 'build_data_summary', 'previous_result': previous},
+            request_json={'workflow_action': 'build_data_summary', 'previous_result': previous,
+                          'hermes_execution': {'state': 'failed', 'run_id': 'run_' + 'a' * 32}},
             result_json={'status': 'in_progress'}, progress_percent=100,
             error_message='contract failure', finished_at='2026-09-04',
         )

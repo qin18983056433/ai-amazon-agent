@@ -18,9 +18,9 @@ onMounted(() => {
       const user = await fetchMe()
       if (!user.is_superuser) return
       const allSkills = await fetchAdminSkills()
-      adminSkills.value = allSkills.filter(s => 
-        s.name.includes('review') || 
-        s.name.includes('alexa') || 
+      adminSkills.value = allSkills.filter(s =>
+        s.name.includes('review') ||
+        s.name.includes('alexa') ||
         s.name.includes('rufus') ||
         s.module_key === 'review'
       )

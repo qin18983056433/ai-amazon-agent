@@ -14,6 +14,8 @@ export interface ImageJob {
   size: string
   n: number
   input_images: string[]
+  operation: 'generate' | 'outpaint' | 'inpaint'
+  mask?: string | null
   output_images: string[]
   model_requested: string
   model_used: string
@@ -101,6 +103,8 @@ export async function getImageJob(id: number, signal?: AbortSignal): Promise<Ima
 export async function createImageJob(payload: {
   prompt: string
   images: string[]
+  operation?: 'generate' | 'outpaint' | 'inpaint'
+  mask?: string | null
   quality: string
   size: string
   model?: string

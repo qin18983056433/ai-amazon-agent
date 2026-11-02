@@ -19,6 +19,15 @@ This skill is the only allowed Hermes route for `research_type: product_selectio
 
 ### `collect_raw`
 
+`keyword_type` controls workflow only, never provider matchType. Missing means `broad` for existing tasks. For `broad`, follow the raw-data-ready and cleaning-keyword flow below. For `exact`, finish the same complete raw export, then skip automatic cleaning:
+
+1. Run `scripts/prepare_manual_review.py --input raw.xlsx --output manual-review.xlsx`. Preserve every source row, order and value; do not invoke `clean_market_workbook.py`, title filtering, normalization or automatic removal.
+2. Run `scripts/embed_cleaned_images.py --input manual-review.xlsx --output cleaned.xlsx --cache-dir <this-task-image-cache>`. Embed images in the image column for every product, retaining URLs. Failed downloads retain rows with explicit failure reasons.
+3. Run `scripts/prepare_manual_review.py --input raw.xlsx --output cleaned.xlsx --verify`. Copy its actual JSON output into `summary.manual_review_audit`. On failure, do not declare review-ready. Disclose failed image rows; a nonempty workbook with zero embedded images is rejected.
+4. Return only `cleaned_xlsx` at the assigned cleaned upload target, `status: awaiting_review`, `stage: clean_review`. Ask the user to inspect embedded images, delete unrelated rows and upload the reviewed workbook. Do not require cleaning keywords. Stop. Run `validate_response.py collect_raw response.json --keyword-type exact`.
+
+The raw-only return below applies only to `broad`. Incomplete collection stops at `collect_partial` for both modes, before preparing a review workbook.
+
 Query the keyword market with SellerSprite `competitor_lookup`. **Fixed parameters are enforced by the collector itself**: `matchType=3` (exact 精准匹配) only — `matchType=2` is a fuzzy OR broad pool and the script refuses to start with it (empirically: `rebar stakes` mt2 = 19,876 rows of stakes/staples noise vs mt3 = 217 relevant rows); `size=100` and `variation=Y` are likewise enforced. Run `scripts/collect_market_workbook.py`, which:
 
 - namespaces every cached page under the **parameter hash** — `cache/sellersprite/competitor_lookup/{param_hash}/page-0001.json` — covering tool/keyword/marketplace/month/matchType/variation/size/returnFields/sort, so a parameter change can never read stale pages from an old keyword/month/site/matchType (manifest.json lives in the same namespace);

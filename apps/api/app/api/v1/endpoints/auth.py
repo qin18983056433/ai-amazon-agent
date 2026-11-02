@@ -5,7 +5,6 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
-from app.core.modules import user_module_permissions
 from app.core.security import create_access_token, hash_password, verify_password
 from app.db.session import get_db
 from app.models.user import User
@@ -20,6 +19,7 @@ from app.schemas.auth import (
     UserPublic,
 )
 from app.services.email_auth import EmailDeliveryError, normalize_email, send_verification_code, verify_email_code
+from app.services.permissions import get_effective_module_permissions
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -33,13 +33,15 @@ def _issue_token(db: Session, user: User) -> TokenResponse:
     return TokenResponse(access_token=token)
 
 
-def _public_user(user: User) -> UserPublic:
+def _public_user(user: User, db: Session) -> UserPublic:
+    module_permissions, permission_mode = get_effective_module_permissions(db, user)
     return UserPublic(
         id=user.id,
         username=user.username,
         email=user.email,
         is_superuser=user.is_superuser,
-        module_permissions=user_module_permissions(user),
+        module_permissions=module_permissions,
+        permission_mode=permission_mode,
         gpt_image_2_monthly_limit=user.gpt_image_2_monthly_limit,
         report_person_name=user.report_person_name,
     )
@@ -147,9 +149,12 @@ def bind_email(
     db.add(current)
     db.commit()
     db.refresh(current)
-    return _public_user(current)
+    return _public_user(current, db)
 
 
 @router.get("/me", response_model=UserPublic)
-def me(current: Annotated[User, Depends(get_current_user)]) -> UserPublic:
-    return _public_user(current)
+def me(
+    current: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> UserPublic:
+    return _public_user(current, db)

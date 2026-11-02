@@ -227,11 +227,12 @@ class SelectionWorkerReplayTests(unittest.TestCase):
         job = self.make_job(value)
         db = MagicMock()
         db.query.return_value.filter.return_value.first.return_value = job
+        db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = job
         base = 'app.services.market_research_service.'
         with ExitStack() as stack:
             stack.enter_context(patch(base + 'SessionLocal', return_value=db))
             stack.enter_context(patch(base + 'get_settings', return_value=SimpleNamespace(
-                market_research_cos_enabled=True, market_research_timeout_seconds=1)))
+                market_research_cos_enabled=True, market_research_timeout_seconds=1, market_research_async_runs_enabled=False)))
             stack.enter_context(patch(base + 'prepare_cos_transport', return_value=([], [])))
             call = stack.enter_context(patch(base + 'call_hermes_agent_json', return_value=value))
             network = stack.enter_context(patch('app.integrations.market_research_cos._service_post',

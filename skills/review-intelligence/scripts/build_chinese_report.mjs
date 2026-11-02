@@ -1,13 +1,12 @@
-﻿import fs from "node:fs/promises";
+import fs from "node:fs/promises";
 import path from "node:path";
-import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 
 const argv = process.argv.slice(2);
 const get = (name) => argv[argv.indexOf(`--${name}`) + 1];
 const modules = get("node-modules");
 if (!modules) throw new Error("--node-modules is required");
-const require = createRequire(path.join(modules, "package.json"));
-const { SpreadsheetFile, Workbook } = require("@oai/artifact-tool");
+const { SpreadsheetFile, Workbook } = await import(pathToFileURL(path.join(modules, "@oai", "artifact-tool", "dist", "artifact_tool.mjs")).href);
 const data = JSON.parse(await fs.readFile(get("input"), "utf8"));
 const evidenceId = row => String(row?.display_evidence_id || row?.stable_evidence_id || "");
 const confidenceForInsight = (type, count, rate) => {
@@ -263,7 +262,7 @@ const evidenceKeys = value => {
   const asins = new Set(String(value?.asin || "").split(/[、,\s]+/).filter(Boolean));
   const type = String(value?.type || value?.type_zh || "");
   const label = String(value?.canonical_en || value?.canonical_zh || "");
-  
+
   // 先按当前行的 label 匹配
   for (const row of evidenceRows) {
     if (asins.size && !asins.has(String(row.asin || ""))) continue;
@@ -271,7 +270,7 @@ const evidenceKeys = value => {
     if (label && String(row.canonical_en || row.canonical_zh || "") !== label) continue;
     const id = evidenceId(row); if (id) keys.add(String(id));
   }
-  
+
   // 如果是母标签聚合行，遍历所有子细标签，收集所有细标签的证据
   if (Array.isArray(value?.fine_labels) && value.fine_labels.length) {
     for (const fineLabel of value.fine_labels) {
@@ -293,7 +292,7 @@ const evidenceKeys = value => {
       }
     }
   }
-  
+
   return [...keys];
 };
 const keywordTokens = value => new Set((String(value || "").toLowerCase().match(/[a-z0-9]+|[\u4e00-\u9fff]{2,}/g) || []).map(token=>token.length > 4 && token.endsWith("s") ? token.slice(0,-1) : token));
@@ -710,11 +709,11 @@ for (const x of aggregates) {
   if (!variantByAsin.has(String(x.asin)) || !fiveDimensionNames[x.type]) continue;
   const variant = variantByAsin.get(String(x.asin));
   const attrs = variantAttributeMap.get(String(variant?.子ASIN || "")) || new Map();
-  
+
   // 生成型号组合 key（形状+长度+直径+数量+颜色等所有属性拼起来）
   const attrValues = attributeFields.map(f=>attrs.get(f)||"");
   const groupKey = attrValues.join("|");
-  
+
   if (!variantGroupMap.has(groupKey)) {
     variantGroupMap.set(groupKey, {
       asins: new Set(),
@@ -731,11 +730,11 @@ for (const x of aggregates) {
   if (variant?.父体ASIN) group.parentAsins.add(variant.父体ASIN);
   if (variant?.商品标题) group.titles.add(variant.商品标题);
   group.totalReviews = Math.max(group.totalReviews, Number(x.review_total || 0));
-  
+
   // 收集五维类型的提及数
   const typeName = fiveDimensionNames[x.type];
   group.typeStats.set(typeName, (group.typeStats.get(typeName)||0) + Number(x.mention_count||0));
-  
+
   // 收集 TOP 标签
   group.topLabels.push({name: displayLabel(x), count: Number(x.mention_count||0), type: typeName});
 }
@@ -772,15 +771,15 @@ const variantComparisonEntries = [...variantGroupMap.values()].map(group=>{
   const asinList = [...group.asins].sort();
   const parentList = [...group.parentAsins].sort();
   const titleList = [...group.titles].sort();
-  
+
   // TOP 3 标签
   const topLabels = group.topLabels.sort((a,b)=>b.count-a.count).slice(0,3).map(x=>`${x.name}（${x.count}次）`).join("、") || "暂无评论分析";
-  
+
   // 各五维的提及数
   const painCount = group.typeStats.get("痛点") || 0;
   const goodCount = group.typeStats.get("卖点") || 0;
   const unmetCount = group.typeStats.get("未满足需求") || 0;
-  
+
   const row = [
     "同型号跨ASIN合并",
     parentList.join("、"),
@@ -796,7 +795,7 @@ const variantComparisonEntries = [...variantGroupMap.values()].map(group=>{
     group.unanalysed ? "低（风险提示）" : "中",
     titleList[0] || ""
   ];
-  
+
   return {item: {
     asin: asinList.join("、"),
     type: "variant_group",
@@ -1360,7 +1359,7 @@ if (aggregates.length) {
 //     });
 //     return {headerRow,dataStartRow,endRow,evidenceCount,totalColumns:finalHeaders.length};
 //   };
-// 
+//
 //   let nextRow = 1;
 //   if (false) {
 //     const headers = ["场景英文","场景中文","视觉关键词","人群受众","人群画像（评论场景依据）","唯一提及数","原始加权提及数","核心搜索词","ABA排名","涉及ASIN","置信度"];
@@ -1643,4 +1642,3 @@ const salesCheck = !inspectEnabled
     : {ndjson:"未生成ASIN销量分析：没有可用销量数据"});
 const errors = inspectEnabled ? await workbook.inspect({ kind: "match", searchTerm: "#REF!|#DIV/0!|#VALUE!|#NAME\\?|#N/A", options: { useRegex: true, maxResults: 100 }, summary: "公式错误扫描" }) : inspectNote;
 console.log(JSON.stringify({check:check.ndjson,salesCheck:salesCheck.ndjson,errors:errors.ndjson,sheets:workbook.worksheets.items.map(x=>x.name)},null,2));
-

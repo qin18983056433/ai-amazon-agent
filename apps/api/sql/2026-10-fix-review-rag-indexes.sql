@@ -22,4 +22,5 @@ ORDER BY COALESCE(parent_asin, asin), content_hash,
 CREATE INDEX IF NOT EXISTS idx_review_chunks_text_normalized_trgm
     ON review_chunks USING gin (text_normalized gin_trgm_ops);
 
-DROP TABLE IF EXISTS review_chunks_embedding_backup;
+-- Preserve any historical embedding backup table. Backup retention is an
+-- operator decision, not an implicit side effect of an index migration.

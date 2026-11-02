@@ -14,6 +14,8 @@ The raw workbook keeps column B empty and does not contain drawing objects. `商
 
 ## Cleaned workbook
 
+Exact-keyword exception: prepare this workbook from the complete raw file with `prepare_manual_review.py`, then embed images. Preserve all original source columns, values and ASIN order; do not run automatic cleaning or require cleaning keywords. The sheet is named `清洗结果` for compatibility with the human-reviewed upload. Only image status metadata is appended. Verify against the original raw file after embedding. Image failures remain explicit and never remove rows. Broad-keyword cleaning continues to follow the rules below.
+
 - Preserve the same 38 source columns and append audit fields rather than deleting source evidence.
 - Column B contains one image anchored to the matching product row when download succeeds.
 - Keep `商品主图URL` even after embedding.

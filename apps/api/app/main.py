@@ -6,8 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
 from app.core.config import get_settings
-from app.db.session import engine, init_db
+from app.db.session import init_db
 from app.services.market_research_service import recover_incomplete_jobs
+from app.services.market_research_execution import stop_polling
 from app.services.flux_image_jobs import recover_incomplete_flux_jobs
 from app.services.review_rag.schema import ensure_review_rag_schema
 from app.db.rag_session import engine as rag_engine
@@ -52,8 +53,13 @@ async def lifespan(_: FastAPI):
             except Exception as exc:  # noqa: BLE001
                 print(f"COS maintenance failed: {exc}")
             await asyncio.sleep(max(3600, int(settings.review_cos_cleanup_interval_seconds)))
-    asyncio.create_task(_review_cos_maintenance())
-    yield
+    maintenance_task = asyncio.create_task(_review_cos_maintenance())
+    try:
+        yield
+    finally:
+        maintenance_task.cancel()
+        await asyncio.gather(maintenance_task, return_exceptions=True)
+        stop_polling()
 
 
 def create_app() -> FastAPI:

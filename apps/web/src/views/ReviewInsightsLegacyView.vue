@@ -1116,10 +1116,3 @@ tr.clickable:hover { background: rgba(37,99,235,.14); }
 .synth-chip { display: inline-block; margin: 2px 6px 2px 0; padding: 3px 10px; border-radius: 999px; background: rgba(37,99,235,.14); border: 1px solid rgba(96,165,250,.28); font-size: 12px; }
 .asin-syn-card { border: 1px solid rgba(148,163,184,.16); border-radius: 14px; padding: 12px 14px; background: rgba(2,6,23,.35); margin: 10px 0; }
 </style>
-
-
-
-
-
-
-

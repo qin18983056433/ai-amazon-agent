@@ -177,8 +177,6 @@ function clearAction() {
 </template>
 
 <style scoped>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Noto+Sans+SC:wght@400;500;700;800;900&display=swap');
-
 .agent-shell {
   --surface: rgba(15, 23, 42, 0.86);
   --border: rgba(148, 163, 184, 0.18);

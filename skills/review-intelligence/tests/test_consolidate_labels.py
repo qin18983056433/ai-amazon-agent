@@ -162,7 +162,7 @@ def test_invalid_mapping_shape_retries_then_stops(monkeypatch):
     with pytest.raises(MODULE.ProviderOutputError):
         MODULE.consolidate_type(transport, "model", "selling_point", rows, 10)
 
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 def test_retry_adds_validation_repair_instruction(monkeypatch):
@@ -305,7 +305,11 @@ def test_partial_type_cache_reuses_complete_types_across_continuation_models(tmp
     assert MODULE._partial_model_provenance(path, loaded, "flash") == {"scenario": "pro"}
 
 
-def test_taxonomy_then_constrained_assignment_reduces_output_vocabulary():
+def test_taxonomy_then_constrained_assignment_reduces_output_vocabulary(monkeypatch):
+    # This test covers taxonomy/assignment/reconciliation; newer optional audits
+    # have their own transport contract and are tested separately below.
+    monkeypatch.setattr(MODULE, '_audit_parent_breadth', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(MODULE, '_split_broadest_parent', lambda *_args, **_kwargs: None)
     rows = [{"label_id": f"id-{index}", "fine_label_en": f"label {index}", "fine_label_zh": f"标签{index}", "mention_count": 1, "samples": []} for index in range(12)]
     calls = []
 
@@ -315,12 +319,12 @@ def test_taxonomy_then_constrained_assignment_reduces_output_vocabulary():
         if "source_parents" in payload:
             return response(__import__("json").dumps({
                 "parents": [
-                    {"parent_id": "durability", "parent_en": "durability", "parent_zh": "坚固耐用"},
-                    {"parent_id": "ease", "parent_en": "ease of use", "parent_zh": "易于使用"},
+                    {"parent_id": row["parent_id"], "parent_en": row["parent_en"], "parent_zh": row["parent_zh"]}
+                    for row in payload["source_parents"]
                 ],
                 "mappings": [
-                    {"source_parent_id": "durability", "parent_id": "durability"},
-                    {"source_parent_id": "ease", "parent_id": "ease"},
+                    {"source_parent_id": row["parent_id"], "parent_id": row["parent_id"]}
+                    for row in payload["source_parents"]
                 ],
             }))
         if "parents" not in payload:
@@ -328,8 +332,9 @@ def test_taxonomy_then_constrained_assignment_reduces_output_vocabulary():
                 {"parent_id": "durability", "parent_en": "durability", "parent_zh": "坚固耐用"},
                 {"parent_id": "ease", "parent_en": "ease of use", "parent_zh": "易于使用"},
             ]}))
+        parent_ids = [row["parent_id"] for row in payload["parents"]]
         return response(__import__("json").dumps({"mappings": [
-            {"label_id": row["label_id"], "parent_id": "durability" if index < 8 else "ease"}
+            {"label_id": row["label_id"], "parent_id": parent_ids[0] if index < 8 else parent_ids[1]}
             for index, row in enumerate(payload["labels"])
         ]}))
 
@@ -342,6 +347,8 @@ def test_taxonomy_then_constrained_assignment_reduces_output_vocabulary():
 
 def test_failed_reconciliation_keeps_validated_initial_taxonomy(monkeypatch):
     monkeypatch.setattr(MODULE.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(MODULE, '_audit_parent_breadth', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(MODULE, '_split_broadest_parent', lambda *_args, **_kwargs: None)
     rows = [
         {"label_id": f"id-{index}", "fine_label_en": f"scene {index}",
          "fine_label_zh": f"场景{index}", "mention_count": 1, "samples": []}
@@ -368,8 +375,9 @@ def test_failed_reconciliation_keeps_validated_initial_taxonomy(monkeypatch):
                 {"parent_id": "fence", "parent_en": "Fence securing", "parent_zh": "围栏固定"},
                 {"parent_id": "garden", "parent_en": "Garden support", "parent_zh": "花园支撑"},
             ]}))
+        parent_ids = [row["parent_id"] for row in payload["parents"]]
         return response(__import__("json").dumps({"mappings": [
-            {"label_id": row["label_id"], "parent_id": "fence" if index < 4 else "garden"}
+            {"label_id": row["label_id"], "parent_id": parent_ids[0] if index < 4 else parent_ids[1]}
             for index, row in enumerate(payload["labels"])
         ]}))
 
@@ -379,6 +387,24 @@ def test_failed_reconciliation_keeps_validated_initial_taxonomy(monkeypatch):
     assert {row["parent_zh"] for row in mappings} == {"围栏固定", "花园支撑"}
     assert all(row["reconciliation_fallback"] is True for row in mappings)
     assert len(calls) == 4  # taxonomy + assignment + two bounded reconciliation attempts
+
+
+def test_breadth_audit_cannot_merge_or_drop_parents(monkeypatch):
+    monkeypatch.setattr(MODULE.time, 'sleep', lambda _seconds: None)
+    parents = [{'parent_id': 'a', 'parent_en': 'Garden', 'parent_zh': '花园'}, {'parent_id': 'b', 'parent_en': 'Fence', 'parent_zh': '围栏'}]
+    def transport(request, _timeout):
+        payload = __import__('json').loads(request['messages'][1]['content'])
+        assert payload['parents'] == parents
+        return response(__import__('json').dumps({'parents': parents[:1]}))
+    with pytest.raises(MODULE.ProviderOutputError, match='merged or dropped'):
+        MODULE._audit_parent_breadth(transport, 'model', 'scenario', parents, 10)
+
+
+def test_small_taxonomy_allows_singletons_but_preserves_all_assignments():
+    rows = [{'label_id': str(i), 'fine_label_en': f'label{i}', 'fine_label_zh': f'标签{i}'} for i in range(10)]
+    parents = [{'parent_id': str(i), 'parent_en': f'group{i}', 'parent_zh': f'组{i}'} for i in range(10)]
+    mappings = [{'label_id': str(i), 'parent_id': str(i)} for i in range(10)]
+    assert MODULE._validated_bucket_quality(rows, mappings, parents) == mappings
 
 
 def test_parent_reconciliation_merges_same_job_with_location_or_outcome_detail():
@@ -433,12 +459,13 @@ def test_large_label_set_assigns_in_bounded_chunks():
             call_sizes.append(len(labels))
             return response('{"parents":[{"parent_id":"p","parent_en":"shared","parent_zh":"共同母标签"}]}')
         call_sizes.append(len(labels))
+        parent_id = payload["parents"][0]["parent_id"]
         return response(__import__("json").dumps({"mappings": [
-            {"label_id": row["label_id"], "parent_id": "p"} for row in labels
+            {"label_id": row["label_id"], "parent_id": parent_id} for row in labels
         ]}))
 
     mappings = MODULE.consolidate_type(transport, "model", "selling_point", rows, 10)
-    assert call_sizes == [60, 1, 2, 20, 20, 20, 1]
+    assert call_sizes == [60, 1, 20, 20, 20, 1]
     assert len(mappings) == len(rows)
     assert {row["label_id"] for row in mappings} == {row["label_id"] for row in rows}
     assert {row["parent_zh"] for row in mappings} == {"共同母标签"}
@@ -462,8 +489,9 @@ def test_safe_mode_uses_smaller_taxonomy_and_assignment_chunks():
             taxonomy_sizes.append(len(labels))
             return response('{"parents":[{"parent_id":"p","parent_en":"shared","parent_zh":"共同母标签"}]}')
         assignment_sizes.append(len(labels))
+        parent_id = payload["parents"][0]["parent_id"]
         return response(__import__("json").dumps({"mappings": [
-            {"label_id": row["label_id"], "parent_id": "p"} for row in labels
+            {"label_id": row["label_id"], "parent_id": parent_id} for row in labels
         ]}))
 
     mappings = MODULE.consolidate_type(
@@ -501,7 +529,8 @@ def test_model_requests_exclude_evidence_samples_and_bound_output():
         payload = __import__("json").loads(request["messages"][1]["content"])
         if "parents" not in payload:
             return response('{"parents":[{"parent_id":"fence","parent_en":"securing fences","parent_zh":"固定围栏设施"}]}')
-        return response('{"mappings":[{"label_id":"id-1","parent_id":"fence"}]}')
+        parent_id = payload["parents"][0]["parent_id"]
+        return response(__import__("json").dumps({"mappings": [{"label_id": "id-1", "parent_id": parent_id}]}))
 
     MODULE.consolidate_type(transport, "model", "scenario", rows, 10)
 
@@ -535,7 +564,7 @@ def test_taxonomy_prompt_explicitly_forbids_empty_parents():
     parents = MODULE._taxonomy_request(transport, "model", "selling_point", rows, 10)
 
     assert parents[0]["parent_id"] == "durability"
-    assert captured["required_output"]["minimum_parent_count"] == 1
+    assert MODULE._minimum_parents('selling_point', len(rows)) == 1
     assert captured["required_output"]["parents_must_not_be_empty"] is True
 
 
@@ -557,14 +586,14 @@ def test_identity_taxonomy_is_rejected_for_nontrivial_input(monkeypatch):
 def test_bucket_quality_rejects_fragmented_singleton_heavy_mapping():
     rows = [
         {"label_id": f"id-{index}", "fine_label_en": f"fine {index}", "fine_label_zh": f"细标签{index}"}
-        for index in range(10)
+        for index in range(100)
     ]
     parents = [
         {"parent_id": f"p{index}", "parent_en": f"group {index}", "parent_zh": f"分组{index}"}
-        for index in range(6)
+        for index in range(70)
     ]
     mappings = [
-        {"label_id": row["label_id"], "parent_id": f"p{min(index, 5)}"}
+        {"label_id": row["label_id"], "parent_id": f"p{min(index, 69)}"}
         for index, row in enumerate(rows)
     ]
 

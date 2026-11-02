@@ -519,4 +519,3 @@ def refresh_asin_cache(job_id: str, asin: str, current_user: User = Depends(get_
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f'刷新缓存失败: {exc}') from exc
-

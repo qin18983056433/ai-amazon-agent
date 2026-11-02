@@ -71,6 +71,19 @@ class SkillCatalogTests(unittest.TestCase):
             content = skill_file_endpoint('market-operations-research', 'SKILL.md', admin)
             self.assertIn('market-operations-research', content['content'])
 
+    def test_production_catalog_root_resolves_both_skill_families(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app_root = Path(directory) / 'app'
+            catalog_root = app_root / 'hermes-skills'
+            for name, entry in SKILL_CATALOG.items():
+                skill_root = app_root / Path(entry['path'])
+                skill_root.mkdir(parents=True)
+                (skill_root / 'SKILL.md').write_text(f'# {name}\n', encoding='utf-8')
+            settings = SimpleNamespace(skill_catalog_root=str(catalog_root))
+            with patch('app.services.skill_catalog.get_settings', return_value=settings):
+                items = list_skill_summaries()
+            self.assertEqual([item['name'] for item in items], list(SKILL_CATALOG))
+
     def _settings_patches(self):
         settings = SimpleNamespace(skill_catalog_root=str(self.root), skill_management_root=str(self.management_root))
         return (

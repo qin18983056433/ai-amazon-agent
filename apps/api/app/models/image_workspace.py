@@ -27,6 +27,8 @@ class ImageJob(Base):
     size: Mapped[str] = mapped_column(String(32), nullable=False, default='auto')
     n: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     input_images_json: Mapped[str] = mapped_column(Text, nullable=False, default='[]')
+    operation: Mapped[str] = mapped_column(String(32), nullable=False, default='generate')
+    mask_image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     output_images_json: Mapped[str] = mapped_column(Text, nullable=False, default='[]')
     model_requested: Mapped[str] = mapped_column(String(64), nullable=False, default='gpt-image-2-dev')
     model_used: Mapped[str] = mapped_column(String(64), nullable=False, default='gpt-image-2-dev')

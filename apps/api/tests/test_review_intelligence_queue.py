@@ -110,8 +110,14 @@ def test_overview_summary_combines_same_parent_label_across_asins():
 
     summary = jobs._build_summary(payload)
 
-    assert summary["top_pains"] == [{"name": "容易弯曲", "count": 15, "rate": 0.15}]
-    assert summary["top_scenes"] == [{"name": "固定围栏", "count": 15, "rate": 0.15}]
+    assert summary["top_pains"][0] == {
+        "name": "容易弯曲", "count": 15, "rate": 1.0,
+        "reason": "", "type": "pain_point", "fine_labels": [],
+    }
+    assert summary["top_scenes"][0] == {
+        "name": "固定围栏", "count": 15, "rate": 1.0,
+        "reason": "", "type": "scenario", "fine_labels": [],
+    }
     assert summary["kpis"]["core_scenes"] == 1
 
 
@@ -128,7 +134,9 @@ def test_overview_top_keeps_product_and_competitor_combined_when_zh_translation_
     summary = jobs._build_summary(payload)
 
     assert summary["kpis"]["core_scenes"] == 2
-    assert summary["top_scenes"][0] == {"name": "宠物围栏固定", "count": 20, "rate": 0.2}
+    assert summary["top_scenes"][0]["name"] == "宠物围栏固定"
+    assert summary["top_scenes"][0]["count"] == 20
+    assert summary["top_scenes"][0]["rate"] == 20 / 29
     assert summary["top_scenes"][1]["name"] == "边界标记"
 
 

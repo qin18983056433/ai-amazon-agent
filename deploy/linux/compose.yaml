@@ -8,8 +8,7 @@ x-logging: &default-logging
 
 services:
   postgres:
-    # 带 pgvector 扩展，同时支撑主业务库与评论分析 RAG 知识库
-    image: ${DOCKER_REGISTRY:-docker.m.daocloud.io}/pgvector/pgvector:pg17
+    image: ${DOCKER_REGISTRY:-docker.m.daocloud.io}/library/postgres:18-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-agent}
@@ -17,6 +16,25 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-amazon_agent}
     volumes:
       - postgres-data-v18:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - backend
+    logging: *default-logging
+
+  rag-kb:
+    image: ${DOCKER_REGISTRY:-docker.m.daocloud.io}/pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${REVIEW_RAG_POSTGRES_DB:-amazon_agent_rag}
+    volumes:
+      - rag-kb-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
@@ -63,7 +81,11 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-amazon_agent}
-      REVIEW_RAG_DATABASE_URL: ${REVIEW_RAG_DATABASE_URL:-postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-amazon_agent}}
+      REVIEW_RAG_DATABASE_URL: ${REVIEW_RAG_DATABASE_URL:-postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD}@rag-kb:5432/${REVIEW_RAG_POSTGRES_DB:-amazon_agent_rag}}
+      REVIEW_INTELLIGENCE_SKILL_ROOT: /app/skills/review-intelligence
+      REVIEW_INTELLIGENCE_ALEX_SKILL_ROOT: /app/skills/amazon-alexa-qa
+      REVIEW_INTELLIGENCE_NODE: /usr/bin/node
+      REVIEW_INTELLIGENCE_NODE_MODULES: ${REVIEW_INTELLIGENCE_NODE_MODULES:-}
       CORS_ORIGINS: https://agent.csleping.com,http://127.0.0.1:18080
       REPORTS_SERVICE_BASE_URL: ${REPORTS_SERVICE_BASE_URL:-http://host.docker.internal:8001}
       MARKET_RESEARCH_ARTIFACT_DIR: /app/data/market-research
@@ -91,6 +113,9 @@ services:
       - host.docker.internal:host-gateway
     depends_on:
       postgres:
+        condition: service_healthy
+        restart: true
+      rag-kb:
         condition: service_healthy
         restart: true
       cos-upload:
@@ -183,7 +208,9 @@ services:
     profiles: ["tunnel"]
     restart: unless-stopped
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
-    command: ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "run"]
+    # HTTP/2 is more reliable than QUIC on this host's constrained UDP path.
+    # QUIC repeatedly timed out and could not obtain its requested receive buffer.
+    command: ["tunnel", "--no-autoupdate", "--protocol", "http2", "--config", "/etc/cloudflared/config.yml", "run"]
     volumes:
       - ./cloudflared:/etc/cloudflared:ro
     depends_on:
@@ -204,3 +231,4 @@ networks:
 
 volumes:
   postgres-data-v18: {}
+  rag-kb-data: {}

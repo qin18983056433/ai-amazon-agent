@@ -1311,6 +1311,8 @@ def cleanup_expired_review_artifacts(retention_days: int | None = None) -> dict[
     """清理超过保留期的历史任务：COS 产物和本地目录一起删除，不留空壳记录。"""
     settings = get_settings()
     days = int(retention_days if retention_days is not None else settings.review_cos_retention_days)
+    if days <= 0:
+        return {"expired": 0, "failed": 0}
     cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, days))
     jobs_root = _root() / "jobs"
     removed = 0
@@ -12465,5 +12467,3 @@ def chat_about_job_stream(job_id: str, question: str, reasoning: bool = False, m
 def chat_about_job(job_id: str, question: str, reasoning: bool = False, model_choice: str = 'local_qwen') -> str:
     """兼容旧调用：聚合流式分片并返回完整回答。"""
     return "".join(chat_about_job_stream(job_id, question, reasoning, model_choice)).strip()
-
-

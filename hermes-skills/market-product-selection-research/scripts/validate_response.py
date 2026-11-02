@@ -65,7 +65,7 @@ def validate_artifact(item: Any, expected_type: str, expected_suffix: str, path:
     return errors
 
 
-def validate(action: str, response: Any) -> list[str]:
+def validate(action: str, response: Any, keyword_type: str = 'broad') -> list[str]:
     if not isinstance(response, dict):
         return ['$: response must be a JSON object']
     errors = [f'$.{key}: missing' for key in sorted(REQUIRED_KEYS - response.keys())]
@@ -77,6 +77,16 @@ def validate(action: str, response: Any) -> list[str]:
     # collect_raw 结局分派：stage=collect_partial 表示分页未完整，禁止产物
     if action == 'collect_raw' and response.get('stage') == 'collect_partial':
         expected_status, expected_stage, expected_artifacts, message_fragment = COLLECT_PARTIAL_CONTRACT
+    elif action == 'collect_raw' and keyword_type == 'exact':
+        expected_status, expected_stage, expected_artifacts, message_fragment = (
+            'awaiting_review', 'clean_review', [('cleaned_xlsx', 'cleaned.xlsx')], '人工审核'
+        )
+        summary = response.get('summary')
+        audit = summary.get('manual_review_audit') if isinstance(summary, dict) else None
+        if not isinstance(audit, dict) or audit.get('automatic_cleaning_applied') is not False or any(
+            audit.get(key) is not True for key in ('source_values_preserved', 'asin_order_preserved', 'images_verified')
+        ):
+            errors.append('$.summary.manual_review_audit: verified source preservation and image audit required')
     elif action == 'accept_data_review' and response.get('stage') == 'data_review':
         expected_status, expected_stage, expected_artifacts, message_fragment = (
             'needs_input', 'data_review', [], ''
@@ -149,9 +159,10 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=tuple(ACTION_CONTRACTS))
     parser.add_argument('response_json', type=Path)
+    parser.add_argument('--keyword-type', choices=('exact', 'broad'), default='broad')
     args = parser.parse_args()
     response = json.loads(args.response_json.read_text(encoding='utf-8'))
-    errors = validate(args.action, response)
+    errors = validate(args.action, response, args.keyword_type)
     print(json.dumps({'valid': not errors, 'errors': errors}, ensure_ascii=False, indent=2))
     return 0 if not errors else 1
 

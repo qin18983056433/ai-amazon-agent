@@ -22,6 +22,10 @@ def test_auto_plan_requires_confirmation_before_launch(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "_job_dir", lambda _job_id: tmp_path)
     monkeypatch.setattr(jobs, "_alex_auto_plan_context", lambda *_args: {"product_asin": "B000000001"})
     monkeypatch.setattr(jobs, "request_alex_question_plan", lambda _context: ["购买前最担心什么？", "适合哪些场景？"])
+    # Use a deterministic local planner fixture; never call a real LLM in this test.
+    monkeypatch.setattr(jobs, "generate_alex_question_set", lambda *_args, **_kwargs: {
+        "items": [{"问题": "购买前最担心什么？"}, {"问题": "适合哪些场景？"}],
+    })
     launched = []
     monkeypatch.setattr(jobs, "_launch_alex_auto", lambda job_id: launched.append(job_id))
 
@@ -196,8 +200,15 @@ def test_auto_collects_incrementally_and_keeps_selected_model(monkeypatch, tmp_p
 def test_auto_stops_after_gateway_disconnect_and_preserves_pending(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "_job_dir", lambda _job_id: tmp_path)
     monkeypatch.setattr(jobs, "_root", lambda: tmp_path)
-    monkeypatch.setattr(jobs, "_alex_gateway_preflight", lambda: (True, "ok"))
+    gateway_checks = iter([
+        (True, "ok"),
+        (False, "disconnected"),
+        (False, "disconnected"),
+        (False, "disconnected"),
+    ])
+    monkeypatch.setattr(jobs, "_alex_gateway_preflight", lambda: next(gateway_checks))
     monkeypatch.setattr(jobs, "_alex_cross_process_gate", lambda _job_id: contextlib.nullcontext())
+    monkeypatch.setattr(jobs.time, "sleep", lambda _seconds: None)
     calls = []
 
     def disconnected(_job_id, item, _question, _state=None):
@@ -260,7 +271,10 @@ def test_resume_keeps_completed_questions_and_requeues_only_unfinished(monkeypat
     saved = json.loads(jobs._alex_auto_state_path("job-1").read_text(encoding="utf-8"))
     assert saved["questions"][0]["status"] == "completed"
     assert saved["questions"][1]["status"] == "pending"
-    assert saved["questions"][1]["attempts"] == 2
+    # Explicit resume starts a fresh bounded retry window while preserving
+    # completed answers. Historical failures remain in the audit log rather
+    # than consuming the new window's three attempts.
+    assert saved["questions"][1]["attempts"] == 0
     assert result["completed"] == 1
     assert launched == ["job-1"]
 

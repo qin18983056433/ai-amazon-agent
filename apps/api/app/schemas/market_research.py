@@ -83,6 +83,7 @@ class OperationsResearchContinue(BaseModel):
 
 class ProductSelectionResearchCreate(BaseModel):
     product_name: str = Field(..., min_length=1, max_length=255)
+    keyword_type: Literal['exact', 'broad'] = 'broad'
     marketplace: str = Field(default='US')
     asin: str | None = Field(default=None, max_length=10)
     category: str | None = Field(default=None, max_length=255)
@@ -160,6 +161,7 @@ class MarketResearchJobResponse(BaseModel):
     error_message: str | None = None
     error_code: str | None = None
     retryable: bool | None = None
+    execution: dict[str, Any] = Field(default_factory=dict)
     skill_name: str | None = None
     skill_version: str | None = None
     skill_sha256: str | None = None

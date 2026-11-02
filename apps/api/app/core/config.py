@@ -6,6 +6,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    # Read-only model-host telemetry; never used to load/unload models.
+    compute_metrics_url: str = ""
+    compute_metrics_token: str = ""
+    compute_metrics_token_file: str = ""
+    compute_monitor_timeout_seconds: float = 3.0
+    compute_monitor_cache_seconds: float = 10.0
+
     database_url: str = "postgresql://agent:agent_dev_change_me@127.0.0.1:5432/amazon_agent"
     secret_key: str = "dev-only-change-in-production"
     access_token_expire_minutes: int = 60 * 24 * 7
@@ -35,9 +42,13 @@ class Settings(BaseSettings):
 
     # ---- 市场调研 ----
     market_research_timeout_seconds: int = 1800
+    # Selection jobs use the existing Hermes /runs API, not a long-lived POST.
+    market_research_async_runs_enabled: bool = True
     market_research_artifact_dir: str = "./data/market-research"
     market_research_upload_dir: str = "./data/market-research/uploads"
     market_research_hermes_upload_dir: str = ""
+    market_research_hermes_artifact_dir: str = "/home/leping/.hermes/artifacts"
+    market_research_artifact_mirror_dir: str = ""
     market_research_cos_enabled: bool = False
     market_research_cos_service_base_url: str = "http://192.168.10.12:8899"
     market_research_cos_internal_token: str = ""
@@ -98,9 +109,6 @@ class Settings(BaseSettings):
     review_intelligence_cloud_job_limit: int = 1
     review_intelligence_total_job_limit: int = 2
     review_intelligence_queue_poll_seconds: float = 1.0
-    # 市场调研artifact配置，默认空，从本地读取
-    market_research_hermes_artifact_dir: str = ""
-    market_research_artifact_mirror_dir: str = ""
     review_intelligence_average_job_minutes: int = 20
     # ---- 评论分析 RAG 知识库（pgvector 向量检索）----
     # 独立库 URL：留空则回退主库 database_url。生产可指向带 pgvector 的库。
@@ -140,10 +148,10 @@ class Settings(BaseSettings):
     review_intelligence_alex_skill_root: str = "skills/amazon-alexa-qa"
     # Skill 管理相关
     skill_catalog_root: str = ""
-    skill_management_root: str = ""
-    skill_manager_base_url: str = ""
+    skill_management_root: str = "./data/skill-management"
+    skill_manager_base_url: str = "http://hermes-skill-manager:8787"
     skill_manager_internal_token: str = ""
-    skill_manager_timeout_seconds: int = 10
+    skill_manager_timeout_seconds: int = 120
     skill_git_sync_enabled: bool = False
     skill_git_github_token: str = ""
     skill_git_repository: str = "amazonAgent/leping"

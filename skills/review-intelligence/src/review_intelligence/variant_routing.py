@@ -368,7 +368,7 @@ def normalize_filter_attributes(value: Any) -> list[dict[str, str]]:
                 field, display_value = "形状", f"{raw_value.upper()}型"
             elif re.search(r"color|colour", base, re.I) and re.fullmatch(r"[A-Za-z]", raw_value) and any(len(str(item).strip()) > 1 for item in options):
                 continue
-        if field:
+        if field and not re.fullmatch(r"尺寸\d+", field):
             field = _canonical_attribute_name(field, canonical_hint or field)
         if not field or not display_value:
             continue

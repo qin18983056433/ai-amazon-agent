@@ -5,4 +5,3 @@ interface:
   default_prompt: "Use $review-intelligence to prepare these Amazon review files for evidence-linked analysis."
 policy:
   allow_implicit_invocation: true
-

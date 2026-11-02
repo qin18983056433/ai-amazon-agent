@@ -1,13 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 
 const argv = process.argv.slice(2);
 const get = (name) => argv[argv.indexOf(`--${name}`) + 1];
 const modules = get("node-modules") || process.env.ARTIFACT_TOOL_NODE_MODULES;
 if (!modules) throw new Error("--node-modules is required");
-const require = createRequire(path.join(modules, "package.json"));
-const { FileBlob, SpreadsheetFile } = require("@oai/artifact-tool");
+const { FileBlob, SpreadsheetFile } = await import(pathToFileURL(path.join(modules, "@oai", "artifact-tool", "dist", "artifact_tool.mjs")).href);
 
 const workbook = await SpreadsheetFile.importXlsx(await FileBlob.load(get("input")));
 const outputDir = get("render-dir");

@@ -96,8 +96,8 @@ def test_markdown_groups_asins_as_parent_with_analyzed_children():
         ],
     }
     report = build_markdown(payload)
-    assert "产品：PARENT0001（CHILDP001、CHILDP002）" in report
-    assert "竞品：PARENT0002（CHILDC001、CHILDC002）；SOLO00001" in report
+    assert "PARENT0001（CHILDP001、CHILDP002）" in report
+    assert "PARENT0002（CHILDC001、CHILDC002）；SOLO00001" in report
     assert "未归属" not in report
 
 
@@ -125,7 +125,7 @@ def test_deduplicate_by_content_hash():
         "content_hash": kept[0].content_hash,
         "source_file": "sample.xlsx",
         "source_row": 3,
-        "reason": "content_hash",
+        "reason": "content_fingerprint",
     }]
 
 
@@ -548,8 +548,9 @@ def test_extract_v6_requires_a_compatible_15_dimension_code():
 
     invalid = json.loads(json.dumps(valid))
     invalid["reviews"][0]["items"][0]["dimension_code"] = "V01"
-    with pytest.raises(ProviderProtocolError, match="incompatible"):
-        InternalLLMProvider._validate_output("batch", [review], invalid, require_dimension=True)
+    parsed = InternalLLMProvider._validate_output("batch", [review], invalid, require_dimension=True)
+    assert parsed["reviews"][0]["items"] == []
+    assert parsed["rejected_dimension_items"] == 1
 
 
 def test_15_dimension_summary_counts_unique_reviews_without_changing_five_dimensions():
@@ -844,7 +845,9 @@ def _internal_provider(response, transport=None):
     ), transport
 
 
-def test_internal_provider_builds_compact_request_and_validates_evidence():
+def test_internal_provider_builds_compact_request_and_validates_evidence(monkeypatch):
+    # Inspect the main extraction request, not the new separate persona pass.
+    monkeypatch.setenv('REVIEW_INTELLIGENCE_PERSONA_PASS', '0')
     review = _review("Used it on our camping trip and it stayed secure.")
     response = {
         "reviews": [
@@ -1077,7 +1080,8 @@ def test_internal_provider_requires_every_review():
         raise AssertionError("omitted review must be rejected")
 
 
-def test_internal_provider_repairs_only_missing_reviews():
+def test_internal_provider_repairs_only_missing_reviews(monkeypatch):
+    monkeypatch.setenv('REVIEW_INTELLIGENCE_PERSONA_PASS', '0')
     reviews = [_review("One", 2), _review("Two", 3)]
     calls = []
 
@@ -1093,6 +1097,21 @@ def test_internal_provider_repairs_only_missing_reviews():
     assert len(calls[1]) == 1
     assert output["repaired_missing_reviews"] == 1
     assert len(output["reviews"]) == 2
+
+
+def test_persona_pass_runs_separately_without_changing_review_coverage(monkeypatch):
+    monkeypatch.setenv('REVIEW_INTELLIGENCE_PERSONA_PASS', '1')
+    review = _review('Used it on our camping trip.')
+    calls = []
+    def transport(payload, _timeout):
+        calls.append(payload)
+        return {'reviews': [{'asin': review.asin, 'content_hash': review.content_hash, 'items': []}]}
+    provider, _ = _internal_provider({}, transport=transport)
+    result = provider.extract_batch('separate-persona', [review], timeout_seconds=10)
+    assert len(calls) == 2
+    assert 'You extract the persona' in calls[1]['messages'][0]['content']
+    assert len(result['reviews']) == 1
+    assert result['reviews'][0]['content_hash'] == review.content_hash
 
 
 class _EchoEmptyTransport:

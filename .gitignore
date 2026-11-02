@@ -17,6 +17,7 @@ apps/api/logs/
 apps/api/review_intelligence.db
 apps/web/logs/
 .local-logs/
+.deploy-artifacts/
 *.local
 deploy/linux/runtime/
 deploy/linux/cloudflared/

@@ -31,6 +31,7 @@ export interface MarketResearchJob {
   error_message: string | null
   error_code?: string | null
   retryable?: boolean | null
+  execution?: { state?: string; note?: string; last_checked_at?: string }
   started_at: string | null
   finished_at: string | null
   created_at: string
@@ -71,6 +72,7 @@ export interface ProductSelectionContinuePayload {
 
 export interface ProductSelectionPayload {
   product_name: string
+  keyword_type: 'exact' | 'broad'
   marketplace: string
   asin?: string
   category?: string
