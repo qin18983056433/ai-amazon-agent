@@ -282,6 +282,11 @@ def collect_evidence(run_dirs: list[str | Path], taxonomy_path: str | Path, labe
                         "visual_keywords": _derive_visual_keywords(item),
                         "audience": item.get("audience") or "",
                         "profile_evidence": item.get("profile_evidence") or "",
+                        "purchase_reason": bool(item.get("purchase_reason")),
+                        "purchase_reason_zh": (
+                            str(item.get("purchase_reason_zh") or "").strip()
+                            if item.get("purchase_reason") else ""
+                        ),
                         "validation_status": "同源证据已验证",
                     })
         for asin, _content_hash in analyzed_keys:

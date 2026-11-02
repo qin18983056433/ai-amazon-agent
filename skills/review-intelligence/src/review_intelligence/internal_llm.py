@@ -83,8 +83,10 @@ VOC_OUTPUT_SCHEMA = {
                                 "visual_keywords": {"type": "string", "maxLength": 160},
                                 "audience": {"type": "string", "maxLength": 120},
                                 "profile_evidence": {"type": "string", "maxLength": 240},
+                                "purchase_reason": {"type": "boolean"},
+                                "purchase_reason_zh": {"type": "string", "maxLength": 40},
                             },
-                            "required": ["type", "dimension_code", "raw_label", "evidence_quote", "canonical_en", "canonical_zh"],
+                            "required": ["type", "dimension_code", "raw_label", "evidence_quote", "canonical_en", "canonical_zh", "purchase_reason", "purchase_reason_zh"],
                             "additionalProperties": False,
                         },
                     },
@@ -438,6 +440,15 @@ class InternalLLMProvider(LLMProvider):
             "as the matching V-code when the review is positive. "
             "Boundary rule for P01: P01 (purchase role) is ONLY self-use, gift or business purchase. Identity labels "
             "such as Homeowner, Parent, Camper, Gardener, Contractor or Pet owner are P02 (actual user), never P01. "
+            "Optional field purchase_reason (boolean, default false): set it to true when the REVIEW "
+            "states an explicit purchase or replacement reason — the reviewer says they bought, replaced, "
+            "upgraded or needed something because of a problem or requirement (old ones bent, needed longer "
+            "ones, wanted a set with a hammer). Judge on the whole review, not only on the short quote, and "
+            "prefer an evidence_quote that contains that clause. Pain points about the previous product also "
+            "qualify. A general opinion about this product after use is false. "
+            "When purchase_reason is true, also fill purchase_reason_zh with a short buyer-intent phrase "
+            "of at most 20 Chinese characters, written as a goal rather than a defect name — e.g. "
+            "\"想要更抗弯的地钉\" instead of \"地钉弯曲\". "
             "Boundary rule for V03: V03 (value for money) is ONLY for price, cost, worth or budget judgements. "
             "Praise such as must-have, high quality, or includes useful accessories is V01 or V02, never V03. "
             "Boundary rule for missing parts: a missing accessory or an incomplete bundle is U03 (accessory or "
@@ -661,6 +672,10 @@ class InternalLLMProvider(LLMProvider):
                         "visual_keywords": str(item.get("visual_keywords") or "").strip(),
                         "audience": str(item.get("audience") or "").strip(),
                         "profile_evidence": str(item.get("profile_evidence") or "").strip(),
+                        "purchase_reason": bool(item.get("purchase_reason"))
+                        and bool(str(item.get("purchase_reason_zh") or "").strip())
+                        and item_type in {"selling_point", "unmet_need", "pain_point"},
+                        "purchase_reason_zh": str(item.get("purchase_reason_zh") or "").strip(),
                     }
                 )
             normalized_rows.append(
