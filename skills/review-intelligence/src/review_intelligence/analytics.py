@@ -282,6 +282,11 @@ def collect_evidence(run_dirs: list[str | Path], taxonomy_path: str | Path, labe
                         "visual_keywords": _derive_visual_keywords(item),
                         "audience": item.get("audience") or "",
                         "profile_evidence": item.get("profile_evidence") or "",
+                        "purchase_reason": bool(item.get("purchase_reason")),
+                        "purchase_reason_zh": (
+                            str(item.get("purchase_reason_zh") or "").strip()
+                            if item.get("purchase_reason") else ""
+                        ),
                         "validation_status": "同源证据已验证",
                     })
         for asin, _content_hash in analyzed_keys:
@@ -565,7 +570,7 @@ def build_report_payload(*, run_dirs: list[str | Path], taxonomy_path: str | Pat
             ["原始加权提及数", "去重前重复评论的加权数量，用于避免去重导致高频问题被低估。"],
             ["归一标签", "由细标签全局归并形成的母标签，是统计、排行和产品对比使用的统一口径。"],
             ["归一状态", "说明该标签是否已完成全局模型归并，或因归并失败而保留细标签。"],
-            ["15维分类", "五维之下的固定二级分类；用于筛选和汇总，不替代动态母标签。"],
+            ["16维分类", "五维之下的固定二级分类；用于筛选和汇总，不替代动态母标签。"],
             ["置信度", "场景/人群：高≥5条、中=3-4条、低=1-2条。痛点/卖点/未满足需求：高≥10条且提及率≥2%，中=3-9条且提及率≥1%，其余为低。表示证据充分度，不表示好坏。"],
             ["证据编号", "可在《评论原始数据.xlsx》中检索原评论的短编号；系统内部仍保留完整内容哈希用于去重、断点、缓存和校验。"],
         ],

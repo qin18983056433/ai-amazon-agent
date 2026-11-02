@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import { clearToken, fetchMe, hasToken, type CurrentUser } from './api/auth'
 import FeedbackWidget from './components/FeedbackWidget.vue'
@@ -10,6 +10,7 @@ const router = useRouter()
 const route = useRoute()
 const user = ref<CurrentUser | null>(null)
 const authBanner = ref('')
+const isEmbed = computed(() => String(route.query.embed || '') === '1')
 let lastTrackedPage = ''
 
 function trackCurrentPage() {
@@ -79,13 +80,13 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="layout">
-    <AppHeader :user="user" @logout="logout" />
+  <div class="layout" :class="{ 'embed-layout': isEmbed }">
+    <AppHeader v-if="!isEmbed" :user="user" @logout="logout" />
     <main class="main">
-      <div v-if="authBanner" class="auth-banner">{{ authBanner }}</div>
+      <div v-if="authBanner && !isEmbed" class="auth-banner">{{ authBanner }}</div>
       <RouterView />
     </main>
-    <FeedbackWidget :authenticated="Boolean(user)" />
+    <FeedbackWidget v-if="!isEmbed" :authenticated="Boolean(user)" />
   </div>
 </template>
 

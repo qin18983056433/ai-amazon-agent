@@ -1,10 +1,10 @@
-﻿import { getToken } from './auth'
+import { getToken } from './auth'
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || ''
 const ROOT = `${API_BASE.replace(/\/$/, '')}/api/v1/review-intelligence`
 
 export type ReviewSourceMode = 'xlsx' | 'mcp' | 'mixed'
-export type ReviewModelChoice = 'local_qwen' | 'deepseek_v4_1_flash'
+export type ReviewModelChoice = 'local_qwen' | 'deepseek_v4_1_flash' | 'gpt_5_6_sol' | 'gpt_6_1_sol'
 
 export interface ReviewJobOptions {
   source_mode: ReviewSourceMode
@@ -145,6 +145,19 @@ export async function createReviewJob(options: ReviewJobOptions, files: File[]):
   form.append('options_json', JSON.stringify(options))
   files.forEach((file) => form.append('files', file))
   return parse(await fetch(`${ROOT}/jobs`, { method: 'POST', headers: authHeaders(), body: form }))
+}
+
+export interface ReviewJobBatch {
+  batch_id: string
+  jobs: ReviewJobStatus[]
+}
+
+export async function createReviewJobs(options: ReviewJobOptions, models: ReviewModelChoice[], files: File[]): Promise<ReviewJobBatch> {
+  const form = new FormData()
+  form.append('options_json', JSON.stringify(options))
+  form.append('models_json', JSON.stringify(models))
+  files.forEach((file) => form.append('files', file))
+  return parse(await fetch(`${ROOT}/jobs/batch`, { method: 'POST', headers: authHeaders(), body: form }))
 }
 
 export async function getReviewJob(jobId: string): Promise<ReviewJobStatus> {
@@ -392,5 +405,40 @@ export async function previewVariantOverride(jobId: string, text: string, modelC
   return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}/variant-overrides/preview`, {
     method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ text, model_choice: modelChoice }),
+  }))
+}
+
+export interface ReviewJobHistoryItem {
+  job_id: string
+  status: string
+  stage: string
+  progress: number
+  message: string
+  created_at?: string | null
+  updated_at?: string | null
+  product_asin?: string
+  source_mode?: string
+  market_analysis_mode?: string
+  total_asin_count?: number
+  review_count?: number
+  effective_reviews?: number
+  model_choice?: string
+  downloads?: Record<string, string>
+  batch_id?: string
+  owner_name?: string
+  owner_id?: number | null
+  can_delete?: boolean
+}
+
+export async function listReviewJobs(limit = 100, mine = false): Promise<ReviewJobHistoryItem[]> {
+  const result = await parse<{ jobs?: ReviewJobHistoryItem[] }>(
+    await fetch(`${ROOT}/jobs?limit=${encodeURIComponent(String(limit))}${mine ? '&mine=true' : ''}`, { cache: 'no-store', headers: authHeaders() }),
+  )
+  return result.jobs || []
+}
+
+export async function deleteReviewJob(jobId: string): Promise<{ job_id: string; deleted: boolean }> {
+  return parse(await fetch(`${ROOT}/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE', headers: authHeaders(),
   }))
 }

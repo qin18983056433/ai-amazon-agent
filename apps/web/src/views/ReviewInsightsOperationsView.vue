@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { abandonReviewJob, cancelReviewJob, createReviewJob, downloadReviewFile, getCompletedMarketResearchJobs, getMarketResearchSegments, getMarketSegmentAsins, getReviewJob, pauseReviewJob, retryReviewJob, type MarketResearchJobSummary, type ReviewJobOptions, type ReviewJobStatus } from '../api/reviewIntelligenceJobs'
+import { abandonReviewJob, cancelReviewJob, createReviewJob, createReviewJobs, downloadReviewFile, getCompletedMarketResearchJobs, getMarketResearchSegments, getMarketSegmentAsins, getReviewJob, listReviewJobs, pauseReviewJob, retryReviewJob, type MarketResearchJobSummary, type ReviewJobOptions, type ReviewJobStatus, type ReviewModelChoice } from '../api/reviewIntelligenceJobs'
 import AiAssistantOrb from '../components/AiAssistantOrb.vue'
 import { generateAlexQuestions, getAlexQuestions, type AlexQuestionItem } from '../api/reviewIntelligenceJobs'
 import { fetchMe } from '../api/auth'
@@ -16,9 +16,42 @@ const options = reactive<ReviewJobOptions>({
   cache_mode: 'prefer', cache_ttl_hours: 720, checkpoint_pages: 5, dynamic_scheduling: true, execution_owner: 'local_skill_worker', hermes_rescue: true,
   market_job_id: '', market_segment: '', market_top_n: 20, market_analysis_mode: 'manual'
 })
+const MODEL_OPTIONS: Array<{ value: ReviewModelChoice; label: string; short: string; adminOnly?: boolean }> = [
+  { value: 'local_qwen', label: 'Qwen 3.8 27B（本地）', short: 'Qwen 27B' },
+  { value: 'deepseek_v4_1_flash', label: 'DeepSeek V4.1 Flash', short: 'DeepSeek V4.1' },
+  { value: 'gpt_6_1_sol', label: 'GPT 6.1 Sol（管理员）', short: 'GPT 6.1', adminOnly: true },
+]
+const isAdmin = ref(false)
+const selectedModels = ref<ReviewModelChoice[]>(['local_qwen'])
+const batchJobs = ref<Array<{ model: ReviewModelChoice; job: ReviewJobStatus }>>([])
+const batchId = ref('')
 const competitorText = ref('')
 const files = ref<File[]>([])
 const route = useRoute()
+const isEmbed = computed(() => String(route.query.embed || '') === '1')
+const availableModelOptions = computed(() => MODEL_OPTIONS.filter(item => isAdmin.value || !item.adminOnly))
+const selectedModelLabels = computed(() => availableModelOptions.value
+  .filter(item => selectedModels.value.includes(item.value))
+  .map(item => item.short))
+const selectedModelSummary = computed(() => {
+  if (!selectedModelLabels.value.length) return '请选择分析模型'
+  return selectedModelLabels.value.length === 1
+    ? selectedModelLabels.value[0]
+    : `已选 ${selectedModelLabels.value.length} 个：${selectedModelLabels.value.join(' / ')}`
+})
+const submissionModels = computed<ReviewModelChoice[]>(() => {
+  if (!isAdmin.value) return [options.model_choice]
+  return selectedModels.value.filter(model => availableModelOptions.value.some(item => item.value === model))
+})
+function modelLabel(value: string | undefined) {
+  return MODEL_OPTIONS.find(item => item.value === value)?.short || value || '未知模型'
+}
+function jobStatusLabel(value: string) {
+  return ({
+    queued: '排队中', running: '分析中', completed: '已完成', failed: '失败',
+    paused: '已暂停', cancelled: '已取消', abandoned: '已放弃',
+  } as Record<string, string>)[value] || value
+}
 
 // 持久化：刷新不丢配置
 let STORAGE_KEY = ''
@@ -37,14 +70,28 @@ try {
     if (['deepseek_v4_flash', 'deepseek_v4_pro'].includes(String(options.model_choice))) {
       options.model_choice = 'deepseek_v4_1_flash'
     }
+    const allowedModels = new Set(availableModelOptions.value.map(item => item.value))
+    if (!allowedModels.has(options.model_choice)) options.model_choice = 'local_qwen'
+    const restoredModels = Array.isArray(parsed.selectedModels)
+      ? parsed.selectedModels.filter((model: unknown): model is ReviewModelChoice => allowedModels.has(model as ReviewModelChoice))
+      : []
+    selectedModels.value = restoredModels.length
+      ? restoredModels
+      : allowedModels.has(options.model_choice) ? [options.model_choice] : ['local_qwen']
+    if (isAdmin.value) options.model_choice = selectedModels.value[0] || options.model_choice
   }
 } catch { /* ignore */ }
 }
-watch([options, competitorText], () => {
+watch([options, competitorText, selectedModels], () => {
   if (!STORAGE_KEY) return
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ options: { ...options }, competitorText: competitorText.value }))
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      options: { ...options }, competitorText: competitorText.value, selectedModels: selectedModels.value,
+    }))
   } catch { /* ignore */ }
+}, { deep: true })
+watch(selectedModels, (models) => {
+  if (isAdmin.value && models.length) options.model_choice = models[0]
 }, { deep: true })
 const job = ref<ReviewJobStatus | null>(null)
 const error = ref('')
@@ -190,10 +237,11 @@ watch(activeMarketJob, (job) => {
 let pollTimer: number | undefined
 let failedPollCount = 0
 let terminalSyncDone = false
+let lastBatchRefreshAt = 0
 let JOB_STORAGE_KEY = ''
 
 const needsFiles = computed(() => options.source_mode !== 'mcp')
-const canStart = computed(() => !busy.value)
+const canStart = computed(() => !busy.value && submissionModels.value.length > 0)
 const estimatedMcpRequests = computed(() => Math.ceil(options.max_reviews_per_asin / 10) * (1 + normalizeAsins(competitorText.value).length))
 const hermesStageReviews = computed(() => Array.isArray(job.value?.metrics?.hermes_stage_reviews) ? job.value!.metrics.hermes_stage_reviews.slice(-6) : [])
 const hermesStageLabels: Record<string, string> = {
@@ -206,7 +254,10 @@ const downloadLabels: Record<string, string> = {
   hermes_diagnostic: '下载 Hermes 故障诊断', hermes_patch_advice: '下载 Hermes 补丁建议',
 }
 const modelLoadAdvice = computed(() => {
-  if (options.model_choice === 'deepseek_v4_1_flash') return 'DeepSeek V4.1 Flash：用于批量评论提取，已关闭思考以提升速度和结构化成功率。'
+  const models = submissionModels.value
+  if (models.length > 1) return `已选 ${models.length} 个模型：提交后会分别创建独立任务并进入各自通道，可并行执行后对比报告。`
+  if (models[0] === 'deepseek_v4_1_flash') return 'DeepSeek V4.1 Flash：用于批量评论提取，已关闭思考以提升速度和结构化成功率。'
+  if (models[0] === 'gpt_6_1_sol' || models[0] === 'gpt_5_6_sol') return 'GPT 6.1 Sol：使用云端通道，管理员专享，适合与本地/DeepSeek 结果做对照。'
   if (options.max_reviews_per_batch > 40) return '性能模式：Flash 可按 50 条运行；Pro和本地模型会自动采用更保守的批次。'
   if (options.max_reviews_per_batch <= 15 && options.concurrency <= 1) return '稳定模式：当前 Qwen 27B 推荐 15 条/批、1 并发；系统提供 32K 输出预算，截断时自动升至 48K。'
   return '均衡模式：建议观察首次任务的超时和重试情况。'
@@ -267,6 +318,13 @@ const overviewGroups = computed(() => {
   // 没有数据时不渲染空板块，避免把比较结果误当成购买动机。
   return groups.filter(group => group.key !== 'difference' || group.items.length > 0)
 })
+const overviewExpanded = ref<Record<string, boolean>>({})
+const overviewExpansionKey = (key: string) => (key.startsWith('profile-') ? 'profile-all' : key)
+const overviewExpandedVisible = (group: any) => group.items.slice(0, overviewExpanded.value[overviewExpansionKey(group.key)] ? 10 : 5)
+const toggleOverview = (key: string) => {
+  const target = overviewExpansionKey(key)
+  overviewExpanded.value = { ...overviewExpanded.value, [target]: !overviewExpanded.value[target] }
+}
 const overviewPercent = (item: any) => `${(Number(item?.rate || 0) * 100).toFixed(2)}%`
 const profileOverviewGroups = computed(() => overviewGroups.value.filter(group => group.key.startsWith('profile-')))
 const nonProfileOverviewGroups = computed(() => overviewGroups.value.filter(group => !group.key.startsWith('profile-')))
@@ -294,7 +352,7 @@ function syncResumeDefaults(value: ReviewJobStatus) {
   const model = value.metrics?.model_choice
   const owner = value.metrics?.resume_execution_owner || value.executor
   const normalizedModel = ['deepseek_v4_flash', 'deepseek_v4_pro'].includes(String(model)) ? 'deepseek_v4_1_flash' : model
-  if (['local_qwen', 'deepseek_v4_1_flash'].includes(String(normalizedModel))) {
+  if (availableModelOptions.value.some(item => item.value === normalizedModel)) {
     resumeModelChoice.value = normalizedModel as ReviewJobOptions['model_choice']
   }
   if (owner === 'hermes' || owner === 'local_skill_worker') resumeExecutionOwner.value = owner
@@ -304,6 +362,10 @@ async function refresh() {
   if (!job.value) return
   try {
     job.value = await getReviewJob(job.value.job_id)
+    const batchIndex = batchJobs.value.findIndex(item => item.job.job_id === job.value?.job_id)
+    if (batchIndex >= 0) {
+      batchJobs.value[batchIndex] = { ...batchJobs.value[batchIndex], job: job.value }
+    }
     syncResumeDefaults(job.value)
     localStorage.setItem(JOB_STORAGE_KEY, job.value.job_id)
     if (['completed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)) {
@@ -327,25 +389,91 @@ async function refresh() {
       failedPollCount = 0
       terminalSyncDone = false
     }
+    void refreshBatchJobs()
   } catch (e) { error.value = e instanceof Error ? e.message : '读取任务状态失败' }
 }
+async function refreshBatchJobs() {
+  if (batchJobs.value.length < 2 || Date.now() - lastBatchRefreshAt < 8000) return
+  lastBatchRefreshAt = Date.now()
+  batchJobs.value = await Promise.all(batchJobs.value.map(async (entry) => {
+    try {
+      return { ...entry, job: await getReviewJob(entry.job.job_id) }
+    } catch {
+      return entry
+    }
+  }))
+}
+async function openBatchJob(item: { model: ReviewModelChoice; job: ReviewJobStatus }) {
+  error.value = ''
+  try {
+    const next = await getReviewJob(item.job.job_id)
+    job.value = next
+    const index = batchJobs.value.findIndex(entry => entry.job.job_id === next.job_id)
+    if (index >= 0) batchJobs.value[index] = { ...batchJobs.value[index], job: next }
+    localStorage.setItem(JOB_STORAGE_KEY, next.job_id)
+    syncResumeDefaults(next)
+    terminalSyncDone = false
+    failedPollCount = 0
+    busy.value = !['completed', 'failed', 'cancelled', 'abandoned', 'paused'].includes(next.status)
+    if (busy.value) {
+      startPolling()
+    } else if (pollTimer) {
+      window.clearInterval(pollTimer)
+      pollTimer = undefined
+    }
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '打开模型任务失败'
+  }
+}
+
+async function restoreBatchGroup() {
+  const batch = String((job.value?.metrics as Record<string, unknown> | undefined)?.batch_id || '')
+  if (!batch) return
+  batchId.value = batch
+  if (batchJobs.value.length > 1) return
+  try {
+    const items = await listReviewJobs(200)
+    const siblings = items.filter(item => item.batch_id === batch)
+    if (siblings.length < 2) return
+    const entries = await Promise.all(siblings.map(async item => ({
+      model: (item.model_choice || 'local_qwen') as ReviewModelChoice,
+      job: await getReviewJob(item.job_id),
+    })))
+    batchJobs.value = entries
+  } catch {
+    batchJobs.value = []
+  }
+}
+function onBatchSwitch(event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  const entry = batchJobs.value.find(item => item.job.job_id === value)
+  if (entry) void openBatchJob(entry)
+}
+
 function startPolling() {
   if (pollTimer) window.clearInterval(pollTimer)
   pollTimer = window.setInterval(refresh, 1500)
 }
 async function start() {
   error.value = ''
+  const models = submissionModels.value
+  if (!models.length) {
+    error.value = '请至少勾选 1 个分析模型。'
+    return
+  }
   // ASIN 不设数量与位置限制：产品框 + 竞品框合并清洗，格式不对的忽略并在页面提示（不阻断）；
   // 产品 ASIN 留空时自动取第一个，所以「只贴一串 ASIN」也能直接跑，1 个或 100 个都行。
   const rawTokens = normalizeAsins([options.product_asin, competitorText.value].join(','))
   const validAsins = rawTokens.filter(asin => /^[A-Z0-9]{10}$/.test(asin))
   ignoredAsins.value = rawTokens.filter(asin => !/^[A-Z0-9]{10}$/.test(asin))
-  if (!validAsins.length) {
+  const fileOnlyMode = options.source_mode !== 'mcp' && files.value.length > 0
+  if (!validAsins.length && !fileOnlyMode) {
     error.value = '请至少输入 1 个 10 位 ASIN（产品、竞品都行；数量不限）。'
     return
   }
+  // 只上传文件时允许 ASIN 留空，由后端从文件里的 ASIN 列自动识别
   const duplicated = validAsins.length !== rawTokens.length
-  options.product_asin = validAsins[0]
+  options.product_asin = validAsins[0] || ''
   competitorText.value = validAsins.slice(1).join(', ')
   if (duplicated && ignoredAsins.value.length) {
     console.warn('已忽略非 10 位 ASIN：', ignoredAsins.value)
@@ -378,7 +506,21 @@ async function start() {
   options.fetch_product_detail = true
   options.file_asins = [options.product_asin, ...options.competitor_asins].slice(0, files.value.length)
   try {
-    job.value = await createReviewJob({ ...options }, files.value)
+    if (models.length > 1) {
+      const batch = await createReviewJobs({ ...options, model_choice: models[0] }, models, files.value)
+      batchId.value = batch.batch_id
+      batchJobs.value = batch.jobs.map((created, index) => ({
+        model: (created.metrics?.model_choice as ReviewModelChoice | undefined) || models[index],
+        job: created,
+      }))
+      lastBatchRefreshAt = Date.now()
+      job.value = batch.jobs[0]
+    } else {
+      batchId.value = ''
+      batchJobs.value = []
+      lastBatchRefreshAt = 0
+      job.value = await createReviewJob({ ...options, model_choice: models[0] }, files.value)
+    }
     // “强制刷新”只对本次提交生效，避免下一次测试因持久化配置重复消耗 MCP。
     if (options.cache_mode === 'refresh') options.cache_mode = 'prefer'
     localStorage.setItem(JOB_STORAGE_KEY, job.value.job_id)
@@ -447,6 +589,7 @@ async function download(path: string) {
 onMounted(async () => {
   try {
     const user = await fetchMe()
+    isAdmin.value = Boolean(user.is_superuser)
     STORAGE_KEY = `review-config-v3:user:${user.id}`
     JOB_STORAGE_KEY = `review-intelligence:last-job-id:user:${user.id}`
     restoreConfig()
@@ -458,24 +601,54 @@ onMounted(async () => {
   // 支持用网址直接打开某个任务：/workspace/review-insights/operations?job=<任务编号>
   // 页面原来只认 localStorage 里那一个 id，新跑完的任务得靠改浏览器存储才能显示。
   const queryJobId = String(route.query.job || route.query.review_job_id || '').trim()
-  const savedJobId = queryJobId || localStorage.getItem(JOB_STORAGE_KEY)
-  if (!savedJobId) return
+  if (queryJobId) {
+    // 历史记录的"查看"：允许跨用户打开
+    try {
+      job.value = await getReviewJob(queryJobId)
+      syncResumeDefaults(job.value)
+      await restoreBatchGroup()
+      busy.value = !['completed', 'failed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)
+      if (!['completed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)) startPolling()
+      const mine = await listReviewJobs(200, true).catch(() => [])
+      if (mine.some(item => item.job_id === queryJobId)) localStorage.setItem(JOB_STORAGE_KEY, queryJobId)
+      else localStorage.removeItem(JOB_STORAGE_KEY)
+    } catch {
+      job.value = null
+      error.value = `找不到任务 ${queryJobId}，可能已被删除`
+    }
+    return
+  }
+  // 普通打开：只展示当前用户自己的任务
+  let mineJobs: Awaited<ReturnType<typeof listReviewJobs>> = []
+  try { mineJobs = await listReviewJobs(200, true) } catch { mineJobs = [] }
+  // 只取最近一次跑完（completed / completed_partial）的任务，没有就留空
+  const candidate = mineJobs.find(item => ['completed', 'completed_partial'].includes(String(item.status)))
+  if (!candidate) {
+    job.value = null
+    localStorage.removeItem(JOB_STORAGE_KEY)
+    return
+  }
   try {
-    job.value = await getReviewJob(savedJobId)
-    if (queryJobId) localStorage.setItem(JOB_STORAGE_KEY, queryJobId)
+    job.value = await getReviewJob(candidate.job_id)
+    localStorage.setItem(JOB_STORAGE_KEY, candidate.job_id)
     syncResumeDefaults(job.value)
+    await restoreBatchGroup()
     busy.value = !['completed', 'failed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)
     if (!['completed', 'cancelled', 'abandoned', 'paused'].includes(job.value.status)) startPolling()
   } catch {
-    if (queryJobId) error.value = `打不开任务 ${queryJobId}（编号不存在或产物已清理）`
-    else localStorage.removeItem(JOB_STORAGE_KEY)
+    job.value = null
+    localStorage.removeItem(JOB_STORAGE_KEY)
   }
 })
 onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
 </script>
 
 <template>
-  <main class="review-page">
+  <main class="review-page" :class="{ 'embed-mode': isEmbed }">
+    <div class="review-topline">
+      <RouterLink class="review-back" to="/workspace/review-insights">← 返回评论分析</RouterLink>
+      <span class="review-badge">Review Intelligence</span>
+    </div>
     <header class="hero">
       <div><p class="eyebrow">REVIEW INTELLIGENCE SKILL</p><h1>亚马逊评论洞察</h1><p>导入评论或输入 ASIN，由所选接管方式运行同一套 Skill，完成标签归一、产品竞品对比和中文业务报告。</p></div>
       <span class="status-dot">文件任务</span>
@@ -491,7 +664,7 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       <label v-if="needsFiles" class="drop-zone">
         <input type="file" multiple accept=".xlsx,.csv" @change="onFiles" />
         <b>上传 XLSX / CSV 评论文件（可选）</b>
-        <span>{{ files.length ? `已选择 ${files.length} 个文件：${files.map(f => f.name).join('、')}` : '不传文件也可以：评论会按 ASIN 从 RAG 库/MCP 自动取（库里已有的直接复用，没有的现抓并入库）；传了文件则优先用文件，文件里缺的再走 MCP 补抓' }}</span>
+        <span>{{ files.length ? `已选择 ${files.length} 个文件：${files.map(f => f.name).join('、')}` : '不传文件也可以：评论会按 ASIN 从 RAG 库/MCP 自动取（库里已有的直接复用，没有的现抓并入库）；传了文件就只分析文件里的评论（不再从 RAG/MCP 补）' }}</span>
       </label>
 
       <!-- 产品 ASIN 输入 -->
@@ -540,7 +713,22 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
         <div class="form-col">
           <h3>基础设置</h3>
           <label><span>站点</span><select v-model="options.marketplace"><option>US</option><option>UK</option><option>DE</option><option>JP</option><option>CA</option></select></label>
-          <label><span>分析模型</span><select v-model="options.model_choice"><option value="local_qwen">本地 Qwen 27B（默认）</option><option value="deepseek_v4_1_flash">DeepSeek V4.1 Flash</option></select></label>
+          <div class="model-field">
+            <span>分析模型<em v-if="isAdmin">管理员可多选</em></span>
+            <details v-if="isAdmin" class="model-multiselect">
+              <summary>{{ selectedModelSummary }}</summary>
+              <div class="model-options">
+                <label v-for="item in availableModelOptions" :key="item.value" class="model-option">
+                  <input v-model="selectedModels" type="checkbox" :value="item.value" />
+                  <b>{{ item.label }}</b>
+                </label>
+              </div>
+            </details>
+            <select v-else v-model="options.model_choice">
+              <option v-for="item in availableModelOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+            </select>
+            <small v-if="isAdmin">可勾选 1–3 个；一次提交会按模型分别创建任务并排队，报告各自独立。</small>
+          </div>
           <label><span>每个 ASIN 最大评论量</span><select v-model="options.max_reviews_per_asin"><option :value="50">50（快速测试）</option><option :value="100">100</option><option :value="300">300</option><option :value="500">500（默认）</option><option :value="1000">1000</option></select></label>
         </div>
         <div class="form-col">
@@ -601,12 +789,13 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       </div>
       <div v-if="error" class="error">{{ error }}</div>
       <div v-if="ignoredAsins.length" class="start-hint">已忽略 {{ ignoredAsins.length }} 个非 10 位 ASIN：{{ ignoredAsins.slice(0, 10).join('、') }}{{ ignoredAsins.length > 10 ? ' 等' : '' }}（其余 ASIN 照常分析，数量不限）</div>
-      <button class="primary" :disabled="!canStart" @click="start">{{ busy ? '分析进行中…' : '开始评论分析' }}</button>
+      <button class="primary" :disabled="!canStart" @click="start">{{ busy ? '分析进行中…' : (submissionModels.length > 1 ? `开始 ${submissionModels.length} 个模型任务` : '开始评论分析') }}</button>
       <small v-if="!busy && needsFiles && files.length === 0" class="start-hint">不传文件也能开始：评论会按 ASIN 从 RAG 库/MCP 自动取；上传文件则优先用文件、缺的走 MCP 补抓。</small>
     </section>
 
+
     <section v-if="job" class="panel progress-panel">
-      <div class="section-title"><div><span>02</span><h2>Skill 执行进度</h2></div><div class="progress-actions"><button v-if="job.status === 'running'" type="button" @click="pauseRunning">暂停任务</button><button v-if="!['completed', 'cancelled', 'abandoned'].includes(job.status)" class="danger-button" type="button" @click="abandonCurrent">放弃任务</button><button type="button" @click="refresh">刷新状态</button><b>{{ job.progress }}%</b></div></div>
+      <div class="section-title"><div><span>02</span><h2>Skill 执行进度</h2></div><div class="progress-actions"><select v-if="batchJobs.length > 1" class="batch-switch" :value="job?.job_id" @change="onBatchSwitch" title="切换模型任务"><option v-for="item in batchJobs" :key="item.job.job_id" :value="item.job.job_id">{{ modelLabel(item.model) }} · {{ jobStatusLabel(item.job.status) }} · {{ item.job.progress }}%</option></select><button v-if="job.status === 'running'" type="button" @click="pauseRunning">暂停任务</button><button v-if="!['completed', 'cancelled', 'abandoned'].includes(job.status)" class="danger-button" type="button" @click="abandonCurrent">放弃任务</button><button type="button" @click="refresh">刷新状态</button><b>{{ job.progress }}%</b></div></div>
       <div class="progress-track"><i :style="{ width: `${job.progress}%` }"></i></div>
       <p>{{ job.message }}</p>
       <div v-if="job.status === 'queued' && job.stage === 'queued'" class="queue-state">
@@ -617,7 +806,7 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
         <button type="button" @click="cancelQueued">取消排队</button>
       </div>
       <div v-if="job.metrics?.source_rows" class="funnel">
-        <span>原始 <b>{{ job.metrics.source_rows }}</b></span><i>→</i><span>有效 <b>{{ job.metrics.valid_reviews }}</b></span><i>→</i><span>时间范围内 <b>{{ job.metrics.in_time_window }}</b></span><i>→</i><span>去重后 <b>{{ job.metrics.deduplicated_reviews }}</b></span><i>→</i><span>已分析 <b>{{ job.processed }} / {{ job.metrics.selected_reviews }}</b></span>
+        <span>原始 <b>{{ job.metrics.source_rows }}</b></span><i>→</i><span>有效 <b>{{ job.metrics.valid_reviews }}</b></span><i>→</i><span>时间范围内 <b>{{ job.metrics.in_time_window }}</b></span><i>→</i><span>去重后 <b>{{ job.metrics.deduplicated_reviews }}</b></span><template v-if="job.metrics.segment_excluded"><i>→</i><span>细分条件剔除 <b>{{ job.metrics.segment_excluded }}</b></span></template><i>→</i><span>已分析 <b>{{ job.processed }} / {{ job.metrics.selected_reviews }}</b></span>
       </div>
       <small v-if="job.stage === 'fetching_mcp'" class="cache-note">当前 ASIN {{ job.metrics?.fetch_asin || '当前 ASIN' }}：已获取 {{ job.metrics?.fetched_reviews || job.processed || 0 }} / {{ job.metrics?.fetch_total ?? job.total ?? '未知总数' }} 条评论（仅表示当前 ASIN） · </small>
       <small v-else-if="job.metrics?.time_window" class="cache-note"><template v-if="job.metrics.time_window === 'all'">筛选范围：全部历史评论（截至 {{ job.metrics.time_end || '任务执行日' }}）</template><template v-else>筛选范围：{{ job.metrics.time_window }}<template v-if="job.metrics.time_start || job.metrics.time_end">（{{ job.metrics.time_start || '最早' }} 至 {{ job.metrics.time_end }}）</template></template> · 排除超期 {{ job.metrics.out_of_range_reviews || 0 }} 条 · 日期缺失 {{ job.metrics.missing_date_reviews || 0 }} 条</small>
@@ -633,7 +822,7 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       <div v-if="job.status === 'failed'" class="error">{{ job.error }}</div>
       <div v-if="job.status === 'failed' && Object.keys(job.downloads || {}).length" class="downloads"><button v-for="(path, kind) in job.downloads" :key="kind" type="button" @click="download(path)">{{ downloadLabels[kind] || kind }}</button></div>
       <div v-if="job.status === 'abandoned'" class="abandoned-note">该任务已放弃，不会继续调度或产生模型调用；缓存与日志仍保留。</div>
-      <div v-if="['failed', 'paused'].includes(job.status)" class="resume-box"><div><p>复用 MCP、原始评论和所有成功阶段，从断点继续。</p><small>不切换时使用原模型；切换后仅处理失败或未完成部分。归并阶段换模型不会重新分析评论，模型来源会写入报告。</small></div><label><span>续跑模型</span><select v-model="resumeModelChoice"><option value="local_qwen">本地 Qwen 27B</option><option value="deepseek_v4_1_flash">DeepSeek V4.1 Flash</option></select></label><label><span>接管方式</span><select v-model="resumeExecutionOwner"><option value="local_skill_worker">本地 Skill Worker（默认）</option><option value="hermes">Hermes 智能体（本地运行 Skill）</option></select></label><button type="button" :disabled="resuming" @click="resumeFromCheckpoint">{{ resuming ? '正在恢复…' : '从断点续跑' }}</button></div>
+      <div v-if="['failed', 'paused'].includes(job.status)" class="resume-box"><div><p>复用 MCP、原始评论和所有成功阶段，从断点继续。</p><small>不切换时使用原模型；切换后仅处理失败或未完成部分。归并阶段换模型不会重新分析评论，模型来源会写入报告。</small></div><label><span>续跑模型</span><select v-model="resumeModelChoice"><option v-for="item in availableModelOptions" :key="item.value" :value="item.value">{{ item.label }}</option></select></label><label><span>接管方式</span><select v-model="resumeExecutionOwner"><option value="local_skill_worker">本地 Skill Worker（默认）</option><option value="hermes">Hermes 智能体（本地运行 Skill）</option></select></label><button type="button" :disabled="resuming" @click="resumeFromCheckpoint">{{ resuming ? '正在恢复…' : '从断点续跑' }}</button></div>
     </section>
 
     <section v-if="job?.status === 'completed' && job.summary" class="results">
@@ -654,11 +843,11 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
       </div>
       <div class="result-overview-grid">
         <article v-if="profileOverviewGroups.length" class="result-card result-card-persona profile-overview-card">
-          <header><span class="result-icon">♙</span><h3>消费者画像</h3><span class="result-card-menu">⌘</span></header>
+          <header><span class="result-icon">♙</span><h3>消费者画像</h3><button v-if="profileOverviewGroups.some(group => group.items.length > 5)" class="result-more" :class="{ expanded: overviewExpanded['profile-all'] }" type="button" @click="toggleOverview('profile-all')">{{ overviewExpanded['profile-all'] ? "收起" : "更多" }}</button></header>
           <div class="profile-overview-grid">
             <section v-for="group in profileOverviewGroups" :key="group.key" class="profile-subcard">
               <h4><span class="result-icon">{{ group.icon }}</span>{{ group.title }}</h4>
-              <div v-for="(item, index) in group.items.slice(0, 5)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
+              <div v-for="(item, index) in overviewExpandedVisible(group)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
                 <strong :title="item.name">{{ item.name }}</strong>
                 <div class="result-rate"><span>{{ overviewPercent(item) }}</span><i><em :style="{ width: barWidth(item.rate || 0) }"></em></i></div>
               </div>
@@ -667,9 +856,9 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
           </div>
         </article>
         <article v-for="group in nonProfileOverviewGroups" :key="group.key" class="result-card" :class="`result-card-${group.tone}`">
-          <header><span class="result-icon">{{ group.icon }}</span><h3>{{ group.title }}</h3><span class="result-card-menu">⌘</span></header>
+          <header><span class="result-icon">{{ group.icon }}</span><h3>{{ group.title }}</h3><button v-if="group.items.length > 5" class="result-more" :class="{ expanded: overviewExpanded[group.key] }" type="button" @click="toggleOverview(group.key)">{{ overviewExpanded[group.key] ? "收起" : "更多" }}</button></header>
           <div class="result-card-head"><span>描述</span><span>占比</span><span>原因</span></div>
-          <div v-for="(item, index) in group.items.slice(0, 5)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
+          <div v-for="(item, index) in overviewExpandedVisible(group)" :key="`${group.key}-${item.name}-${index}`" class="result-row">
             <strong :title="item.name">{{ item.name }}</strong>
             <div class="result-rate"><span>{{ overviewPercent(item) }}</span><i><em :style="{ width: barWidth(item.rate || 0) }"></em></i></div>
             <p :title="group.key === 'difference' ? overviewMotiveReason(item) : overviewReason(item)">{{ group.key === 'difference' ? overviewMotiveReason(item) : overviewReason(item) }}</p>
@@ -690,7 +879,7 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
 .bar.teal i{background:#0ea5e9}
 .bar.purple i{background:#8b5cf6}
 .chart-grid.five-col{grid-template-columns:repeat(5,1fr)}
-@media(max-width:1200px){.chart-grid.five-col{grid-template-columns:1fr 1fr}}.bar b{text-align:right}.difference{display:flex;justify-content:space-between;border-bottom:1px solid #edf0f1;padding:10px 0;font-size:13px}.difference b{color:#087565}.difference b.negative{color:#c45555}.downloads{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}.downloads button{border:0;text-decoration:none;background:#142d3c;color:#fff;padding:11px 15px;border-radius:9px;font-size:13px;font-weight:700;cursor:pointer}@media(max-width:900px){.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr 1fr}.hero{align-items:flex-start}.kpis{grid-template-columns:1fr 1fr}}@media(max-width:620px){.review-page{padding:20px 14px}.hero{display:block}.status-dot{display:inline-block;margin-top:14px}.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr}.segmented{width:100%;overflow:auto}.kpis{grid-template-columns:1fr 1fr}}
+@media(max-width:1200px){.chart-grid.five-col{grid-template-columns:1fr 1fr}}.bar b{text-align:right}.difference{display:flex;justify-content:space-between;border-bottom:1px solid #edf0f1;padding:10px 0;font-size:13px}.difference b{color:#087565}.difference b.negative{color:#c45555}.result-more{margin-left:auto;display:inline-flex;align-items:center;gap:4px;padding:0;border:0;background:transparent;color:#93c5fd;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap}.result-more::after{content:'\25BE';font-size:9px;line-height:1;opacity:.8;transition:transform .2s}.result-more.expanded::after{transform:rotate(180deg)}.result-more:hover{color:#dbeafe;text-decoration:underline}.downloads{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}.downloads button{border:0;text-decoration:none;background:#142d3c;color:#fff;padding:11px 15px;border-radius:9px;font-size:13px;font-weight:700;cursor:pointer}@media(max-width:900px){.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr 1fr}.hero{align-items:flex-start}.kpis{grid-template-columns:1fr 1fr}}@media(max-width:620px){.review-page{padding:20px 14px}.hero{display:block}.status-dot{display:inline-block;margin-top:14px}.form-grid,.advanced-grid,.chart-grid{grid-template-columns:1fr}.segmented{width:100%;overflow:auto}.kpis{grid-template-columns:1fr 1fr}}
 .review-page{min-height:calc(100vh - 84px);max-width:none;margin:0;padding:40px max(24px,calc((100vw - 1180px)/2)) 70px;color:#f8fafc;background:radial-gradient(circle at 12% 0%,rgba(96,165,250,.16),transparent 30%),linear-gradient(180deg,#070b18 0%,#0f172a 58%,#08111f 100%)}
 .hero h1,.section-title h2,.chart h3,.kpis strong{color:#f8fafc}.hero p,.progress-panel p{color:#cbd5e1}.eyebrow{color:#93c5fd}.status-dot{border:1px solid rgba(52,211,153,.3);background:rgba(6,95,70,.22);color:#6ee7b7}
 .panel,.results{border:1px solid rgba(148,163,184,.15);border-radius:20px;background:linear-gradient(180deg,rgba(15,23,42,.85),rgba(15,23,42,.65));box-shadow:0 20px 60px rgba(0,0,0,.25);padding:28px}
@@ -702,7 +891,7 @@ onBeforeUnmount(() => { if (pollTimer) window.clearInterval(pollTimer) })
 .auto-variant-note{grid-column:1/-1;display:flex;flex-direction:column;justify-content:center;gap:5px;padding:14px 16px;border:1px solid rgba(52,211,153,.25);border-radius:12px;background:rgba(6,95,70,.14)}.auto-variant-note b{color:#a7f3d0;font-size:13px}.auto-variant-note small{color:#94a3b8;line-height:1.45}
 .advanced-grid label small{display:block;margin-top:6px;color:#94a3b8;font-size:11px;line-height:1.5}.model-load-advice{grid-column:1/-1;margin:0;padding:11px 13px;border:1px solid rgba(96,165,250,.25);border-radius:10px;background:rgba(30,58,138,.14);color:#bfdbfe;font-size:12px;line-height:1.6}.model-load-advice b{margin-right:8px;color:#f8fafc}
 .chart{border-color:rgba(148,163,184,.16);background:rgba(2,6,23,.24)}.difference{border-color:rgba(148,163,184,.13)}.difference b{color:#6ee7b7}.difference b.negative{color:#fca5a5}.downloads button{border:1px solid rgba(96,165,250,.35);background:rgba(30,58,138,.3);color:#dbeafe}
-.progress-actions{display:flex;align-items:center;gap:12px}.progress-actions button{border:1px solid rgba(148,163,184,.3);background:rgba(15,23,42,.55);color:#cbd5e1;border-radius:8px;padding:7px 11px;cursor:pointer}
+.batch-switch{width:auto;max-width:280px;}.progress-actions{display:flex;align-items:center;gap:12px}.progress-actions button{border:1px solid rgba(148,163,184,.3);background:rgba(15,23,42,.55);color:#cbd5e1;border-radius:8px;padding:7px 11px;cursor:pointer}
 .progress-actions .danger-button{border-color:rgba(248,113,113,.5);color:#fecaca;background:rgba(127,29,29,.22)}.abandoned-note{margin-top:12px;padding:12px;border:1px solid rgba(248,113,113,.35);border-radius:10px;background:rgba(127,29,29,.18);color:#fecaca}
 .funnel{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0;color:#cbd5e1;font-size:13px}.funnel span{padding:7px 10px;border:1px solid rgba(96,165,250,.2);border-radius:8px;background:rgba(30,58,138,.12)}.funnel b{color:#f8fafc}.funnel i{color:#64748b;font-style:normal}.cache-note{color:#6ee7b7!important}
 .hermes-stage-list{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;padding:12px;border:1px solid rgba(139,92,246,.3);border-radius:10px;background:rgba(76,29,149,.12)}.hermes-stage-list>b{width:100%;color:#ddd6fe}.hermes-stage-list>span{padding:6px 9px;border-radius:7px;background:rgba(30,41,59,.7);color:#c4b5fd;font-size:12px}.hermes-stage-list small{color:#94a3b8}
@@ -889,4 +1078,37 @@ input:focus,select:focus,.asin-input:focus{border-color:rgba(79,140,255,.75);box
 .downloads{gap:7px;margin-top:14px;}
 .downloads button{padding:8px 11px;border-radius:8px;background:rgba(79,140,255,.12);border-color:rgba(79,140,255,.3);font-size:11px;}
 @media(max-width:760px){.hero,.panel,.results{margin-left:14px;margin-right:14px}.asin-input-section,.form-two-col,.chart-grid{grid-template-columns:1fr}.panel,.results{padding:16px}.hero{display:block}.status-dot{display:inline-block;margin-top:12px}.kpis{grid-template-columns:1fr 1fr}}
+.review-page.embed-mode .hero,
+.review-page.embed-mode .input-panel,
+.review-page.embed-mode .progress-panel,
+.review-page.embed-mode .review-topline { display: none !important; }
+.review-page.embed-mode { padding-top: 8px; }
+.review-topline { display: flex; align-items: center; justify-content: space-between; gap: 16px; max-width: 1120px; margin: 0 auto 14px; }
+.review-back { color: #cbd5e1; font-weight: 800; text-decoration: none; }
+.review-back:hover { color: #6ee7b7; }
+.review-badge { border: 1px solid rgba(52,211,153,.35); border-radius: 999px; padding: 7px 12px; color: #6ee7b7; background: rgba(6,95,70,.2); font-size: 12px; font-weight: 900; letter-spacing: .08em; }
+@media (max-width: 760px) { .review-topline { align-items: flex-start; flex-direction: column; } }
+.model-field{margin-bottom:10px;}
+.model-field>span{display:block;margin-bottom:6px;color:var(--ri-muted);font-size:11px;font-weight:500;letter-spacing:.02em;}
+.model-field>span em{margin-left:6px;color:#93b7f5;font-size:10px;font-style:normal;font-weight:600;vertical-align:middle;}
+.model-field>small{display:block;margin-top:5px;color:#64748b;font-size:10.5px;line-height:1.5;}
+.model-multiselect{position:relative;width:100%;}
+.model-multiselect summary{box-sizing:border-box;position:relative;display:flex;align-items:center;width:100%;height:40px;min-height:40px;padding:0 24px 0 12px;border:1px solid var(--ri-line);border-radius:9px;background-color:#091321;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5' viewBox='0 0 8 5'%3E%3Cpath d='M1 1L4 4L7 1' fill='none' stroke='%23f8fafc' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 5px center;background-size:8px 5px;color:var(--ri-text);font-family:inherit;font-size:13px;font-weight:400;line-height:1.2;cursor:pointer;list-style:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.model-multiselect summary::-webkit-details-marker{display:none;}
+.model-multiselect summary:hover{border-color:rgba(148,163,184,.3);}
+.model-multiselect[open] summary{border-color:rgba(79,140,255,.75);box-shadow:0 0 0 3px rgba(79,140,255,.12);}
+.model-options{position:absolute;z-index:20;left:0;right:0;top:calc(100% + 4px);display:grid;gap:2px;padding:4px;border:1px solid var(--ri-line);border-radius:9px;background:#091321;box-shadow:0 10px 24px rgba(0,0,0,.35);}
+.form-col .model-option{display:flex;flex-direction:row;align-items:center;gap:8px;margin:0;padding:7px 9px;border-radius:6px;cursor:pointer;}
+.form-col .model-option:hover{background:rgba(79,140,255,.1);}
+.form-col .model-option input{width:14px;height:14px;min-height:0;margin:0;padding:0;accent-color:#4f8cff;}
+.model-option b{color:#dbe7fb;font-size:12px;font-weight:600;}
+.batch-model-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;}
+.batch-model-card{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px;border:1px solid var(--ri-line);border-radius:11px;background:#0a1525;}
+.batch-model-card.active{border-color:rgba(79,140,255,.55);background:rgba(79,140,255,.1);}
+.batch-model-card>div{min-width:0;display:grid;gap:4px;}
+.batch-model-card b{color:#e6edf7;font-size:12.5px;}
+.batch-model-card small{color:var(--ri-muted);font-size:10.5px;}
+.batch-model-card button{border:1px solid rgba(79,140,255,.35);border-radius:7px;padding:6px 9px;background:rgba(79,140,255,.12);color:#b7d0ff;font-size:11px;cursor:pointer;white-space:nowrap;}
+.batch-model-card button:hover{background:rgba(79,140,255,.22);}
+@media(max-width:760px){.batch-model-grid{grid-template-columns:1fr;}}
 </style>

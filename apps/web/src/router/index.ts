@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+
 import { fetchMe, hasToken } from '../api/auth'
 
 const router = createRouter({
@@ -13,6 +14,7 @@ const router = createRouter({
     { path: '/workspace/daily-report', name: 'workspace-daily-report', component: () => import('../views/DailyReportView.vue'), meta: { requiresAuth: true, moduleKey: 'reports' } },
     { path: '/workspace/review-insights', name: 'workspace-review-insights', component: () => import('../views/ReviewInsightsHomeView.vue'), meta: { requiresAuth: true, moduleKey: 'review_demand' } },
     { path: '/workspace/review-insights/operations', name: 'workspace-review-insights-operations', component: () => import('../views/ReviewInsightsOperationsView.vue'), meta: { requiresAuth: true, moduleKey: 'review_demand' } },
+    { path: '/workspace/review-insights/history', name: 'workspace-review-insights-history', component: () => import('../views/ReviewInsightsHistoryView.vue'), meta: { requiresAuth: true, moduleKey: 'review_demand' } },
     { path: '/workspace/text-to-image', name: 'workspace-text-to-image', component: () => import('../views/TextToImageView.vue'), meta: { requiresAuth: true, moduleKey: 'visual' } },
     { path: '/workspace/text-to-image/gallery', name: 'workspace-text-to-image-gallery', component: () => import('../views/TextToImageGalleryView.vue'), meta: { requiresAuth: true, moduleKey: 'visual' } },
     { path: '/workspace/admin-history', name: 'workspace-admin-history', component: () => import('../views/AdminHistoryView.vue'), meta: { requiresAuth: true, adminOnly: true } },

@@ -6,7 +6,7 @@
   Base.metadata.create_all() 不会触碰这些表，RAG 表完全由 SQL 脚本
   apps/api/sql/2026-09-add-review-rag.sql 创建，避免 pgvector 未就绪时
   拖垮主流程。
-- embedding 列（vector(1024)）不在此 ORM 映射，统一用原生 SQL 读写，
+- embedding 列（halfvec(4000)）不在此 ORM 映射，统一用原生 SQL 读写，
   因此不需要 pgvector 的 Python 依赖包。
 """
 

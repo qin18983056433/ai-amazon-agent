@@ -65,7 +65,7 @@ def _vector_available(db: Session) -> bool:
 
 def _scope_sql(req: SearchRequest, alias: str = "d") -> tuple[str, dict[str, Any]]:
     """构造结构化过滤条件（只允许在自己授权的范围内查询）。"""
-    conds = []
+    conds = [f"{alias}.is_deleted_source = false"]
     params: dict[str, Any] = {}
     if req.asin:
         conds.append(f"{alias}.asin = :asin")
@@ -107,12 +107,13 @@ def _keyword_hits(db: Session, req: SearchRequest) -> list[tuple[int, float]]:
         FROM review_chunks c
         JOIN review_documents d ON d.id = c.review_id
         WHERE {scope_sql}
-          AND similarity(c.text_normalized, :q) > 0.1
+          AND (c.text_normalized % :q OR c.text_normalized ILIKE :like)
         ORDER BY score DESC
         LIMIT :lim
         """
     )
     try:
+        db.execute(text("SELECT set_config('pg_trgm.similarity_threshold', '0.1', true)"))
         rows = db.execute(sql, {**params, "q": query, "like": like, "lim": req.keyword_top}).all()
     except Exception as exc:  # similarity 不可用（pg_trgm 未启用）等
         logger.warning("关键词相似度检索失败，回退 ILIKE: %s", exc)
@@ -146,18 +147,23 @@ def _vector_hits(db: Session, req: SearchRequest) -> list[tuple[int, float]]:
         logger.info("向量检索跳过（embedding 不可用）")
         return []
     scope_sql, params = _scope_sql(req)
+    dim = embedder.storage_dim()
     sql = text(
         f"""
-        SELECT c.review_id AS rid, (1 - (c.embedding <=> CAST(:qvec AS vector))) AS score
+        SELECT c.review_id AS rid, (1 - (c.embedding <=> CAST(:qvec AS halfvec({dim})))) AS score
         FROM review_chunks c
         JOIN review_documents d ON d.id = c.review_id
         WHERE {scope_sql}
           AND c.embedding IS NOT NULL
-        ORDER BY c.embedding <=> CAST(:qvec AS vector)
+        ORDER BY c.embedding <=> CAST(:qvec AS halfvec({dim}))
         LIMIT :lim
         """
     )
     try:
+        db.execute(
+            text("SELECT set_config('hnsw.ef_search', :ef, true)"),
+            {"ef": str(max(100, req.vector_top * 2))},
+        )
         rows = db.execute(sql, {**params, "qvec": str(list(query_vec)), "lim": req.vector_top}).all()
     except Exception as exc:  # noqa: BLE001
         logger.warning("向量检索失败（可能未装 pgvector）: %s", exc)
@@ -265,7 +271,7 @@ def list_reviews_by_asin(
     只按 ASIN 精确匹配，不做任何语义/相似度召回，避免不同痛点被合并。
     返回的 review_body 与 raw_payload 均为入库时的原文，绝不改写。
     """
-    conds = ["d.asin = :asin"]
+    conds = ["d.asin = :asin", "d.is_deleted_source = false"]
     params: dict[str, Any] = {"asin": str(asin).upper().strip()}
     # 共享 RAG 不按 workspace 过滤；参数保留以兼容既有调用方。
     scope_sql = " AND ".join(conds)

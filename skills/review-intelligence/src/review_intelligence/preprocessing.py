@@ -136,14 +136,14 @@ def deduplicate(reviews: list[ReviewRecord]) -> tuple[list[ReviewRecord], list[d
             # 维度：同一评论文本可能因为亚马逊共享评论池出现在多个
             # ASIN 下，不能把它们合并成首个 ASIN（否则细分市场会只剩
             # 一个 ASIN）。同一 ASIN 内才按内容指纹去重。
+            # 只按「ASIN + 正文」判重：同一条评论被重复抓到时日期/星级/标题
+            # 会有细微差异，带进指纹会把同一条评论算成多条（实测 1505 行只有
+            # 1071 条不同正文）。跨 ASIN 仍各自保留，不合并不同产品。
             key = (
                 "fingerprint",
                 (review.asin or "").upper(),
                 review.source,
                 review.content_hash,
-                review.review_date or "",
-                str(review.rating or ""),
-                review.review_title or "",
             )
             reason = "content_fingerprint"
         if key in seen:

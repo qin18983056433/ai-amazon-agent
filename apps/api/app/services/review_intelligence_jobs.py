@@ -18,7 +18,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -267,6 +267,7 @@ def refresh_single_asin_cache(job_id: str, asin: str) -> dict[str, Any]:
 
 
 from app.core.config import get_settings
+from app.integrations import review_cos as review_cos_store
 from app.integrations.hermes_agent import get_alex_acquisition_run, parse_alex_acquisition_run, probe_alex_gateway, recover_alex_acquisition_answer, request_alex_question_plan, request_review_rescue, request_review_stage_supervision, start_alex_acquisition_run, stop_alex_acquisition_run
 from app.integrations.sellersprite_mcp import REVIEW_PAGE_SIZE, SellerSpriteMCP, extract_rows, extract_total, normalize_review_date, normalize_variant, normalize_sales_trend
 from app.integrations.xydc_mcp import XydcMCP, extract_category_context, extract_child_asins, extract_keyword_terms, provider_error_message, wrap_keyword_payload, wrap_product_payload
@@ -781,18 +782,62 @@ def _cached_crawl_unique_rows(options: ReviewJobOptions, asin: str) -> int | Non
     return len(seen) or None
 
 
+def _mcp_latest_review_date(client: Any, options: ReviewJobOptions, asin: str) -> Any:
+    """Probe only the first MCP review page and return its newest review date."""
+    if client is None:
+        return None
+    try:
+        payload = client.call_tool(
+            "review",
+            {"asin": asin, "marketplace": options.marketplace, "page": 1, "size": REVIEW_PAGE_SIZE},
+        )
+    except Exception as exc:  # noqa: BLE001 探针失败时保守回退到 RAG
+        logger.warning("MCP 最新评论探针失败 asin=%s: %s", asin, exc)
+        return None
+    dates = []
+    for row in extract_rows(payload):
+        raw_date = next(
+            (row.get(key) for key in ("date", "reviewDate", "review_date", "createTime") if row.get(key)),
+            None,
+        )
+        normalized = normalize_review_date(raw_date)
+        if not normalized:
+            continue
+        try:
+            dates.append(datetime.fromisoformat(normalized).date())
+        except ValueError:
+            continue
+    return max(dates, default=None)
+
+
 def _restore_vector_store_cache(
     job_id: str, options: ReviewJobOptions, asins: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """把向量库当作评论缓存：库里已有该 ASIN 的评论时，直接构造抓取产物并跳过 MCP。
-
-    判定规则：库里该 ASIN 的条数 >= 上一次成功抓取去重后的条数（没有历史抓取记录时，
-    库里有数据即采用）；否则交给 MCP 补齐。产物与真实抓取完全一致
-    （inputs/mcp-*.csv + mcp-raw + mcp-stream 完成标记），下游环节无需改动。
-    """
+    """把向量库当作评论缓存：用 RAG 最新评论日期与 MCP 第一页最新评论日期比较。"""
+    if options.cache_mode == "refresh":
+        return []
     if not getattr(get_settings(), "review_rag_prefer_vector_store", False):
         return []
     directory = _job_dir(job_id)
+    probe_client = None
+    probe_attempted = False
+
+    def get_probe_client():
+        nonlocal probe_client, probe_attempted
+        if probe_attempted:
+            return probe_client
+        probe_attempted = True
+        if get_settings().sellersprite_mcp_url:
+            try:
+                probe_client = SellerSpriteMCP(
+                    get_settings().sellersprite_mcp_url,
+                    min(30, options.timeout_seconds),
+                    1,
+                    options.mcp_requests_per_minute,
+                )
+            except Exception as exc:  # noqa: BLE001 探测失败仍可使用 RAG
+                logger.warning("RAG 最新评论探针初始化失败: %s", exc)
+        return probe_client
     hits: list[dict[str, Any]] = []
     for asin in asins or [options.product_asin, *options.competitor_asins]:
         asin = asin.upper()
@@ -805,6 +850,15 @@ def _restore_vector_store_cache(
         rows = _vector_store_review_rows(asin)
         if not rows:
             continue
+        rag_latest = max(
+            (row.review_date for row in rows if row.review_date is not None),
+            default=None,
+        )
+        mcp_latest = _mcp_latest_review_date(get_probe_client(), options, asin)
+        incremental_since = None
+        if mcp_latest is not None and (rag_latest is None or mcp_latest > rag_latest):
+            # MCP 有更新的评论：保留 RAG 全量，只补抓比 rag_latest 更新的部分
+            incremental_since = rag_latest.isoformat() if rag_latest else None
         expected = _cached_crawl_unique_rows(options, asin)
         if expected is not None and len(rows) < expected:
             continue  # 库里比上次实抓的更少 → 仍走 MCP 补齐
@@ -862,6 +916,8 @@ def _restore_vector_store_cache(
         hits.append({
             "asin": asin, "source": "vector-store",
             "review_rows": len(rows), "expected_rows": expected,
+            "incremental_since": incremental_since,
+            "mcp_latest": mcp_latest.isoformat() if mcp_latest else None,
         })
     return hits
 
@@ -1073,11 +1129,234 @@ def _replace_with_retry(source: Path, target: Path, attempts: int = 6) -> None:
     raise last_error  # type: ignore[misc]
 
 
+def _schedule_email_notification(job: dict[str, Any]) -> None:
+    try:
+        from app.services.email_notifier import notify_review_job_email
+    except Exception:
+        return
+    threading.Thread(
+        target=notify_review_job_email,
+        args=(dict(job),),
+        name=f"email-notify-{job.get('job_id') or ''}",
+        daemon=True,
+    ).start()
+
+
+def _schedule_wecom_notification(job: dict[str, Any]) -> None:
+    try:
+        from app.services.wecom_notifier import notify_review_job_status
+    except Exception:
+        return
+    threading.Thread(
+        target=notify_review_job_status,
+        args=(dict(job),),
+        name=f"wecom-notify-{job.get('job_id') or ''}",
+        daemon=True,
+    ).start()
+
+
+def _cos_pending_path() -> Path:
+    return _root() / "cos-delete-pending.json"
+
+
+def _read_cos_pending() -> list[dict[str, Any]]:
+    path = _cos_pending_path()
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return []
+    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+
+def _write_cos_pending(items: list[dict[str, Any]]) -> None:
+    path = _cos_pending_path()
+    temporary = path.parent / f".{uuid.uuid4().hex[:12]}.tmp"
+    try:
+        temporary.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        _replace_with_retry(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _delete_cos_artifacts(job_id: str) -> bool:
+    """删除该任务在 COS 的产物；失败时写入待重试清单，不影响本地删除。"""
+    if not review_cos_store.is_enabled():
+        return True
+    try:
+        review_cos_store.delete_artifacts(job_id)
+        return True
+    except Exception as exc:  # noqa: BLE001 - COS 失败不能阻塞本地删除
+        logger.warning("review cos delete failed job=%s error=%s", job_id, exc)
+        pending = _read_cos_pending()
+        prior = next((item for item in pending if str(item.get("job_id")) == job_id), {})
+        pending = [item for item in pending if str(item.get("job_id")) != job_id]
+        pending.append({
+            "job_id": job_id,
+            "attempts": int(prior.get("attempts") or 0) + 1,
+            "last_error": str(exc)[:300],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+        try:
+            _write_cos_pending(pending)
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
+def retry_pending_cos_deletes() -> int:
+    pending = _read_cos_pending()
+    if not pending or not review_cos_store.is_enabled():
+        return 0
+    remaining: list[dict[str, Any]] = []
+    cleared = 0
+    for item in pending:
+        job_id = str(item.get("job_id") or "")
+        if not job_id:
+            continue
+        try:
+            review_cos_store.delete_artifacts(job_id)
+            cleared += 1
+        except Exception as exc:  # noqa: BLE001
+            item["attempts"] = int(item.get("attempts") or 0) + 1
+            item["last_error"] = str(exc)[:300]
+            item["updated_at"] = datetime.now(timezone.utc).isoformat()
+            remaining.append(item)
+    if remaining != pending:
+        try:
+            _write_cos_pending(remaining)
+        except Exception:  # noqa: BLE001
+            pass
+    return cleared
+
+
+def _archive_job_to_cos(job_id: str, directory: Path) -> None:
+    files = {kind: directory / name for kind, (name, _) in _DOWNLOADS.items()}
+    if not get_settings().review_cos_include_structured_json:
+        # 结构化 JSON 只给报表脚本用，前端不读也不提供下载，默认不占 COS 空间
+        files.pop("json", None)
+    previous: dict[str, Any] | None = None
+    manifest_path = directory / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            previous = None
+    try:
+        manifest = review_cos_store.upload_artifacts(job_id, files, previous=previous)
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        current = get_job(job_id) or {}
+        metrics = dict(current.get("metrics") or {})
+        metrics["cos_archive"] = {
+            "status": "uploaded",
+            "synced_at": manifest.get("generated_at"),
+            "uploaded_count": int(manifest.get("uploaded_count") or 0),
+            "object_count": len(manifest.get("artifacts") or []),
+            "total_bytes": int(manifest.get("total_bytes") or 0),
+        }
+        _update(job_id, metrics=metrics)
+    except Exception as exc:  # noqa: BLE001 - 归档失败不影响本地结果
+        logger.warning("review cos archive failed job=%s error=%s", job_id, exc)
+        current = get_job(job_id) or {}
+        metrics = dict(current.get("metrics") or {})
+        metrics["cos_archive"] = {
+            "status": "failed",
+            "error": str(exc)[:300],
+            "attempted_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            _update(job_id, metrics=metrics)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_COS_SYNC_LOCK = threading.Lock()
+_COS_SYNC_TIMERS: dict[str, threading.Timer] = {}
+
+
+def _run_cos_sync(job_id: str, directory: Path) -> None:
+    with _COS_SYNC_LOCK:
+        _COS_SYNC_TIMERS.pop(job_id, None)
+    _archive_job_to_cos(job_id, directory)
+
+
+def _archive_job_now(job_id: str, directory: Path) -> None:
+    """任务进程是短生命周期的，归档必须同步执行，避免守护线程随进程退出被丢弃。"""
+    if not review_cos_store.is_enabled():
+        return
+    try:
+        _archive_job_to_cos(job_id, directory)
+    except Exception as exc:  # noqa: BLE001 - 归档失败不影响任务结果
+        logger.warning("review cos archive failed job=%s error=%s", job_id, exc)
+
+
+def _schedule_cos_sync(job_id: str, directory: Path, delay: float = 4.0) -> None:
+    """产物变化后合并触发一次 COS 同步（只上传变化的文件）。"""
+    if not review_cos_store.is_enabled():
+        return
+    with _COS_SYNC_LOCK:
+        existing = _COS_SYNC_TIMERS.pop(job_id, None)
+        if existing is not None:
+            existing.cancel()
+        timer = threading.Timer(delay, _run_cos_sync, args=(job_id, directory))
+        timer.daemon = True
+        _COS_SYNC_TIMERS[job_id] = timer
+        timer.start()
+
+
+def cleanup_expired_review_artifacts(retention_days: int | None = None) -> dict[str, int]:
+    """清理超过保留期的历史任务：COS 产物和本地目录一起删除，不留空壳记录。"""
+    settings = get_settings()
+    days = int(retention_days if retention_days is not None else settings.review_cos_retention_days)
+    if days <= 0:
+        return {"expired": 0, "failed": 0}
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, days))
+    jobs_root = _root() / "jobs"
+    removed = 0
+    failed = 0
+    if not jobs_root.is_dir():
+        return {"expired": 0, "failed": 0}
+    for directory in jobs_root.iterdir():
+        if not directory.is_dir():
+            continue
+        status_path = directory / "status.json"
+        if not status_path.is_file():
+            continue
+        try:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if str(status.get("status") or "") in _HISTORY_ACTIVE_STATUSES:
+            continue
+        stamp = str(status.get("updated_at") or status.get("created_at") or "")
+        try:
+            updated = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except Exception:  # noqa: BLE001
+            continue
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        if updated > cutoff:
+            continue
+        job_id = str(status.get("job_id") or directory.name)
+        # COS 删除失败会写入待重试清单（按 job_id 推导 key），不影响本地清理
+        _delete_cos_artifacts(job_id)
+        try:
+            shutil.rmtree(directory)
+            removed += 1
+        except OSError:
+            failed += 1
+    return {"expired": removed, "failed": failed}
+
+
 def _update(job_id: str, **changes: Any) -> dict[str, Any]:
     path = _job_dir(job_id) / "status.json"
     with _FILE_LOCKS[str(path.resolve())]:
         with _file_lock(path):
             current = json.loads(path.read_text(encoding="utf-8"))
+            previous_status = str(current.get("status") or "")
             current.update(changes)
             current["updated_at"] = datetime.now(timezone.utc).isoformat()
             temporary = path.parent / f".{uuid.uuid4().hex[:12]}.tmp"
@@ -1086,6 +1365,15 @@ def _update(job_id: str, **changes: Any) -> dict[str, Any]:
                 _replace_with_retry(temporary, path)
             finally:
                 temporary.unlink(missing_ok=True)
+    if "downloads" in changes:
+        # 产物列表变化 = 报表/问答文件被重写，合并后再同步一次 COS
+        try:
+            _schedule_cos_sync(job_id, path.parent)
+        except Exception:  # noqa: BLE001
+            pass
+    if str(current.get("status") or "") != previous_status:
+        _schedule_wecom_notification(current)
+        _schedule_email_notification(current)
     return current
 
 
@@ -1278,6 +1566,82 @@ def _csv_data_row_count(path: Path) -> int:
         return sum(1 for row in reader if any(str(value).strip() for value in row))
 
 
+def _csv_row_from_mcp(asin: str, row: dict[str, Any]) -> dict[str, Any]:
+    """把 MCP 原始行转成 inputs/mcp-*.csv 的统一字段。"""
+    pick = lambda *keys: next((row.get(key) for key in keys if row.get(key) not in (None, "")), "")
+    images = pick("images", "imageUrls", "reviewImages")
+    videos = pick("videos", "videoUrls", "reviewVideos")
+    media_text = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":")) if isinstance(value, (list, dict)) else str(value or "")
+    media_count = lambda value: len(value) if isinstance(value, list) else (1 if value else 0)
+    return {
+        "ASIN": asin, "评论ID": pick("reviewId", "review_id", "id"),
+        "评论时间": normalize_review_date(pick("date", "reviewDate", "review_date", "createTime")),
+        "星级": pick("star", "rating", "score"), "标题": pick("title", "reviewTitle"),
+        "内容": pick("content", "reviewContent", "body"),
+        "型号": normalize_variant(pick("variation", "variant", "style", "skus")),
+        "图片链接": media_text(images), "视频链接": media_text(videos),
+        "图片数量": media_count(images), "视频数量": media_count(videos),
+        "来源": "sellersprite-mcp",
+    }
+
+
+def _fetch_incremental_into_csv(
+    job_id: str, client: Any, options: ReviewJobOptions, asin: str, csv_path: Path,
+    since_iso: str, minimum_interval: float, last_request_at: float,
+) -> tuple[int, float]:
+    """保留已有历史评论，只追加比 since_iso 更新的评论，去重后写回同一个 CSV。"""
+    existing: list[dict[str, str]] = []
+    if csv_path.is_file():
+        with csv_path.open(encoding="utf-8-sig", newline="") as handle:
+            existing = list(csv.DictReader(handle))
+    seen = {
+        (str(row.get("评论ID") or "").strip() or str(row.get("内容") or "").strip())
+        for row in existing
+    }
+    added: list[dict[str, Any]] = []
+    page = 1
+    while page <= 50:
+        wait = minimum_interval - (time.monotonic() - last_request_at)
+        if wait > 0:
+            time.sleep(wait)
+        _raise_if_pause_requested(job_id)
+        payload = client.call_tool(
+            "review",
+            {"asin": asin, "marketplace": options.marketplace, "page": page, "size": REVIEW_PAGE_SIZE},
+        )
+        last_request_at = time.monotonic()
+        batch = extract_rows(payload)
+        if not batch:
+            break
+        fresh = []
+        for row in batch:
+            raw_date = next((row.get(key) for key in ("date", "reviewDate", "review_date", "createTime") if row.get(key)), "")
+            date_text = str(normalize_review_date(raw_date) or "")
+            if date_text and date_text > since_iso:
+                fresh.append(row)
+        if not fresh:
+            break
+        for row in fresh:
+            key = str(row.get("reviewId") or row.get("review_id") or row.get("id") or "").strip() or str(row.get("content") or "").strip()
+            if key in seen:
+                continue
+            seen.add(key)
+            added.append(row)
+        if len(batch) < REVIEW_PAGE_SIZE:
+            break
+        page += 1
+    if added:
+        merged = existing + [_csv_row_from_mcp(asin, row) for row in added]
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with csv_path.open("w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.DictWriter(handle, fieldnames=[
+                "ASIN", "评论ID", "评论时间", "星级", "标题", "内容", "型号",
+                "图片链接", "视频链接", "图片数量", "视频数量", "来源",
+            ])
+            writer.writeheader()
+            writer.writerows(merged[: options.max_reviews_per_asin])
+    return len(added), last_request_at
+
 def _write_review_input_csv(path: Path, asin: str, rows: list[dict[str, Any]], limit: int) -> None:
     """把抓取到的评论落成 inputs/mcp-<asin>.csv。
 
@@ -1286,16 +1650,13 @@ def _write_review_input_csv(path: Path, asin: str, rows: list[dict[str, Any]], l
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8-sig") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["ASIN", "评论ID", "评论时间", "星级", "标题", "内容", "型号", "图片链接", "视频链接", "图片数量", "视频数量", "来源"])
+        writer = csv.DictWriter(stream, fieldnames=[
+            "ASIN", "评论ID", "评论时间", "星级", "标题", "内容", "型号",
+            "图片链接", "视频链接", "图片数量", "视频数量", "来源",
+        ])
         writer.writeheader()
         for row in rows[:limit]:
-            pick = lambda *keys: next((row.get(key) for key in keys if row.get(key) not in (None, "")), "")
-            images = pick("images", "imageUrls", "reviewImages")
-            videos = pick("videos", "videoUrls", "reviewVideos")
-            media_text = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":")) if isinstance(value, (list, dict)) else str(value or "")
-            media_count = lambda value: len(value) if isinstance(value, list) else (1 if value else 0)
-            writer.writerow({"ASIN": asin, "评论ID": pick("reviewId", "review_id", "id"), "评论时间": normalize_review_date(pick("date", "reviewDate", "review_date", "createTime")), "星级": pick("star", "rating", "score"), "标题": pick("title", "reviewTitle"), "内容": pick("content", "reviewContent", "body"), "型号": normalize_variant(pick("variation", "variant", "style", "skus")), "图片链接": media_text(images), "视频链接": media_text(videos), "图片数量": media_count(images), "视频数量": media_count(videos), "来源": "sellersprite-mcp"})
-
+            writer.writerow(_csv_row_from_mcp(asin, row))
 
 def _mcp_review_crawl_needs_repair(directory: Path, asins: list[str], limit: int) -> bool:
     for asin in asins:
@@ -1467,6 +1828,98 @@ def get_job(job_id: str) -> dict[str, Any] | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+_HISTORY_ACTIVE_STATUSES = {"queued", "running", "dispatching_agent", "waiting_codex"}
+
+
+
+def _owner_name_map() -> dict[int, str]:
+    try:
+        from app.db.session import SessionLocal
+        from app.models.user import User
+
+        db = SessionLocal()
+        try:
+            return {int(user.id): str(user.username) for user in db.query(User).all()}
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 - 取不到用户名时回退
+        return {}
+
+
+def list_jobs(owner_id: int | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    """列出评论分析历史任务，按更新时间倒序。"""
+    jobs_root = _root() / "jobs"
+    if not jobs_root.is_dir():
+        return []
+    rows: list[dict[str, Any]] = []
+    owner_names = _owner_name_map()
+    for directory in jobs_root.iterdir():
+        if not directory.is_dir():
+            continue
+        status_path = directory / "status.json"
+        if not status_path.is_file():
+            continue
+        try:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 坏文件跳过，不影响整个列表
+            continue
+        job_owner = status.get("owner_id")
+        if owner_id is not None and job_owner is not None and int(job_owner) != int(owner_id):
+            continue
+        scope = status.get("analysis_scope") if isinstance(status.get("analysis_scope"), dict) else {}
+        summary = status.get("summary") if isinstance(status.get("summary"), dict) else {}
+        kpis = summary.get("kpis") if isinstance(summary.get("kpis"), dict) else {}
+        options: dict[str, Any] = {}
+        options_path = directory / "options.json"
+        if options_path.is_file():
+            try:
+                options = json.loads(options_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                options = {}
+        downloads = status.get("downloads") if isinstance(status.get("downloads"), dict) else {}
+        state = str(status.get("status") or "")
+        rows.append({
+            "job_id": str(status.get("job_id") or directory.name),
+            "status": state,
+            "stage": str(status.get("stage") or ""),
+            "progress": int(status.get("progress") or 0),
+            "message": str(status.get("message") or ""),
+            "created_at": status.get("created_at"),
+            "updated_at": status.get("updated_at"),
+            "product_asin": str(scope.get("product_asin") or options.get("product_asin") or ""),
+            "source_mode": str(scope.get("source_mode") or options.get("source_mode") or ""),
+            "market_analysis_mode": str(options.get("market_analysis_mode") or "manual"),
+            "total_asin_count": int(scope.get("total_asin_count") or 0),
+            "review_count": int(kpis.get("raw_reviews") or 0),
+            "effective_reviews": int(kpis.get("effective_reviews") or 0),
+            "model_choice": str((status.get("metrics") or {}).get("model_choice") or options.get("model_choice") or ""),
+            "downloads": {key: value for key, value in downloads.items() if isinstance(value, str) and value},
+            "batch_id": str((status.get("metrics") or {}).get("batch_id") or ""),
+            "owner_name": owner_names.get(int(job_owner), "") if job_owner is not None else "",
+            "owner_id": int(job_owner) if job_owner is not None else None,
+            "can_delete": state not in _HISTORY_ACTIVE_STATUSES,
+        })
+    rows.sort(key=lambda row: str(row.get("updated_at") or row.get("created_at") or ""), reverse=True)
+    return rows[: max(1, limit)]
+
+
+def delete_job(job_id: str, owner_id: int | None = None) -> dict[str, Any]:
+    """删除一个历史任务目录（运行中的任务必须先取消/放弃）。"""
+    status = get_job(job_id)
+    if status is None:
+        raise ValueError("任务不存在")
+    job_owner = status.get("owner_id")
+    if owner_id is not None and job_owner is not None and int(job_owner) != int(owner_id):
+        raise ValueError("任务不存在")
+    if str(status.get("status") or "") in _HISTORY_ACTIVE_STATUSES:
+        raise ValueError("任务仍在运行，请先取消或放弃后再删除")
+    directory = _job_dir(job_id)
+    _delete_cos_artifacts(job_id)
+    if directory.is_dir():
+        shutil.rmtree(directory)
+    return {"job_id": job_id, "deleted": True}
+
+
 def cancel_queued_job(job_id: str) -> dict[str, Any]:
     status = get_job(job_id)
     if not status:
@@ -1556,7 +2009,108 @@ def _raise_if_pause_requested(job_id: str) -> None:
         raise JobPausedError("任务已由用户暂停")
 
 
-async def create_job(options: ReviewJobOptions, files: list[UploadFile], owner_id: int | None = None) -> dict[str, Any]:
+
+def _read_review_file_rows(path: Path) -> tuple[list[str], list[list[str]]]:
+    """读取上传的 csv/xlsx，返回 (表头, 数据行)。"""
+    suffix = path.suffix.lower()
+    rows: list[list[str]] = []
+    if suffix == ".csv":
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle)
+            for row in reader:
+                rows.append([str(cell or "").strip() for cell in row])
+    else:
+        from openpyxl import load_workbook
+
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        sheet = workbook[workbook.sheetnames[0]]
+        for row in sheet.iter_rows(values_only=True):
+            rows.append(["" if cell is None else str(cell).strip() for cell in row])
+        workbook.close()
+    if not rows:
+        return [], []
+    return rows[0], rows[1:]
+
+
+def _asin_column_index(header: list[str]) -> int | None:
+    """兼容常见表头：ASIN / 子ASIN / 商品ASIN / ASIN码 等。优先精确匹配。"""
+    normalized = [str(name or "").strip().lower() for name in header]
+    for index, name in enumerate(normalized):
+        if name == "asin":
+            return index
+    for index, name in enumerate(normalized):
+        if "子asin" in name or "child asin" in name:
+            return index
+    for index, name in enumerate(normalized):
+        if "asin" in name:
+            return index
+    return None
+
+
+def _split_inputs_by_asin(paths: list[str], inputs_dir: Path) -> tuple[list[str], list[str]]:
+    """按 ASIN 拆分上传文件；没有 ASIN 列时回退文件名里的 B0XXXXXXXX。"""
+    outputs: list[str] = []
+    detected: list[str] = []
+    for raw in paths:
+        path = Path(raw)
+        header, rows = _read_review_file_rows(path)
+        column = _asin_column_index(header)
+        groups: dict[str, list[list[str]]] = {}
+        if column is not None:
+            for row in rows:
+                value = row[column].strip().upper() if column < len(row) else ""
+                if len(value) == 10 and value.isalnum():
+                    groups.setdefault(value, []).append(row)
+        if groups:
+            for asin, group_rows in groups.items():
+                target = inputs_dir / f"mcp-{asin}.csv"
+                append = target.exists()
+                mode = "a" if append else "w"
+                encoding = "utf-8" if append else "utf-8-sig"
+                with target.open(mode, encoding=encoding, newline="") as handle:
+                    writer = csv.writer(handle)
+                    if not append:
+                        writer.writerow(header)
+                    writer.writerows(group_rows)
+                if str(target) not in outputs:
+                    outputs.append(str(target))
+                if asin not in detected:
+                    detected.append(asin)
+            path.unlink(missing_ok=True)
+            continue
+        # ASIN 列为空或没有 ASIN 列：退回文件名
+        match = re.search(r"(B0[A-Z0-9]{8})", path.stem.upper())
+        if not match:
+            continue
+        asin = match.group(1)
+        if not header:
+            continue
+        # 统一落成 CSV：RAG 入库、原始数据表、skill plan 都按 mcp-*.csv 读
+        target = inputs_dir / f"mcp-{asin}.csv"
+        append = target.exists()
+        mode = "a" if append else "w"
+        encoding = "utf-8" if append else "utf-8-sig"
+        with target.open(mode, encoding=encoding, newline="") as handle:
+            writer = csv.writer(handle)
+            if not append:
+                writer.writerow(header)
+            writer.writerows(rows)
+        path.unlink(missing_ok=True)
+        if str(target) not in outputs:
+            outputs.append(str(target))
+        if asin not in detected:
+            detected.append(asin)
+    return outputs, detected
+
+async def create_job(
+    options: ReviewJobOptions,
+    files: list[UploadFile],
+    owner_id: int | None = None,
+    *,
+    seed_inputs: list[Path] | None = None,
+    batch_id: str | None = None,
+    web_base_url: str | None = None,
+) -> dict[str, Any]:
     # 人工输入任务不能继承浏览器残留的市场任务/条件。
     if options.market_analysis_mode == "manual":
         options = options.model_copy(update={"market_job_id": None, "market_segment": None})
@@ -1564,7 +2118,7 @@ async def create_job(options: ReviewJobOptions, files: list[UploadFile], owner_i
         options = options.model_copy(update={"hermes_rescue": True})
     if options.cache_ttl_hours < 720:
         options = options.model_copy(update={"cache_ttl_hours": 720})
-    if options.source_mode == "xlsx" and not files:
+    if options.source_mode == "xlsx" and not files and not seed_inputs:
         raise ValueError("XLSX模式至少需要上传一个文件")
     if options.source_mode in {"mcp", "mixed"} and not get_settings().sellersprite_mcp_url and get_settings().review_intelligence_executor != "manual_codex":
         raise ValueError("后端尚未配置SELLERSPRITE_MCP_URL")
@@ -1572,7 +2126,7 @@ async def create_job(options: ReviewJobOptions, files: list[UploadFile], owner_i
         raise ValueError("已勾选销量趋势，但后端尚未配置SELLERSPRITE_MCP_URL")
     if options.model_choice.startswith("deepseek_") and not get_settings().deepseek_api_key:
         raise ValueError("后端尚未配置DEEPSEEK_API_KEY")
-    if options.model_choice == "gpt_5_6_sol" and not get_settings().ephone_api_key:
+    if options.model_choice in {"gpt_5_6_sol", "gpt_6_1_sol"} and not get_settings().ephone_api_key:
         raise ValueError("后端尚未配置EPHONE_API_KEY")
     # Market-import jobs keep the market JSON as the authoritative attribute
     # source, but still need Xiyou relation/detail calls to discover parent /
@@ -1608,22 +2162,52 @@ async def create_job(options: ReviewJobOptions, files: list[UploadFile], owner_i
     inputs = directory / "inputs"
     inputs.mkdir(parents=True, exist_ok=False)
     saved: list[str] = []
-    for index, upload in enumerate(files):
-        suffix = Path(upload.filename or "").suffix.lower()
-        if suffix not in {".xlsx", ".csv"}:
-            raise ValueError("仅支持.xlsx或.csv评论文件")
-        target = inputs / f"{index + 1:02d}{suffix}"
-        with target.open("wb") as stream:
-            while chunk := await upload.read(1024 * 1024):
-                stream.write(chunk)
-        saved.append(str(target))
+    if seed_inputs:
+        for source in seed_inputs:
+            suffix = source.suffix.lower()
+            if suffix not in {".xlsx", ".csv"}:
+                continue
+            target = inputs / source.name
+            shutil.copy2(source, target)
+            saved.append(str(target))
+    else:
+        for index, upload in enumerate(files):
+            suffix = Path(upload.filename or "").suffix.lower()
+            if suffix not in {".xlsx", ".csv"}:
+                raise ValueError("仅支持.xlsx或.csv评论文件")
+            # 保留原文件名：文件名里常带 ASIN，重命名成 01.xlsx 会把它彻底丢掉
+            raw_stem = Path(upload.filename or "").stem
+            safe_stem = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "_", raw_stem).strip("._-")[:60]
+            target = inputs / (f"{index + 1:02d}-{safe_stem}{suffix}" if safe_stem else f"{index + 1:02d}{suffix}")
+            with target.open("wb") as stream:
+                while chunk := await upload.read(1024 * 1024):
+                    stream.write(chunk)
+            saved.append(str(target))
 
+    if saved:
+        # 不管有没有手填 ASIN，都先按 ASIN 拆分：避免按位置把文件挂到别的 ASIN 上，
+        # 也让 RAG 入库 / 家族去重 / plan 统一按 mcp-*.csv 读。
+        split_paths, detected = _split_inputs_by_asin(saved, inputs)
+        if detected:
+            saved = split_paths or saved
+            _merged_file_asins = list(dict.fromkeys([*options.file_asins, *detected]))
+            options = options.model_copy(update={
+                "file_asins": _merged_file_asins,
+                **({"product_asin": detected[0]} if not options.product_asin else {}),
+            })
+        elif not options.product_asin:
+            raise ValueError("上传文件里没有找到 ASIN 列，请补充产品 ASIN，或让文件名带上 B0XXXXXXXX")
     (directory / "options.json").write_text(options.model_dump_json(indent=2), encoding="utf-8")
     status = {
         "job_id": job_id, "status": "queued", "stage": "queued", "progress": 0,
         "owner_id": owner_id,
         "processed": 0, "total": 0, "message": "任务已进入文件队列", "error": None,
-        "summary": None, "downloads": {}, "metrics": {}, "executor": None, "execution_id": None,
+        "summary": None, "downloads": {},
+        "metrics": {
+            "model_choice": options.model_choice,
+            **({"batch_id": batch_id} if batch_id else {}),
+        },
+        "executor": None, "execution_id": None,
         "created_at": datetime.now(timezone.utc).isoformat(),
         # P0-3: 分析范围元数据
         "analysis_scope": {
@@ -1635,6 +2219,7 @@ async def create_job(options: ReviewJobOptions, files: list[UploadFile], owner_i
             "competitor_count": len(options.competitor_asins),
             "manual_asin_count": len(options.manual_asins or []),
             "total_asin_count": 1 + len(options.competitor_asins) + len(options.manual_asins or []),
+            "web_base_url": str(web_base_url or "").strip(),
         },
     }
     _write_json(directory / "status.json", status)
@@ -1652,6 +2237,55 @@ async def create_job(options: ReviewJobOptions, files: list[UploadFile], owner_i
     return status
 
 
+async def create_jobs(
+    options: ReviewJobOptions,
+    files: list[UploadFile],
+    model_choices: list[str],
+    owner_id: int | None = None,
+    web_base_url: str | None = None,
+) -> list[dict[str, Any]]:
+    """Create one independent job per selected model, sharing the same uploaded inputs."""
+    normalized: list[str] = []
+    for model in model_choices:
+        if model not in normalized:
+            normalized.append(model)
+    if not normalized:
+        raise ValueError("至少选择一个分析模型")
+
+    batch_id = str(uuid.uuid4())
+    first_options = options.model_copy(deep=True, update={"model_choice": normalized[0]})
+    jobs = [
+        await create_job(
+            first_options,
+            files,
+            owner_id=owner_id,
+            batch_id=batch_id,
+            web_base_url=web_base_url,
+        )
+    ]
+    seed_inputs = sorted(
+        path for path in (_job_dir(jobs[0]["job_id"]) / "inputs").glob("*")
+        if path.suffix.lower() in {".xlsx", ".csv"}
+    )
+    for model in normalized[1:]:
+        next_options = options.model_copy(
+            deep=True,
+            update={
+                "model_choice": model,
+                "manual_asins": list(options.manual_asins or []),
+            },
+        )
+        jobs.append(await create_job(
+            next_options,
+            [],
+            owner_id=owner_id,
+            seed_inputs=seed_inputs,
+            batch_id=batch_id,
+            web_base_url=web_base_url,
+        ))
+    return jobs
+
+
 def process_queued_job(job_id: str) -> None:
     """Run one claimed job through the local Skill; the claim records its executor."""
     directory = _job_dir(job_id)
@@ -1661,7 +2295,8 @@ def process_queued_job(job_id: str) -> None:
     if status["status"] not in {"queued", "failed"}:
         raise ValueError(f"任务状态不可接管: {status['status']}")
     options = ReviewJobOptions.model_validate_json((directory / "options.json").read_text(encoding="utf-8"))
-    if options.source_mode in {"mcp", "mixed"}:
+    _uploaded_inputs = list((directory / "inputs").glob("mcp-*.csv"))
+    if options.source_mode in {"mcp", "mixed"} and not _uploaded_inputs:
         requested = [options.product_asin, *options.competitor_asins]
         missing = [asin for asin in requested if not (directory / "inputs" / f"mcp-{asin.upper()}.csv").is_file()]
         cache_hits = _restore_mcp_cache(job_id, options) if missing else []
@@ -2255,16 +2890,21 @@ def _run_label_consolidation_with_progress(
                 raise JobAbandonedError("任务已由用户放弃")
             raise JobPausedError("任务已由用户暂停")
         completed = 0
+        total_groups = 5
         if partial_path.is_file():
             try:
                 partial = json.loads(partial_path.read_text(encoding="utf-8"))
                 completed = len(partial.get("completed_types", []))
+                # 归并按 (类型, 场景编码) 分桶后桶数不再固定为 5，用进度文件里的实际桶数
+                total_groups = int(partial.get("total_types") or total_groups)
             except (OSError, json.JSONDecodeError, TypeError):
                 completed = 0
+        total_groups = max(total_groups, completed, 1)
         if completed != last_completed:
             _update(
-                job_id, stage="aggregation", progress=min(87, 82 + completed),
-                message=f"模型正在全局归并细标签并校验完整性：已完成 {completed} / 5 类",
+                job_id, stage="aggregation",
+                progress=min(87, 82 + round(completed / total_groups * 5)),
+                message=f"模型正在全局归并细标签并校验完整性：已完成 {completed} / {total_groups} 组",
             )
             last_completed = completed
         time.sleep(1)
@@ -2741,7 +3381,7 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
     # 的证据(evidence_review_keys)，会把大量无关评论挂进来，也会让证据索引显示成别的维度。
     _dimension_source_type = {
         "人物特征": "persona", "使用时刻": "scenario", "使用地点": "scenario", "行为": "scenario",
-        "购买动机": "selling_point,pain_point,unmet_need",
+        "购买动机": "selling_point,unmet_need",
     }
     _evidence_by_label: dict[tuple[str, str], set[str]] = {}
     for _ev in payload.get("evidence") or []:
@@ -2907,6 +3547,13 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
             record["reason"] = ""
             profile_rows.append(record)
     # 四块画像：由模型按类型从细标签里提炼（只归类，不改统计；人物特征走人群类标签）。
+    # 16 维分类名（编码 -> 名称）：展示列优先用纠错后的编码，避免"分区与标签列互相矛盾"
+    _code_name: dict[str, str] = {}
+    for _row in aggregates:
+        _c = str(_row.get("dimension_code") or "").strip()
+        _n = str(_row.get("dimension_name") or "").strip()
+        if _c and _n:
+            _code_name.setdefault(_c, _n)
     dimension_map = payload.get("画像维度_提炼") or {}
     dimension_groups = dimension_map.get("维度") if isinstance(dimension_map, dict) else None
     if isinstance(dimension_groups, dict) and (dimension_groups.get("人物特征") or []):
@@ -2930,6 +3577,7 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
                 members = [str(x).strip() for x in raw_members if str(x).strip()]
                 if not members:
                     continue
+                group_codes = group.get("编码") if isinstance(group, dict) else None
                 stats: dict[str, dict[str, Any]] = {}
                 for row in aggregates:
                     for fine in row.get("fine_labels") or []:
@@ -2942,7 +3590,12 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
                         record["count"] += int(fine.get("mention_count") or 0)
                         record["evidence"].update(_evidence_for(_dimension_source_type.get(dimension, ""), label))
                         if not record.get("dimension"):
-                            record["dimension"] = str(row.get("dimension_name") or "")
+                            _shown = str(row.get("dimension_name") or "")
+                            if _dimension_source_type.get(dimension, "") == "scenario":
+                                _fixed = (group_codes or {}).get(label) or _SCENARIO_LABEL_AXIS.get(label)
+                                if _fixed:
+                                    _shown = _code_name.get(_fixed, _shown)
+                            record["dimension"] = _shown
                         asin = str(row.get("asin") or "").strip()
                         if asin:
                             record["asins"].add(asin)
@@ -3002,11 +3655,92 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
                 "asins": "",
             })
     # 购买动机使用评论侧卖点和未满足需求作为可追溯来源；每行仍保留
-    # 原五维类型、15维分类和证据，不调用 Alexa，也不伪造购买前结论。
+    # 原五维类型、16维分类和证据，不调用 Alexa，也不伪造购买前结论。
     # 购买动机：优先用模型从细标签提炼的"为什么买"条目；没有提炼结果时才退回
     # 卖点/未满足聚合（旧口径，容易和好评重复）。
     motive_groups = dimension_groups.get("购买动机") if isinstance(dimension_groups, dict) else None
     motive_rows = payload.get("purchase_motives") or payload.get("购买动机")
+    # 新口径：只统计评论里明确说了「为什么买/为什么换」的条目，
+    # 并且用模型写出的「买家意图短语」当组名，而不是痛点标签名。
+    _flagged = [item for item in (payload.get("evidence") or [])
+                if item.get("purchase_reason") and str(item.get("purchase_reason_zh") or "").strip()]
+    if (not isinstance(motive_rows, list) or not motive_rows) and _flagged:
+        _phrases: dict[str, list[str]] = {}
+        _asin_by_eid: dict[str, str] = {}
+        _row_by_eid: dict[str, dict[str, Any]] = {}
+        for _row in _flagged:
+            _phrase = str(_row.get("purchase_reason_zh") or "").strip()
+            _eid = str(_row.get("display_evidence_id") or _row.get("stable_evidence_id") or "")
+            if not _phrase or not _eid:
+                continue
+            _bucket = _phrases.setdefault(_phrase, [])
+            if _eid not in _bucket:
+                _bucket.append(_eid)
+            _asin_by_eid[_eid] = str(_row.get("asin") or "").strip()
+            _row_by_eid[_eid] = _row
+        if _phrases:
+            # 只做轻量归一（去掉「想要/希望」这类前缀），不做向量合并：
+            # 「想要更长的地钉」和「想要更粗的地钉」相似度 0.921，合并会丢掉需求差异。
+            _norm = {}
+            for _phrase, _eids in _phrases.items():
+                _key = str(_phrase).strip().strip("，。 、")
+                for _prefix in ("想要", "希望", "需要", "想", "要"):
+                    if _key.startswith(_prefix) and len(_key) > len(_prefix) + 2:
+                        _key = _key[len(_prefix):]
+                        break
+                _bucket = _norm.setdefault(_key, {"eids": set(), "votes": {}})
+                _bucket["eids"].update(_eids)
+                _bucket["votes"][_phrase] = _bucket["votes"].get(_phrase, 0) + len(_eids)
+            # 近义短语归一：只合同一个买家目标（更长/更粗这类不同需求不合并）
+            _counts = {_key: len(_bucket["eids"]) for _key, _bucket in _norm.items()}
+            if len(_counts) >= 4:
+                _mapping = _canonicalise_motive_phrases(_counts)
+                if _mapping:
+                    _merged_norm: dict[str, dict[str, Any]] = {}
+                    for _key, _bucket in _norm.items():
+                        _rep = _mapping.get(_key) or _key
+                        _target = _merged_norm.setdefault(_rep, {"eids": set(), "votes": {}})
+                        _target["eids"].update(_bucket["eids"])
+                        for _p, _c in _bucket["votes"].items():
+                            _target["votes"][_p] = _target["votes"].get(_p, 0) + _c
+                    _norm = _merged_norm
+            motive_rows = []
+            _total = sum(len(_bucket["eids"]) for _bucket in _norm.values()) or 1
+            for _key, _bucket in sorted(_norm.items(), key=lambda kv: -len(kv[1]["eids"])):
+                _eids = sorted(_bucket["eids"])
+                _name = max(_bucket["votes"].items(), key=lambda kv: kv[1])[0]
+                _count = len(_eids)
+                # 细标签 / 关联母标签 / 原因引用都来自支撑这条动机的证据评论本身
+                _fines: Counter[str] = Counter()
+                _parents: Counter[str] = Counter()
+                _quotes: list[str] = []
+                for _eid in _eids:
+                    _ev = _row_by_eid.get(_eid) or {}
+                    _fine = str(_ev.get("fine_label_zh") or _ev.get("fine_label_en") or "").strip()
+                    if _fine:
+                        _fines[_fine] += 1
+                    _parent = str(_ev.get("canonical_zh") or "").strip()
+                    if _parent:
+                        _parents[_parent] += 1
+                    _quote = str(_ev.get("evidence_quote") or "").strip()
+                    if _quote and len(_quotes) < 3:
+                        _quotes.append(_quote)
+                motive_rows.append({
+                    "name": _name,
+                    "type": "购买动机",
+                    "type_zh": "购买动机",
+                    "count": _count,
+                    "rate": round(_count / _total, 4),
+                    "dimension_15": "",
+                    "fine_labels": [
+                        {"name": _label, "count": _n}
+                        for _label, _n in _fines.most_common(10)
+                    ],
+                    "related_labels": "、".join(name for name, _ in _parents.most_common(5)),
+                    "asins": "、".join(sorted({_asin_by_eid.get(eid, "") for eid in _eids} - {""})),
+                    "evidence_ids": sorted(_eids),
+                    "reason": _quotes[0] if _quotes else "评论里明确说出的购买/替换意图",
+                })
     if (not isinstance(motive_rows, list) or not motive_rows) and isinstance(motive_groups, list) and motive_groups:
         motive_rows = []
         built_motives: list[dict[str, Any]] = []
@@ -3092,13 +3826,13 @@ def _build_summary(payload: dict[str, Any]) -> dict[str, Any]:
             motive_rows.append(record)
     return {
         "kpis": {"raw_reviews": len(raw), "effective_reviews": effective, "core_scenes": len(scenes), "priority_pains": len([x for x in pains if (x.get("mention_rate") or 0) >= 0.05])},
-        "top_pains": [item(x) for x in pains[:5]],
-        "top_selling": [item(x) for x in selling[:5]],
-        "top_unmet": [item(x) for x in unmet[:5]],
-        "top_scenes": [item(x) for x in scenes[:5]],
-        "top_personas": [item(x) for x in personas[:5]],
+        "top_pains": [item(x) for x in pains[:10]],
+        "top_selling": [item(x) for x in selling[:10]],
+        "top_unmet": [item(x) for x in unmet[:10]],
+        "top_scenes": [item(x) for x in scenes[:10]],
+        "top_personas": [item(x) for x in personas[:10]],
         # 新增报表数据源：仅透传分析引擎明确产出的结构化结果，不从
-        # 现有五维/15维标签臆造消费者画像或购买动机。
+        # 现有五维/16维标签臆造消费者画像或购买动机。
         "consumer_profile": profile_rows,
         "purchase_motives": motive_rows,
         "core_differences": [{
@@ -3528,7 +4262,9 @@ _PROFILE_DIMENSION_HINTS = {
         "具体是哪些维度由【本品类的评论证据】决定，不同品类差别很大，不要硬套举例："
         "例如质量与做工、耐用寿命、外观设计、尺寸规格、安装或使用难易、"
         "价格与性价比、与描述一致、包装物流、售后体验等；"
-        "不要把其中任何两项合并成一组"
+        "不要把其中任何两项合并成一组；"
+        "组名必须是买家视角的正向理由（例如「避免地钉弯曲」「省时省力」），"
+        "不能直接把故障或差评现象当组名；痛点类标签不参与购买动机"
     ),
 }
 
@@ -3538,7 +4274,7 @@ _PROFILE_DIMENSION_HINTS = {
 _PROFILE_GENERIC_GROUP_WORDS = ("通用", "其他", "各类", "综合", "笼统", "未分类")
 
 
-_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v47-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella-splitdims-stricttime-placekeengroups-batched-synonym4"
+_PROFILE_DIMENSION_PROMPT_VERSION = "profile-v54-groups60k-jsonformat-ctx64k-nogeneric-specific-shared-neutral-bite-noumbrella-splitdims-stricttime-placekeengroups-batched-synonym4"
 
 # 提炼时的分批上限与断连退避重试间隔（秒）。单批标签数过大（900+）会把本地
 # 模型压垮/断连，因此分批喂；合并用"拼接"（同义组后并），不做二次压缩。
@@ -3559,6 +4295,124 @@ _PROFILE_MERGE_SINK_EXACT = (
 
 
 
+# 碎组回收：成员数不超过这个值的组，会被归入语义最近的大组
+_PROFILE_TAIL_FOLD_MAX_MEMBERS = 2
+# 碎组少于这个数量就不折腾了
+_PROFILE_TAIL_FOLD_MIN_TAIL = 5
+
+
+def _fold_tail_groups(
+    invoke, dimension: str, groups: dict[str, list[str]],
+    tail_max: int = _PROFILE_TAIL_FOLD_MAX_MEMBERS,
+    min_tail: int = _PROFILE_TAIL_FOLD_MIN_TAIL,
+) -> dict[str, list[str]]:
+    """把「碎组」（成员很少的小组）归入语义最接近的已有大组，减少报告里的碎片。
+
+    只回收碎组，大组之间不做任何合并；成员是"换归属"而不是删除，信息不丢。
+    归入目标必须是已有大组，且不能是笼统名；模型说"无关"就保持原样。
+    """
+    tail = {name: members for name, members in groups.items() if len(members) <= tail_max}
+    main = {name: members for name, members in groups.items() if len(members) > tail_max}
+    if len(tail) < min_tail or len(main) < 2:
+        return groups
+
+    def _line(name: str, members: list[str]) -> str:
+        return f"- {name} | " + "、".join(str(item) for item in members[:6])
+
+    prompt = (
+        "严格只输出 JSON（不要解释文字、不要 Markdown 标题或列表）。\n"
+        f"下面是「{dimension}」维度已经分好的【大组】和【碎组】。\n"
+        "请把每个碎组归入**语义最接近**的那个大组（看的是同一类对象或同一个意思，不是字面像）。\n"
+        "如果某个碎组确实和任何大组都不同类，就把它自己填进去（表示保持原样）。\n"
+        "\n大组：\n"
+        + "\n".join(_line(name, members) for name, members in main.items())
+        + "\n\n碎组：\n"
+        + "\n".join(_line(name, members) for name, members in tail.items())
+        + "\n\n格式：\n"
+        + json.dumps({"归入": {next(iter(tail)): next(iter(main))}}, ensure_ascii=False)
+        + "\n\n再次强调：只输出上面的 JSON，不要任何解释文字。"
+    )
+    try:
+        text = (invoke(prompt) or "").strip()
+        text = re.sub(r",(\s*[\]}])", r"\1", text)
+        parsed = json.loads(text)
+    except Exception:  # noqa: BLE001 - 回收失败就保持原样
+        return groups
+    if not isinstance(parsed, dict):
+        return groups
+    mapping = parsed.get("归入")
+    if not isinstance(mapping, dict):
+        return groups
+
+    folded: dict[str, list[str]] = {name: list(members) for name, members in main.items()}
+    for name, members in tail.items():
+        target = str(mapping.get(name) or "").strip()
+        if target not in main or any(word in target for word in _PROFILE_MERGE_SINK_EXACT):
+            folded[name] = list(members)  # 没给出有效归属就保持原样
+            continue
+        bucket = folded[target]
+        for member in members:
+            if member not in bucket:
+                bucket.append(member)
+    return folded
+
+
+def _redistribute_generic_group(
+    invoke, dimension: str, members: list[str], existing_groups: list[dict[str, Any]],
+) -> tuple[dict[str, list[str]], list[str]]:
+    """把笼统组（模型没地方放就丢进来的那种）的成员重新分配掉。
+
+    规则：优先归入**已有具体组**（组名原样照抄）；确实没有合适的，才新建一个具体组。
+    返回 (目标组名 -> 成员列表, 没能分配的成员列表)。
+    模型没按要求输出时返回 ({}, members)，由调用方按原逻辑丢弃——绝不硬塞。
+    """
+    members = [str(item).strip() for item in members if str(item).strip()]
+    if not members:
+        return {}, []
+    lines: list[str] = []
+    for group in existing_groups:
+        name = str(group.get("含义") or "").strip()
+        if not name:
+            continue
+        sample = "、".join(str(x) for x in (group.get("成员") or [])[:4])
+        lines.append(f"- {name}" + (f"（示例：{sample}）" if sample else ""))
+    prompt = (
+        "严格只输出 JSON（不要解释文字、不要 Markdown 标题或列表）。\n"
+        f"下面是「{dimension}」维度里一批**没分好**的细标签，请把每一条分配到最合适的组：\n"
+        "1. 优先用【已有组】里的组名（必须原样照抄，一个字都不要改）；\n"
+        "2. 确实没有合适的，才给它起一个**具体**的新组名（不超过 12 个字，写清「对什么做了什么」）；\n"
+        "3. 新组名不许用「通用」「其他」「各类」「综合」「笼统」这类词，也不许只写一个笼统名词；\n"
+        "4. 每条标签只归一个组，不要丢。\n"
+        "\n【已有组】：\n" + ("\n".join(lines) if lines else "（暂无）") + "\n"
+        "\n【待分配标签】：\n" + "\n".join(f"- {item}" for item in members[:60]) + "\n"
+        "\n格式：\n" + json.dumps({"分配": {members[0]: "组名"}}, ensure_ascii=False)
+        + "\n\n再次强调：只输出上面的 JSON，不要任何解释文字。"
+    )
+    try:
+        text = (invoke(prompt) or "").strip()
+        text = re.sub(r",(\s*[\]}])", r"\1", text)
+        parsed = json.loads(text)
+    except Exception:  # noqa: BLE001 - 分配失败就交给调用方按原逻辑丢弃
+        return {}, members
+    mapping = parsed.get("分配") if isinstance(parsed, dict) else None
+    if not isinstance(mapping, dict):
+        return {}, members
+    known = set(members)
+    buckets: dict[str, list[str]] = {}
+    for label, target in mapping.items():
+        label = str(label).strip()
+        if label not in known:
+            continue
+        target = str(target or "").strip()[:20]
+        if not target or any(word in target for word in _PROFILE_GENERIC_GROUP_WORDS):
+            continue
+        bucket = buckets.setdefault(target, [])
+        if label not in bucket:
+            bucket.append(label)
+    assigned = {item for items in buckets.values() for item in items}
+    return buckets, [item for item in members if item not in assigned]
+
+
 def _char_overlap(left: str, right: str) -> float:
     """两个组名的字符重合度（确定性，用于超限时挑选最接近代表名的成员）。"""
     a, b = set(left), set(right)
@@ -3569,6 +4423,7 @@ def _char_overlap(left: str, right: str) -> float:
 
 def _canonicalise_profile_groups(
     invoke, dimension: str, groups: dict[str, list[str]], floor: int | None = None,
+    extra_rules: str = "",
 ) -> dict[str, list[str]]:
     """分批提炼之后的兜底归并：把「表达同一个意思」的组名并到代表组名上。
 
@@ -3603,10 +4458,11 @@ def _canonicalise_profile_groups(
         prompt = (
             "严格只输出 JSON（不要解释文字、不要 Markdown 标题或列表）。\n"
             f"下面是「{dimension}」维度已分好的全部组名。请把**意思相同或几乎相同**的组名合并到同一个代表组名上。\n"
-            "判断标准：只要两个组名指向同一种东西、同一个动作或同一种好处，只是用词、语序、详略、侧重不同"
-            "（例如「固定围栏防狗」和「固定狗用围栏」、「结构坚固不弯曲」和「材质坚固抗弯折」），就合并；"
+            "判断标准：只要两个组名指向同一种东西、同一个动作或同一种好处，"
+            "只是语序颠倒、详略不同、同义词替换或侧重不同，就合并；"
             "指向明显不同的对象或目的的不要合并。\n"
-            "下面的「示例标签」说明该组实际收纳了哪些细标签，判断时据此对齐语义。\n"
+            + extra_rules
+            + "下面的「示例标签」说明该组实际收纳了哪些细标签，判断时据此对齐语义。\n"
             "\n要求：\n"
             "1. 代表组名必须**从给出的组名里原样选一个**，不许自己新造名字；\n"
             f"2. 一个代表组名最多收纳 {_PROFILE_SYNONYM_MERGE_MAX_MEMBERS} 个组名（含它自己）；\n"
@@ -3726,6 +4582,1024 @@ def _normalise_profile_groups(raw: Any, chunk_labels: list[str]) -> dict[str, li
 
 
 
+# 四块画像与打标签阶段 16 维编码的对应关系（确定性取数，不再让模型重复判断）
+# 这两个块的细标签本身就少而具体（地点/时刻），直接用细标签当组名；
+# 人物特征与行为标签量大，仍用归并母标签。
+_PROFILE_DIM_FINE_LABEL_GROUPS = {"使用地点", "使用时刻"}
+# 这些块做完组名后，再用向量相似度合并一次（正反说法/同义说法归一）
+# 购买动机 / 行为不参与向量合并：组名都来自已归并的母标签，且同一动作或同一品类
+# 前缀会让相似度虚高（「锚固围栏 / 锚固木材 / 锚固鸡舍」0.77~0.87），
+# 低阈值会把整块并成一组（实测行为 14 组并成 1 组，「锚固围栏」占 93.9%）。
+_PROFILE_DIM_EMBEDDING_MERGE = {"人物特征", "使用地点", "使用时刻"}
+# 购买动机的标签来源（含 NON_PRODUCT 的包装/物流/客服）
+_PROFILE_MOTIVE_TYPES = ("selling_point", "unmet_need")
+
+# 场景轴纠错的最终结果（细标签 -> S01~S04）；由 _build_profile_dimensions_from_codes 写入，
+# 下游"16维标签"列改用它取数，保证展示的编码与所在分区一致。
+_SCENARIO_LABEL_AXIS: dict[str, str] = {}
+
+_PROFILE_DIMENSION_CODES = {
+    "人物特征": ("persona", ("P01", "P02", "P03")),
+    "使用时刻": ("scenario", ("S04",)),
+    "使用地点": ("scenario", ("S02",)),
+    "行为": ("scenario", ("S03",)),
+}
+
+
+# 场景轴纠错词表（通用词，不依赖品类）
+# 太宽泛、不适合当地点组名的词
+_PROFILE_TOO_BROAD_NAMES = ("地面", "户外", "场所", "区域", "场地", "环境", "位置", "土地")
+
+# 通用中文场所词归一：只处理「同一个地方的不同叫法」，不涉及任何品类。
+# 实测 embedding 把「庭院」判得离「花园」更近（0.845），但它和「院子」是同一个地方。
+_PLACE_LABEL_ALIASES = {
+    "庭院": "院子",
+    "院落": "院子",
+    "天井": "院子",
+    "前庭": "前院",
+}
+
+# 母标签名能否直接当组名：环境/地形/条件类概括名盖不住具体场所或时刻，
+# 宁可保留细标签原文，也不要拿「地形与表面状况」这种名字糊上去。
+_PROFILE_PARENT_NAME_REJECT_WORDS = (
+    "环境", "地形", "表面", "状况", "条件", "背景", "季节", "天气", "场所",
+    "区域", "户外", "地面", "位置", "土地", "各类", "综合", "其他", "通用",
+)
+# 跨度过大的笼统时段：说明不了"什么时候用"，不能当使用时刻
+# 笼统时段（跨度大到说明不了"什么时候用"）+ 日历月份（多为"购买月份"被误读成使用时机）
+_PROFILE_TOO_BROAD_TIME_WORDS = (
+    "全年", "整年", "常年", "长期", "一整年",
+    "一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月",
+    "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月",
+)
+# 用途/送礼/行程类：讲的是"用来干什么"，属于行为（使用任务），不是"什么时候用"
+_PROFILE_USAGE_WORDS = ("礼物", "送礼", "赠礼", "葬礼", "度假")
+# 物件/装饰名：被误标成"使用时刻"的东西（屏风、雨棚、骷髅装饰…），不是时机
+_PROFILE_TIME_OBJECT_WORDS = (
+    "屏风", "雨棚", "雨篷", "车棚", "系绳", "绳索", "拉绳", "桩", "支架", "架",
+    "装饰", "雕像", "雕塑", "骷髅", "女巫", "充气", "灯饰", "花环", "围栏", "围挡",
+)
+
+_PROFILE_AXIS_ACTION_WORDS = (
+    "固定", "锤入", "安装", "支撑", "加固", "标记", "施工", "打入", "插入",
+    "校正", "锚固", "封堵", "建造", "搭建", "替换", "训练", "圈养", "控制",
+)
+_PROFILE_AXIS_TIME_WORDS = (
+    "季节", "冬季", "秋天", "秋季", "春天", "夏季", "霜冻", "冻土", "圣诞节",
+    "万圣节", "节日", "周末", "风暴", "大风", "强风", "雨后", "夜间",
+)
+
+
+# 环境/条件类标签的归属线索（比向量更干脆）
+_PROFILE_AXIS_TIME_HINT_WORDS = ("季节", "节日", "天气", "风", "雨", "霜", "冻", "气候")
+_PROFILE_AXIS_PLACE_HINT_WORDS = ("地形", "地面", "土壤", "场所", "地貌")
+
+
+def _profile_parent_name_usable(name: str, axis_code: str) -> bool:
+    """母标签名能否直接当组名：要是干净的具体说法，且不能指向别的轴。"""
+    text = str(name or "").strip()
+    if not text or text in _PROFILE_TOO_BROAD_NAMES:
+        return False
+    if any(word in text for word in _PROFILE_PARENT_NAME_REJECT_WORDS):
+        return False
+    return _correct_scenario_axis(text, axis_code) == axis_code
+
+
+def _correct_scenario_axis(label: str, code: str) -> str:
+    """逐细标签纠错：时间类词归 S04、地点类词归 S02、动作类词归 S03，其余保持原编码。"""
+    if code not in {"S01", "S02", "S03", "S04"}:
+        return code
+    text = str(label or "")
+    # 用途/送礼/行程（"圣诞节礼物""临时葬礼旅行""多日度假"）是使用任务，不是时刻
+    if any(word in text for word in _PROFILE_USAGE_WORDS):
+        return "S03"
+    # 优先级：动作 > 时间 > 地点（否则「将桩打入地面」会被「地面」抢到地点去）
+    if any(word in text for word in _PROFILE_AXIS_ACTION_WORDS):
+        return "S03"
+    if any(word in text for word in _PROFILE_AXIS_TIME_WORDS) or any(
+        word in text for word in _PROFILE_AXIS_TIME_HINT_WORDS
+    ):
+        return "S04"
+    if any(word in text for word in _PROFILE_AXIS_PLACE_HINT_WORDS):
+        return "S02"
+    return code
+
+
+_PROFILE_AXIS_ANCHORS = {
+    "S02": "位置、场所、地形、地面、院子、花园",
+    "S03": "固定、安装、支撑、加固等动作",
+    "S04": "季节、节日、天气、时期、时刻",
+}
+# 只对这些"可疑"标签做向量复核（环境/地形/条件这类最容易串轴）
+_PROFILE_AXIS_SUSPICIOUS_WORDS = (
+    "环境", "地形", "条件", "背景", "状况", "天气", "气候", "因素",
+)
+
+
+def _vector_axis_correction(labels: dict[str, str], margin: float = 0.05) -> dict[str, str]:
+    """只对可疑标签做向量复核：谁最像就归谁，且要明显更贴合（margin）才改。"""
+    suspects = [
+        label for label in labels
+        if any(word in label for word in _PROFILE_AXIS_SUSPICIOUS_WORDS)
+    ]
+    if not suspects:
+        return labels
+    try:
+        import math  # noqa: PLC0415
+
+        import requests  # noqa: PLC0415
+
+        settings = get_settings()
+        endpoint = str(getattr(settings, "review_rag_embedding_endpoint", "") or "").rstrip("/")
+        model = str(getattr(settings, "review_rag_embedding_model", "") or "")
+        if not endpoint or not model:
+            return labels
+        codes = list(_PROFILE_AXIS_ANCHORS)
+        texts = list(_PROFILE_AXIS_ANCHORS.values()) + suspects
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), 32):
+            resp = requests.post(
+                f"{endpoint}/api/embed",
+                json={"model": model, "input": texts[start:start + 32]},
+                timeout=180,
+            )
+            resp.raise_for_status()
+            vectors.extend(resp.json().get("embeddings") or [])
+    except Exception:  # noqa: BLE001 - 向量不可用就保持规则结果
+        return labels
+    if len(vectors) != len(texts):
+        return labels
+
+    def _cos(a, b) -> float:
+        dot = sum(x * y for x, y in zip(a, b))
+        na = math.sqrt(sum(x * x for x in a))
+        nb = math.sqrt(sum(y * y for y in b))
+        return dot / (na * nb) if na and nb else 0.0
+
+    anchor_vectors = vectors[:len(codes)]
+    fixed = dict(labels)
+    for index, label in enumerate(suspects):
+        scores = {code: _cos(vectors[len(codes) + index], anchor_vectors[i]) for i, code in enumerate(codes)}
+        best = max(scores, key=lambda code: scores[code])
+        current = labels[label]
+        if best != current and scores[best] - scores.get(current, 0.0) >= margin:
+            fixed[label] = best
+    return fixed
+
+
+_FINE_LABEL_MERGE_TYPES = {"selling_point", "pain_point", "unmet_need"}
+
+
+def _unify_dimension_codes(payload: dict[str, Any]) -> dict[str, Any]:
+    """同一母标签被不同批次分到多个 16 维编码时，按提及次数取多数统一。
+
+    打标是分批独立做的，同一概念可能被分到 S02/S03/S04 等不同编码；
+    这里做一次全局仲裁，保证母标签只落在一个编码上（5 维随之稳定）。
+    """
+    from collections import Counter, defaultdict
+
+    aggregates = payload.get("aggregates") or []
+    weights: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    code_names: dict[str, str] = {}
+    for row in aggregates:
+        code = str(row.get("dimension_code") or "")
+        name = str(row.get("canonical_zh") or "")
+        if not code or not name:
+            continue
+        weights[(str(row.get("type") or ""), name)][code] += int(row.get("mention_count") or 0)
+        if row.get("dimension_name"):
+            code_names.setdefault(code, str(row.get("dimension_name")))
+
+    best_code = {
+        key: counter.most_common(1)[0][0]
+        for key, counter in weights.items()
+        if len(counter) > 1
+    }
+    if not best_code:
+        return {"status": "ok", "unified_labels": 0, "changed_rows": 0}
+
+    changed_rows = 0
+    for row in aggregates:
+        key = (str(row.get("type") or ""), str(row.get("canonical_zh") or ""))
+        target = best_code.get(key)
+        if not target or str(row.get("dimension_code") or "") == target:
+            continue
+        row["dimension_code"] = target
+        row["dimension_name"] = code_names.get(target, row.get("dimension_name") or "")
+        changed_rows += 1
+
+    return {"status": "ok", "unified_labels": len(best_code), "changed_rows": changed_rows}
+
+
+def _merge_rows_by_label(aggregates: list[dict[str, Any]]) -> int:
+    """合并 (ASIN, type, 母标签, 编码) 完全相同的聚合行，提及次数与证据累加。"""
+    merged: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    output: list[dict[str, Any]] = []
+    changed = 0
+    for row in aggregates:
+        key = (
+            str(row.get("asin") or ""), str(row.get("type") or ""),
+            str(row.get("canonical_zh") or ""), str(row.get("dimension_code") or ""),
+        )
+        target = merged.get(key)
+        if target is None:
+            clone = dict(row)
+            clone["fine_labels"] = [
+                dict(item) for item in (row.get("fine_labels") or []) if isinstance(item, dict)
+            ]
+            clone["evidence_review_keys"] = list(row.get("evidence_review_keys") or [])
+            clone["evidence_samples"] = [str(item) for item in (row.get("evidence_samples") or [])]
+            merged[key] = clone
+            output.append(clone)
+            continue
+
+        changed += 1
+        target["mention_count"] = int(target.get("mention_count") or 0) + int(row.get("mention_count") or 0)
+        target["original_mention_count"] = (
+            int(target.get("original_mention_count") or 0) + int(row.get("original_mention_count") or 0)
+        )
+        index = {
+            str(item.get("fine_label_zh") or item.get("fine_label_en") or ""): item
+            for item in target["fine_labels"]
+        }
+        for item in row.get("fine_labels") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("fine_label_zh") or item.get("fine_label_en") or "")
+            hit = index.get(name)
+            if hit is not None:
+                hit["mention_count"] = int(hit.get("mention_count") or 0) + int(item.get("mention_count") or 0)
+            else:
+                copy_item = dict(item)
+                target["fine_labels"].append(copy_item)
+                index[name] = copy_item
+        target["evidence_review_keys"] = list(
+            dict.fromkeys(
+                list(target.get("evidence_review_keys") or []) + list(row.get("evidence_review_keys") or [])
+            )
+        )
+        target["evidence_samples"] = list(
+            dict.fromkeys(
+                list(target.get("evidence_samples") or [])
+                + [str(item) for item in (row.get("evidence_samples") or [])]
+            )
+        )[:8]
+        review_total = int(target.get("review_total") or 0)
+        if review_total:
+            target["mention_rate"] = round(int(target.get("mention_count") or 0) / review_total, 6)
+        target["fine_labels"] = sorted(
+            target["fine_labels"], key=lambda item: -int(item.get("mention_count") or 0)
+        )
+
+    aggregates[:] = output
+    return changed
+
+
+def _normalize_evidence_text(text: Any) -> str:
+    """去掉 HTML 实体/标签/空白与标点，只留可比较的正文。"""
+    value = html.unescape(str(text or ""))
+    value = re.sub(r"<[^>]+>", " ", value)
+    value = re.sub(r"[\s\u3000]+", " ", value)
+    value = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff ]+", " ", value)
+    return re.sub(r"[\s\u3000]+", " ", value).strip().lower()
+
+
+def _run_quality_checks(payload: dict[str, Any]) -> dict[str, Any]:
+    """产出后自动体检：跨编码率、母标签近义对、证据匹配率、标签密度。"""
+    aggregates = payload.get("aggregates") or []
+    reviews = payload.get("原始评论") or []
+    evidence = payload.get("evidence") or []
+
+    codes_by_label: dict[tuple[str, str], set[str]] = defaultdict(set)
+    names_by_type: dict[str, list[str]] = defaultdict(list)
+    for row in aggregates:
+        name = str(row.get("canonical_zh") or "")
+        if not name:
+            continue
+        codes_by_label[(str(row.get("type") or ""), name)].add(str(row.get("dimension_code") or ""))
+        names_by_type[str(row.get("type") or "")].append(name)
+
+    total_labels = len(codes_by_label)
+    cross_code = sum(1 for codes in codes_by_label.values() if len(codes) > 1)
+    cross_code_rate = round(cross_code / total_labels, 4) if total_labels else 0.0
+
+    synonym_pairs = 0
+    synonym_examples: list[str] = []
+    for names in names_by_type.values():
+        unique = list(dict.fromkeys(names))
+        for left in range(len(unique)):
+            for right in range(left + 1, len(unique)):
+                if difflib.SequenceMatcher(a=unique[left], b=unique[right]).ratio() >= 0.85:
+                    synonym_pairs += 1
+                    if len(synonym_examples) < 5:
+                        synonym_examples.append(f"{unique[left]} / {unique[right]}")
+
+    joined = _normalize_evidence_text(" ".join(str(item.get("review_content") or "") for item in reviews))
+    matched = 0
+    for item in evidence:
+        quote = _normalize_evidence_text(item.get("original_review") or item.get("evidence_quote") or "")
+        if quote and quote in joined:
+            matched += 1
+    evidence_rate = round(matched / len(evidence), 4) if evidence else 0.0
+
+    density = round(len(aggregates) / len(reviews) * 100, 1) if reviews else 0.0
+    issues: list[str] = []
+    if cross_code_rate > 0.05:
+        issues.append(f"跨编码母标签 {cross_code_rate:.1%} 超过 5%")
+    if synonym_pairs > 5:
+        issues.append(f"母标签近义对 {synonym_pairs} 组超过 5")
+    if evidence and evidence_rate < 0.95:
+        issues.append(f"证据摘录命中原文 {evidence_rate:.1%} 低于 95%")
+
+    return {
+        "status": "warn" if issues else "ok",
+        "labels": total_labels,
+        "cross_code_labels": cross_code,
+        "cross_code_rate": cross_code_rate,
+        "synonym_pairs": synonym_pairs,
+        "synonym_examples": synonym_examples,
+        "evidence_items": len(evidence),
+        "evidence_match_rate": evidence_rate,
+        "labels_per_100_reviews": density,
+        "issues": issues,
+    }
+
+
+def _merge_aggregate_fine_labels(payload: dict[str, Any]) -> dict[str, Any]:
+    """用向量模型把同一母标签下近义的细标签并掉，减少'安装容易/简单/轻松'这类碎片。"""
+    try:
+        from app.services.review_rag.embedder import embed_texts
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "skipped", "reason": f"embedder unavailable: {exc}"}
+
+    # 0.82 是实测出来的分界：能并掉「坚固/坚固不变形(0.882)」「耐锈/不易生锈(0.891)」，
+    # 又不会把「坚固/坚固且无锈(0.819)」这类不同属性的并到一起。
+    _profile_threshold = 0.82
+    try:
+        threshold = float(os.getenv("REVIEW_FINE_LABEL_MERGE_THRESHOLD", str(_profile_threshold)))
+    except ValueError:
+        threshold = _profile_threshold
+
+    rows_touched = 0
+    before_total = 0
+    after_total = 0
+    for row in payload.get("aggregates") or []:
+        if str(row.get("type") or "") not in _FINE_LABEL_MERGE_TYPES:
+            continue
+        fines = [item for item in (row.get("fine_labels") or []) if isinstance(item, dict)]
+        if len(fines) < 2:
+            continue
+        labels = [str(item.get("fine_label_zh") or item.get("fine_label_en") or "").strip() for item in fines]
+        if any(not label for label in labels):
+            continue
+        try:
+            vectors = embed_texts(labels)
+        except Exception:  # noqa: BLE001 - 向量服务不可用时保持现状
+            continue
+        if len(vectors) != len(labels):
+            continue
+
+        parent_index = list(range(len(fines)))
+
+        def find(index: int) -> int:
+            while parent_index[index] != index:
+                parent_index[index] = parent_index[parent_index[index]]
+                index = parent_index[index]
+            return index
+
+        def cosine(left_vector: list[float], right_vector: list[float]) -> float:
+            dot = sum(a * b for a, b in zip(left_vector, right_vector))
+            norm_left = sum(a * a for a in left_vector) ** 0.5
+            norm_right = sum(b * b for b in right_vector) ** 0.5
+            if not norm_left or not norm_right:
+                return 0.0
+            return dot / (norm_left * norm_right)
+
+        for left in range(len(fines)):
+            for right in range(left + 1, len(fines)):
+                if cosine(vectors[left], vectors[right]) >= threshold:
+                    root_left, root_right = find(left), find(right)
+                    if root_left != root_right:
+                        parent_index[root_right] = root_left
+
+        clusters: dict[int, list[int]] = {}
+        for index in range(len(fines)):
+            clusters.setdefault(find(index), []).append(index)
+
+        merged: list[dict[str, Any]] = []
+        for members in clusters.values():
+            if len(members) == 1:
+                merged.append(fines[members[0]])
+                continue
+            best = max(
+                members,
+                key=lambda index: (int(fines[index].get("mention_count") or 0), -len(labels[index])),
+            )
+            record = dict(fines[best])
+            record["mention_count"] = sum(int(fines[index].get("mention_count") or 0) for index in members)
+            record["merged_from"] = [labels[index] for index in members if index != best][:8]
+            merged.append(record)
+
+        before_total += len(fines)
+        after_total += len(merged)
+        rows_touched += 1
+        row["fine_labels"] = sorted(merged, key=lambda item: -int(item.get("mention_count") or 0))
+
+    return {
+        "status": "ok",
+        "threshold": threshold,
+        "rows_touched": rows_touched,
+        "fine_labels_before": before_total,
+        "fine_labels_after": after_total,
+    }
+
+
+def _merge_groups_by_embedding(
+    groups: dict[str, list[str]], threshold: float = 0.78,
+    weights: dict[str, int] | None = None,
+) -> dict[str, list[str]]:
+    """用本地向量模型把"意思相同"的组名并起来（确定性：同一输入永远同一结果）。
+
+    余弦相似度 >= threshold 的组名归为一簇，代表名取最短的那个（更像核心名词）。
+    向量模型不可用/调用失败时原样返回，绝不阻断主流程。
+    """
+    names = list(groups)
+    if len(names) < 2:
+        return groups
+    import math  # noqa: PLC0415 - 与本模块其它模型调用一致，函数内导入
+
+    import requests  # noqa: PLC0415
+
+    try:
+        settings = get_settings()
+        endpoint = str(getattr(settings, "review_rag_embedding_endpoint", "") or "").rstrip("/")
+        model = str(getattr(settings, "review_rag_embedding_model", "") or "")
+        if not endpoint or not model:
+            return groups
+        # 市场级任务可能有上千条标签，单请求会超时/被截断，分批取向量
+        vectors: list[list[float]] = []
+        for start in range(0, len(names), 64):
+            response = requests.post(
+                f"{endpoint}/api/embed",
+                json={"model": model, "input": names[start:start + 64]},
+                timeout=180,
+            )
+            response.raise_for_status()
+            vectors.extend(response.json().get("embeddings") or [])
+    except Exception:  # noqa: BLE001 - 向量模型不可用就保持原样
+        return groups
+    if len(vectors) != len(names):
+        return groups
+
+    def _cosine(left: list[float], right: list[float]) -> float:
+        dot = sum(a * b for a, b in zip(left, right))
+        norm_left = math.sqrt(sum(a * a for a in left))
+        norm_right = math.sqrt(sum(b * b for b in right))
+        return dot / (norm_left * norm_right) if norm_left and norm_right else 0.0
+
+    # 先把向量归一化，之后只算点积（省掉每条重复算模长）
+    import operator  # noqa: PLC0415
+
+    unit: list[list[float]] = []
+    for vector in vectors:
+        norm = math.sqrt(sum(value * value for value in vector)) or 1.0
+        unit.append([value / norm for value in vector])
+
+    # 领队合并：按提及次数从高到低，每条标签要么自己当簇心，要么并入
+    # "跟簇心本人够像"的簇。不像并查集那样顺着 A~B~C 一路串起来——
+    # 市场级任务几百条标签时，串联会把整块吞成一团（实测"大风天气"吞了
+    # 圣诞节/万圣节/冬季，"院子"吞了粘土土壤/露台/草坪）。
+    order = sorted(
+        range(len(names)),
+        key=lambda index: (
+            -(weights.get(names[index], 0) if weights else 0),
+            len(names[index]),
+            names[index],
+        ),
+    )
+    assigned = [False] * len(names)
+    clusters: list[list[str]] = []
+    for index in order:
+        if assigned[index]:
+            continue
+        assigned[index] = True
+        members = [index]
+        rep_vector = unit[index]
+        for other in order:
+            if assigned[other]:
+                continue
+            if sum(map(operator.mul, rep_vector, unit[other])) >= threshold:
+                assigned[other] = True
+                members.append(other)
+        clusters.append(members)
+    # 第二轮：孤立的单标签组，若与某个已有簇里的"某个成员"近乎同义（>=0.9），
+    # 允许并进去。例：`在庭院中使用` 与 `庭院使用` 相似度 0.902，但它跟
+    # 簇心 `院子` 只有 0.754——只看簇心会把它拆开，看成员就并得回来。
+    # 门槛放在 0.9（远高于常规阈值），所以不会把 0.75~0.8 的近似一路串联成巨团。
+    near_dup = max(threshold, 0.9)
+    singles = [cluster for cluster in clusters if len(cluster) == 1]
+    clusters = [cluster for cluster in clusters if len(cluster) > 1]
+    for single in singles:
+        index = single[0]
+        best_value, best_cluster = 0.0, None
+        for cluster in clusters:
+            for other in cluster:
+                value = sum(map(operator.mul, unit[index], unit[other]))
+                if value > best_value:
+                    best_value, best_cluster = value, cluster
+        if best_cluster is not None and best_value >= near_dup:
+            best_cluster.append(index)
+        else:
+            clusters.append(single)
+    # 名称还原（每个簇按提及次数选代表名，由下方统一处理）
+    clusters = [[names[item] for item in cluster] for cluster in clusters]
+    if len(clusters) == len(names):
+        return groups
+    merged: dict[str, list[str]] = {}
+    for members in clusters:
+        # 组名别用「户外/地面」这种纯宽泛词：优先在成员里挑最重的具体名字
+        concrete = [name for name in members if str(name) not in _PROFILE_TOO_BROAD_NAMES]
+        pool = concrete or members
+        if weights:
+            rep = max(pool, key=lambda name: (weights.get(name, 0), -len(name)))
+        else:
+            rep = min(pool, key=lambda name: (len(name), -len(groups[name]), name))
+        bucket = merged.setdefault(rep, [])
+        for name in members:
+            for label in groups[name]:
+                if label not in bucket:
+                    bucket.append(label)
+    return merged
+
+
+_UNMET_DIRECTION_WORDS = (
+    "更", "增加", "减少", "加大", "加长", "加厚", "缩小", "支持", "兼容", "改为",
+    "添加", "加入", "去掉", "移除", "延长", "提升", "降低", "可选", "提供", "需要",
+    "扩充", "扩展", "增配", "简化", "优化",
+    "希望", "想要", "便于", "适配", "增强", "减轻", "替换", "补充",
+)
+
+
+def _fix_unmet_label_names(payload: dict[str, Any]) -> dict[str, Any]:
+    """未满足需求的母标签必须带变化方向；纯名词（如「桩长」「形状偏好」）回退到细标签。"""
+    renamed: dict[str, str] = {}
+    new_name_by_row: dict[int, str] = {}
+    for row in payload.get("aggregates") or []:
+        if str(row.get("type") or "") != "unmet_need":
+            continue
+        name = str(row.get("canonical_zh") or "").strip()
+        if not name or any(word in name for word in _UNMET_DIRECTION_WORDS):
+            continue
+        fines = [item for item in (row.get("fine_labels") or []) if isinstance(item, dict)]
+        if not fines:
+            continue
+        _directional = [
+            item for item in fines
+            if any(word in str(item.get("fine_label_zh") or "") for word in _UNMET_DIRECTION_WORDS)
+        ]
+        best = max(_directional or fines, key=lambda item: int(item.get("mention_count") or 0))
+        fine_name = str(best.get("fine_label_zh") or best.get("fine_label_en") or "").strip()
+        if not fine_name or fine_name == name:
+            continue
+        for _prefix in ("偏好", "喜欢", "倾向于"):
+            if fine_name.startswith(_prefix) and len(fine_name) > len(_prefix):
+                fine_name = "需要" + fine_name[len(_prefix):]
+                break
+        row["canonical_zh"] = fine_name
+        renamed[name] = fine_name
+    if renamed:
+        for item in payload.get("evidence") or []:
+            if str(item.get("type") or "") != "unmet_need":
+                continue
+            old = str(item.get("canonical_zh") or "").strip()
+            if old in renamed:
+                item["canonical_zh"] = renamed[old]
+    return renamed
+
+def _build_profile_dimensions_from_codes(
+    directory: Path, payload: dict[str, Any],
+) -> dict[str, list[dict[str, Any]]] | None:
+    """    按打标签阶段就定好的 16 维编码，直接统计出四块画像（纯计数，不调用模型）。
+
+    编码 -> 画像块：P01~P03 人物特征；S02 使用地点；S03 行为；S04 使用时刻。
+    组名优先用归并出来的母标签（标签归一映射），没有映射时退回细标签本身；
+    成员 = 该组下的细标签原文（下游 summary 按标签原文取数）。
+    返回 None 表示这批数据没有可用编码（旧数据），由调用方回退到模型提炼。
+    """
+    parent_by_label: dict[tuple[str, str], str] = {}
+    label_map_path = directory / "enrichment" / "标签归一映射.json"
+    if label_map_path.is_file():
+        try:
+            mapping_payload = json.loads(label_map_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 映射坏了就退回细标签名
+            mapping_payload = {}
+        for key, value in (mapping_payload.get("mappings") or {}).items():
+            parts = str(key).split("|")
+            zh = parts[2].strip() if len(parts) >= 3 else ""
+            parent = str((value or {}).get("parent_zh") or "").strip()
+            if zh and parent:
+                parent_by_label.setdefault((parts[0].strip(), zh), parent)
+
+    # 逐细标签决定场景轴：取它自己那些证据行的编码多数，再按规则纠错
+    label_axis: dict[str, str] = {}
+    _votes: dict[str, dict[str, int]] = {}
+    for _row in payload.get("evidence") or []:
+        if str(_row.get("type") or "") != "scenario":
+            continue
+        _label = str(_row.get("fine_label_zh") or "").strip()
+        _code = str(_row.get("dimension_code") or "").strip()
+        if not _label or _code not in {"S01", "S02", "S03", "S04"}:
+            continue
+        _votes.setdefault(_label, {})
+        _votes[_label][_code] = _votes[_label].get(_code, 0) + 1
+    for _label, _counts in _votes.items():
+        _top = max(_counts, key=lambda key: (_counts[key], key))
+        label_axis[_label] = _correct_scenario_axis(_label, _top)
+    # 可疑标签（环境/地形/条件类）用向量复核一次，明显更贴合才改
+    label_axis = _vector_axis_correction(label_axis)
+    _SCENARIO_LABEL_AXIS.clear()
+    _SCENARIO_LABEL_AXIS.update(label_axis)
+    # 每个细标签的提及次数（用于选代表名：取提及最多的那个）
+    label_weight: dict[str, int] = {}
+    for _row in payload.get("aggregates") or []:
+        for _fine in _row.get("fine_labels") or []:
+            if not isinstance(_fine, dict):
+                continue
+            _lbl = str(_fine.get("fine_label_zh") or _fine.get("fine_label_en") or "").strip()
+            if _lbl:
+                label_weight[_lbl] = label_weight.get(_lbl, 0) + int(_fine.get("mention_count") or 0)
+    found: dict[str, dict[str, list[str]]] = {name: {} for name in _PROFILE_DIMENSION_CODES}
+    # 每个场景母标签覆盖了哪些轴：画像子块只能复用「单一轴」的母标签名，
+    # 否则「庭院与露台装饰」这种跨地点/时刻/任务的母标签会被当成使用地点组名。
+    parent_axes: dict[str, set[str]] = {}
+    for _row in payload.get("aggregates") or []:
+        if str(_row.get("type") or "") != "scenario":
+            continue
+        _code = str(_row.get("dimension_code") or "").strip()
+        for _fine in _row.get("fine_labels") or []:
+            if not isinstance(_fine, dict):
+                continue
+            _label = str(_fine.get("fine_label_zh") or _fine.get("fine_label_en") or "").strip()
+            if not _label:
+                continue
+            _eff = label_axis.get(_label) or _correct_scenario_axis(_label, _code)
+            _parent = parent_by_label.get(("scenario", _label)) or ""
+            if _parent:
+                parent_axes.setdefault(_parent, set()).add(_eff)
+    # 细标签 -> 纠错后的编码；随产物落盘，供报表"16维标签"列取数
+    effective_by_label: dict[str, str] = {}
+    for row in payload.get("aggregates") or []:
+        row_type = str(row.get("type") or "")
+        code = str(row.get("dimension_code") or "").strip()
+        if not row_type or not code:
+            continue
+        for name, (want_type, codes) in _PROFILE_DIMENSION_CODES.items():
+            if row_type != want_type:
+                continue
+            for fine in row.get("fine_labels") or []:
+                if not isinstance(fine, dict):
+                    continue
+                label = str(fine.get("fine_label_zh") or fine.get("fine_label_en") or "").strip()
+                if not label:
+                    continue
+                effective_code = code
+                if row_type == "scenario":
+                    effective_code = label_axis.get(label) or _correct_scenario_axis(label, code)
+                    effective_by_label[label] = effective_code
+                if effective_code not in codes:
+                    continue
+                # 跨度过大的笼统时段（学年/全年）在时刻里没有指导意义，不展示
+                if name == "使用时刻" and (
+                    any(word in label for word in _PROFILE_TOO_BROAD_TIME_WORDS)
+                    or any(word in label for word in _PROFILE_TIME_OBJECT_WORDS)
+                ):
+                    continue
+                if name in _PROFILE_DIM_FINE_LABEL_GROUPS:
+                    # 地点细标签常是整句（"适合飞机行李架"），一条就占一行；
+                    # 母标签名干净时用它当组名，把同类场所收成一组。
+                    # 时刻不这么做：时刻的母标签多半是卖点/行为类名字
+                    # （实测有「全天候耐用性」），拿来当时刻组名只会更乱。
+                    _parent_name = parent_by_label.get((row_type, label)) or ""
+                    _parent_pure = parent_axes.get(_parent_name) == {effective_code}
+                    group = (
+                        _parent_name
+                        if name == "使用地点" and _parent_pure and _profile_parent_name_usable(_parent_name, effective_code)
+                        else label
+                    )
+                    if name == "使用地点":
+                        group = _PLACE_LABEL_ALIASES.get(group, group)
+                else:
+                    group = parent_by_label.get((row_type, label)) or label
+                    # 母标签是在"原始编码"下归出来的。若这个组名本身指向另一个轴
+                    # （例如行为块里的「季节与环境背景」「地形与表面状况」），
+                    # 说明它不属于本块，退回用细标签自身当组名，避免块名与成员打架。
+                    if row_type == "scenario" and group != label:
+                        if _correct_scenario_axis(group, effective_code) != effective_code:
+                            group = label
+                members = found[name].setdefault(group, [])
+                if label not in members:
+                    members.append(label)
+    # 购买动机：卖点 + 未满足（含 NON_PRODUCT 包装/物流/客服），痛点不进动机
+    motive_groups = found.setdefault("购买动机", {})
+    for row in payload.get("aggregates") or []:
+        if str(row.get("type") or "") not in _PROFILE_MOTIVE_TYPES:
+            continue
+        for fine in row.get("fine_labels") or []:
+            if not isinstance(fine, dict):
+                continue
+            label = str(fine.get("fine_label_zh") or fine.get("fine_label_en") or "").strip()
+            if not label:
+                continue
+            group = parent_by_label.get((str(row.get("type") or ""), label)) or label
+            members = motive_groups.setdefault(group, [])
+            if label not in members:
+                members.append(label)
+    if not any(found.values()):
+        return None
+    try:
+        _merge_threshold = float(
+            getattr(get_settings(), "review_intelligence_profile_merge_threshold", 0.75) or 0.75
+        )
+    except Exception:  # noqa: BLE001
+        _merge_threshold = 0.75
+    try:
+        _location_threshold = float(
+            getattr(get_settings(), "review_intelligence_location_merge_threshold", 0.75) or 0.75
+        )
+    except Exception:  # noqa: BLE001
+        _location_threshold = 0.75
+    try:
+        _motive_threshold = float(
+            getattr(get_settings(), "review_intelligence_motive_merge_threshold", 0.73) or 0.73
+        )
+    except Exception:  # noqa: BLE001
+        _motive_threshold = 0.73
+    try:
+        _persona_threshold = float(
+            getattr(get_settings(), "review_intelligence_persona_merge_threshold", 0.82) or 0.82
+        )
+    except Exception:  # noqa: BLE001
+        _persona_threshold = 0.82
+    for _name in _PROFILE_DIM_EMBEDDING_MERGE:
+        if not found.get(_name):
+            continue
+        if _name == "购买动机":
+            _thr = _motive_threshold
+        elif _name == "使用地点":
+            _thr = _location_threshold
+        elif _name == "人物特征":
+            _thr = _persona_threshold
+        else:
+            _thr = _merge_threshold
+        found[_name] = _merge_groups_by_embedding(found[_name], _thr, weights=label_weight)
+    # 地点里的宽泛组名（户外/地面/场所/区域…）：不能覆盖「花园/院子/露营地」这类具体场所，
+    # 一律解散，让每个具体标签各自成组。
+    _loc = found.get("使用地点") or {}
+    # 只丢掉「纯宽泛词」标签（户外/地面这种）；带具体场所的复合标签保留。
+    # 注意：不再把宽泛组名拆成一条条——那样会把已经并好的场所重新打散
+    # （实测市场任务地点从 60 组被拆成 83 行）。
+    for _group in [k for k in _loc if str(k) in _PROFILE_TOO_BROAD_NAMES]:
+        _loc.pop(_group, None)
+    return {
+        name: [
+            {
+                "含义": group,
+                "成员": members,
+                "编码": {member: effective_by_label[member] for member in members if member in effective_by_label},
+            }
+            for group, members in groups.items()
+        ]
+        for name, groups in found.items()
+    }
+
+
+_PROFILE_BUSINESS_VERSION = "profile-business-v1"
+_PROFILE_BUSINESS_SOURCE = "\u753b\u50cf\u7ef4\u5ea6_\u7ec6\u5206.json"
+
+
+def _canonicalise_motive_phrases(names: dict[str, int]) -> dict[str, str]:
+    """把表达同一个买家目标的短语归到一个代表短语上；不同需求不合并。"""
+    if len(names) < 2:
+        return {}
+    lines = "\n".join(f"- {name}（{count}）" for name, count in sorted(names.items(), key=lambda kv: -kv[1]))
+    prompt = (
+        "严格只输出 JSON，不要解释、不要 Markdown。\n"
+        "下面是「购买动机」短语和出现次数。请把表达同一个买家目标的短语归到一个代表短语上。\n"
+        "规则：\n"
+        "1. 只有含义相同、只是换了说法时才合并（例如「防止狗跑出围栏」和「防止哈士奇钻围栏」）。\n"
+        "2. 不同目标一律不合并：更长、更粗、抗弯、耐锈、带锤子 是不同的需求。\n"
+        "3. 代表短语必须原样来自清单，不能新造。\n"
+        "格式：{\"原短语\": \"代表短语\"}\n"
+        f"清单：\n{lines}\n只输出 JSON。"
+    )
+    try:
+        body = _profile_business_invoke(prompt)
+    except Exception:  # noqa: BLE001 归一失败就保持原样
+        return {}
+    if not body:
+        return {}
+    body = re.sub(r",(\s*[\]}])|,$", r"\1", body.strip())
+    body = body.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    try:
+        parsed = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    known = set(names)
+    mapping = {
+        str(key).strip(): str(value).strip()
+        for key, value in parsed.items()
+        if str(key).strip() in known and str(value).strip() in known
+    }
+    return {key: value for key, value in mapping.items() if key != value}
+
+def _profile_business_invoke(prompt_text: str) -> str:
+    import requests  # noqa: PLC0415
+
+    settings = get_settings()
+    response = requests.post(
+        settings.review_intelligence_model_endpoint,
+        json={
+            "model": str(getattr(settings, "review_intelligence_model_id", "") or ""),
+            "messages": [{"role": "user", "content": prompt_text}],
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "options": {"temperature": 0, "num_predict": 8000, "num_ctx": 32768},
+        },
+        timeout=300,
+    )
+    envelope = response.json()
+    message = envelope.get("message") if isinstance(envelope.get("message"), dict) else {}
+    body = str(message.get("content") or envelope.get("response") or "")
+    return body.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+
+
+def _profile_business_groups(groups: list[dict], label_weight: dict[str, int]) -> list[dict] | None:
+    """把一块画像的细组归成 3~6 个业务用途级类别（模型判断，不写死）。"""
+    names = [str(g.get("\u542b\u4e49") or "").strip() for g in groups]
+    names = [name for name in names if name]
+    if len(names) < 3:
+        return None
+    members_by_name = {
+        str(g.get("\u542b\u4e49") or "").strip(): [str(x) for x in (g.get("\u6210\u5458") or [])]
+        for g in groups
+        if str(g.get("\u542b\u4e49") or "").strip()
+    }
+    listing = "\n".join(
+        "%d|%s|%d" % (index, name, sum(int(label_weight.get(x, 0)) for x in members_by_name.get(name, [])))
+        for index, name in enumerate(names)
+    )
+    prompt = (
+        "你是电商评论分析的业务归类助手。下面是候选组（编号|组名|提及次数）。\n"
+        "请把它们归成 3~6 个\u201c业务用途级\u201d类别：\n"
+        "1. 类别名要能直接指导业务动作，人群写成\u201cXX人群\u201d，时刻写成\u201c在XX时\u201d或\u201cXX期间\u201d，"
+        "地点写成\u201cXX场所\u201d，行为写成\u201c用于XX\u201d或\u201cXX作业\u201d；\n"
+        "2. 每个候选组必须且只能归入一个类别，不许漏、不许重复；\n"
+        "3. 类别之间不许同义重复，禁止用\u201c其他/综合/各类/通用\u201d这类名字；\n"
+        "4. 提及次数少的组要并进意思最接近的类别，最终类别数控制在 3~6 个。\n"
+        "只输出 JSON：{\"类别\":[{\"含义\":\"...\",\"成员\":[编号...]}]}\n\n候选组：\n" + listing
+    )
+    for _ in range(2):
+        try:
+            parsed = json.loads(_profile_business_invoke(prompt))
+        except Exception:  # noqa: BLE001
+            continue
+        categories = parsed.get("\u7c7b\u522b") if isinstance(parsed, dict) else parsed
+        if not isinstance(categories, list) or not 3 <= len(categories) <= 7:
+            continue
+        built: list[dict] = []
+        seen: set[int] = set()
+        ok = True
+        for category in categories:
+            if not isinstance(category, dict):
+                ok = False
+                break
+            meaning = str(category.get("\u542b\u4e49") or "").strip()
+            raw_members = category.get("\u6210\u5458") or []
+            if not meaning or any(word in meaning for word in ("\u5176\u4ed6", "\u7efc\u5408", "\u5404\u7c7b", "\u901a\u7528")):
+                ok = False
+                break
+            picked = []
+            for item in raw_members:
+                try:
+                    index = int(item)
+                except (TypeError, ValueError):
+                    ok = False
+                    break
+                if index < 0 or index >= len(names) or index in seen:
+                    ok = False
+                    break
+                seen.add(index)
+                picked.append(names[index])
+            if not picked:
+                ok = False
+                break
+            labels: list[str] = []
+            for name in picked:
+                for label in members_by_name.get(name, []):
+                    if label not in labels:
+                        labels.append(label)
+            built.append({"\u542b\u4e49": meaning, "\u6210\u5458": labels, "\u6765\u6e90\u7ec4": picked})
+        if not ok or len(seen) != len(names):
+            continue
+        return built
+    return None
+
+
+def _business_group_profile_dimensions(directory: Path, payload: dict[str, Any]) -> Path | None:
+    """在细组之上再做一层业务用途级归类；失败就保留细组，不影响主流程。"""
+    if os.environ.get("REVIEW_INTELLIGENCE_PROFILE_BUSINESS", "0") != "1":
+        return None
+    enrichment = directory / "enrichment"
+    fine_path = enrichment / "\u753b\u50cf\u7ef4\u5ea6_\u63d0\u70bc.json"
+    source_path = enrichment / _PROFILE_BUSINESS_SOURCE
+    if not fine_path.is_file():
+        return None
+    if not source_path.is_file():
+        shutil.copy2(fine_path, source_path)
+    try:
+        source = json.loads(source_path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    dims = source.get("\u7ef4\u5ea6") if isinstance(source, dict) else None
+    if not isinstance(dims, dict) or not dims:
+        return None
+    label_weight: dict[str, int] = {}
+    for row in payload.get("aggregates") or []:
+        for fine in row.get("fine_labels") or []:
+            if isinstance(fine, dict):
+                label = str(fine.get("fine_label_zh") or fine.get("fine_label_en") or "").strip()
+                if label:
+                    label_weight[label] = label_weight.get(label, 0) + int(fine.get("mention_count") or 0)
+    out_dims: dict[str, list[dict]] = {}
+    changed = False
+    for dim in ("\u4eba\u7269\u7279\u5f81", "\u4f7f\u7528\u65f6\u523b", "\u4f7f\u7528\u5730\u70b9", "\u884c\u4e3a", "\u8d2d\u4e70\u52a8\u673a"):
+        groups = dims.get(dim) or []
+        if not isinstance(groups, list) or not groups:
+            continue
+        business = None
+        if dim != "\u8d2d\u4e70\u52a8\u673a":
+            business = _profile_business_groups(groups, label_weight)
+        if business:
+            out_dims[dim] = business
+            changed = True
+        else:
+            out_dims[dim] = groups
+    if not changed:
+        return None
+    cache_path = enrichment / "\u753b\u50cf\u7ef4\u5ea6_\u63d0\u70bc.json"
+    cache_path.write_text(json.dumps({
+        "\u8f93\u5165\u54c8\u5e0c": "",
+        "\u7ef4\u5ea6": out_dims,
+        "\u6a21\u578b": str(getattr(get_settings(), "review_intelligence_model_id", "") or ""),
+        "prompt\u7248\u672c": _PROFILE_BUSINESS_VERSION,
+        "\u7c92\u5ea6": "business",
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cache_path
+
+
+def _split_oversized_profile_group(
+    invoke, dimension: str, name: str, members: list[str],
+) -> dict[str, list[str]] | None:
+    """某个组把该维度一半以上的标签都吞了，就只重拆这一组，保留其余组不动。"""
+    prompt = (
+        "严格只输出 JSON（不要解释文字、不要 Markdown 标题或列表）。\n"
+        f"下面这些标签现在被归在同一个「{dimension}」组里，组名是「{name}」。\n"
+        "但它们指向的要点明显不同，需要重新拆分。\n"
+        "要求：\n"
+        "1. 只按买家真正在意的东西分组，同一个意思才合并，不许再出现大而全的组。\n"
+        "2. 组名用买家视角的正向理由，不要用故障/差评现象本身当组名"
+        "（不要写「地钉断裂」，要写「避免地钉断裂」这类诉求）。\n"
+        "3. 每个标签只能出现在一个组里，标签原文必须原样照抄。\n"
+        "格式：{\"标签原文\": \"组名\"}\n"
+        "标签清单：\n" + "\n".join(f"- {member}" for member in members)
+        + "\n\n只输出上面的 JSON。"
+    )
+    try:
+        body = invoke(prompt)
+    except Exception:  # noqa: BLE001 拆分失败就保持原样
+        return None
+    if not body:
+        return None
+    body = re.sub(r",(\s*[\]}])", r"\1", body)
+    try:
+        parsed = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    known = set(members)
+    groups: dict[str, list[str]] = {}
+    for label, group_name in parsed.items():
+        label = str(label or "").strip()
+        group_name = str(group_name or "").strip()[:20]
+        if label in known and group_name:
+            groups.setdefault(group_name, []).append(label)
+    return groups or None
+
+
 def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict[str, Any]) -> Path | None:
     """按维度从"对应类型"的细标签里提炼条目（只归类，不改统计与归属）。
 
@@ -3736,6 +5610,8 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
     """
     if os.environ.get("REVIEW_INTELLIGENCE_PROFILE_DIMENSIONS", "1") == "0":
         return None
+    # 优先走确定性路径：四块画像由打标签阶段的编码直接统计，不调用模型。
+    coded_dimensions = _build_profile_dimensions_from_codes(directory, payload)
     labels_by_type: dict[str, dict[str, int]] = {}
     for row in payload.get("aggregates") or []:
         row_type = str(row.get("type") or "")
@@ -3783,8 +5659,14 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
         (("人物特征",), ("persona",), "人群身份类标签"),
         # 场景标签只传一次：一次调用同时产出 时刻/地点/行为 三块（不再一个维度一次）
         (("使用时刻", "使用地点", "行为"), ("scenario",), "使用场景类标签"),
-        (("购买动机",), ("selling_point", "pain_point", "unmet_need"), "卖点、痛点与未满足需求类标签"),
+        (("购买动机",), ("selling_point", "unmet_need"), "卖点与未满足需求类标签"),
     )
+    if coded_dimensions:
+        # 四块画像 + 购买动机都已由编码统计得出，不再让模型重复判断。
+        _covered = [("人物特征",), ("使用时刻", "使用地点", "行为")]
+        if coded_dimensions.get("购买动机"):
+            _covered.append(("购买动机",))
+        calls = tuple(item for item in calls if item[0] not in tuple(_covered))
     digest_input = {
         ",".join(dimensions): sorted({label for row_type in types for label in (labels_by_type.get(row_type) or {})})
         for dimensions, types, _ in calls
@@ -3792,7 +5674,7 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
     digest = hashlib.sha256(
         (_PROFILE_DIMENSION_PROMPT_VERSION + json.dumps(digest_input, ensure_ascii=False, sort_keys=True)).encode("utf-8")
     ).hexdigest()
-    if cache_path.is_file():
+    if cache_path.is_file() and not coded_dimensions:
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
             if cached.get("输入哈希") == digest and isinstance(cached.get("维度"), dict):
@@ -3906,6 +5788,25 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
             continue
         for _dimension, _groups in list(merged_labels.items()):
             merged_labels[_dimension] = _canonicalise_profile_groups(_invoke, _dimension, _groups)
+        # 兜底归并只合近义，某些批次会拆出大量 1~2 条的碎组；这里把碎组归入最近的大组。
+        for _dimension, _groups in list(merged_labels.items()):
+            merged_labels[_dimension] = _fold_tail_groups(_invoke, _dimension, _groups)
+        # 过并兜底：某一组吞掉该维度一半以上的标签（实测「地钉断裂」收了 44 条卖点+痛点），
+        # 只重拆这一组，其余组保持不动，避免动机被一个大杂烩组带偏。
+        for _dimension, _groups in list(merged_labels.items()):
+            _total = sum(len(_members) for _members in _groups.values()) or 1
+            _big_name, _big_members = max(_groups.items(), key=lambda kv: len(kv[1]))
+            if _total >= 20 and len(_big_members) / _total >= 0.5:
+                _split = _split_oversized_profile_group(_invoke, _dimension, _big_name, _big_members)
+                if _split and len(_split) > 1:
+                    _rest = {_k: _v for _k, _v in _groups.items() if _k != _big_name}
+                    for _new_name, _new_members in _split.items():
+                        _rest.setdefault(_new_name, []).extend(_new_members)
+                    merged_labels[_dimension] = _rest
+                    _append_audit_event(job_id, "profile_group_oversize_split", {
+                        "dimension": _dimension, "group": _big_name,
+                        "members": len(_big_members), "after_groups": len(_rest),
+                    })
         parsed = {
             dimension: [
                 {"含义": name, "成员": [label_list.index(label) for label in labels if label in label_set]}
@@ -3968,24 +5869,57 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
                         used.update(group)
                         groups.append({"含义": meaning or group[0], "成员": group})
             if groups:
-                # 剔除笼统组名：这类组装的通常是不属于本维度的标签，
-                # 硬塞进任何具体组都会污染那个组的统计，因此整组省略并留痕。
+                # 笼统组名（带「通用/其他/各类」这类词的）本质是"模型没地方放"的垃圾桶：
+                # 直接进报告会污染统计，整组丢掉又白丢数据。
+                # 做法：把它的成员**重新分配**到已有具体组，确实没有合适的才新建具体组；
+                # 分配不掉的才按原逻辑丢弃并留痕——绝不硬塞进某个组。
                 kept_groups: list[dict[str, Any]] = []
                 generic_groups: list[dict[str, Any]] = []
+                redistributed: list[dict[str, Any]] = []
                 for group in groups:
-                    if any(word in str(group.get("含义") or "") for word in _PROFILE_GENERIC_GROUP_WORDS):
-                        generic_groups.append({"含义": group.get("含义"), "成员数": len(group.get("成员") or [])})
-                    else:
+                    meaning = str(group.get("含义") or "")
+                    if not any(word in meaning for word in _PROFILE_GENERIC_GROUP_WORDS):
                         kept_groups.append(group)
+                        continue
+                    members = [str(item) for item in (group.get("成员") or [])]
+                    buckets, unmapped = _redistribute_generic_group(
+                        _invoke, dimension, members, kept_groups,
+                    )
+                    if buckets:
+                        for target, labels in buckets.items():
+                            existing = next(
+                                (item for item in kept_groups if str(item.get("含义") or "") == target),
+                                None,
+                            )
+                            if existing is None:
+                                kept_groups.append({"含义": target, "成员": list(labels)})
+                            else:
+                                bucket = existing.setdefault("成员", [])
+                                for label in labels:
+                                    if label not in bucket:
+                                        bucket.append(label)
+                        redistributed.append({
+                            "原组名": meaning, "成员数": len(members),
+                            "归入": {key: len(value) for key, value in buckets.items()},
+                            "未分配": len(unmapped),
+                        })
+                    if unmapped:
+                        generic_groups.append({"含义": meaning, "成员数": len(unmapped)})
+                if redistributed:
+                    _append_audit_event(job_id, "profile_dimension_generic_groups_redistributed", {
+                        "scope": description, "dimension": dimension, "redistributed": redistributed,
+                    })
                 if generic_groups:
-                    groups = kept_groups
                     _append_audit_event(job_id, "profile_dimension_generic_groups_dropped", {
                         "scope": description, "dimension": dimension, "dropped": generic_groups,
                     })
+                groups = kept_groups
             if groups:
                 cleaned_dimensions[dimension] = groups
         if dropped:
             _append_audit_event(job_id, "profile_dimension_invalid_indexes_dropped", {"scope": description, "dropped": dropped[:8]})
+    if coded_dimensions:
+        cleaned_dimensions.update(coded_dimensions)
     if not any(cleaned_dimensions.values()):
         return None
     if failed_scopes:
@@ -4002,7 +5936,74 @@ def _model_profile_dimension_mapping(job_id: str, directory: Path, payload: dict
         "输入哈希": digest, "维度": cleaned_dimensions, "模型": model_id,
         "prompt版本": _PROFILE_DIMENSION_PROMPT_VERSION,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        _business_group_profile_dimensions(directory, payload)
+    except Exception as exc:  # noqa: BLE001 - 业务归类失败不影响主流程
+        _append_audit_event(job_id, "profile_business_grouping_failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
     return cache_path
+
+def _dedupe_family_review_inputs(
+    saved_files: list[str], asin_groups: dict[str, list[str]],
+) -> dict[str, Any]:
+    """同一父体家族内按（正文, 日期, 星级, 标题）去重，子体优先保留。"""
+    parent_of: dict[str, str] = {}
+    for parent, members in (asin_groups or {}).items():
+        parent_of[str(parent).upper()] = str(parent).upper()
+        for member in members or []:
+            parent_of[str(member).upper()] = str(parent).upper()
+
+    by_asin: dict[str, list[Path]] = {}
+    for raw in saved_files:
+        path = Path(raw)
+        name = path.name
+        if path.suffix.lower() != ".csv" or not (name.startswith("mcp-") or name.startswith("rag-")):
+            continue
+        asin = name.split("-", 1)[1].rsplit(".", 1)[0].upper()
+        by_asin.setdefault(asin, []).append(path)
+    if not by_asin:
+        return {"dropped": 0, "removed_files": 0}
+
+    # 子体先处理：同一条评论优先留在具体子体上，父体只保留没被子体收走的那些
+    ordered: list[str] = []
+    for family in {parent_of.get(asin, asin) for asin in by_asin}:
+        ordered.extend(sorted(a for a in by_asin if parent_of.get(a, a) == family and a != family))
+        if family in by_asin:
+            ordered.append(family)
+
+    seen: dict[str, set[tuple[str, str, str, str]]] = {}
+    dropped = 0
+    removed: set[str] = set()
+    for asin in ordered:
+        family_seen = seen.setdefault(parent_of.get(asin, asin), set())
+        for path in by_asin[asin]:
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                header = list(reader.fieldnames or [])
+                rows = list(reader)
+            kept: list[dict[str, str]] = []
+            for row in rows:
+                body = str(row.get("内容") or "").strip()
+                if not body:
+                    continue
+                key = (body,)
+                if key in family_seen:
+                    dropped += 1
+                    continue
+                family_seen.add(key)
+                kept.append(row)
+            if not kept:
+                path.unlink(missing_ok=True)
+                removed.add(str(path))
+                continue
+            with path.open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=header)
+                writer.writeheader()
+                writer.writerows(kept)
+
+    if removed:
+        saved_files[:] = [item for item in saved_files if item not in removed]
+    return {"dropped": dropped, "removed_files": len(removed)}
+
 
 def _route_variant_review_inputs(
     job_id: str,
@@ -4624,15 +6625,25 @@ def _ensure_rag_review_input(job_id: str, options: ReviewJobOptions, saved_files
                 rag_csv = directory / "inputs" / f"rag-{asin}.csv"
                 import csv as _csv
                 fallback_labels: dict[tuple[str, str], str] = {}
+                mcp_rows: list[dict[str, Any]] = []
                 try:
                     with Path(filename).open("r", newline="", encoding="utf-8-sig") as original_stream:
                         for original in _csv.DictReader(original_stream):
+                            mcp_rows.append(original)
                             label = str(original.get("型号") or original.get("变体") or original.get("variant") or "").strip()
                             if label:
                                 key = (str(original.get("评论ID") or original.get("review_id") or original.get("id") or "").strip(), str(original.get("内容") or original.get("评论内容") or original.get("body") or "").strip())
                                 fallback_labels[key] = label
                 except (OSError, UnicodeError):
                     fallback_labels = {}
+                    mcp_rows = []
+                rag_bodies = {str(row.review_body or "").strip() for row in rows}
+                extra_mcp_rows = []
+                for original in mcp_rows:
+                    body = str(original.get("内容") or original.get("评论内容") or original.get("body") or "").strip()
+                    if body and body not in rag_bodies:
+                        extra_mcp_rows.append(original)
+                        rag_bodies.add(body)
                 _rag_csv_written = 0
                 with rag_csv.open("w", newline="", encoding="utf-8-sig") as stream:
                     writer = _csv.DictWriter(stream, fieldnames=[
@@ -4655,16 +6666,30 @@ def _ensure_rag_review_input(job_id: str, options: ReviewJobOptions, saved_files
                             "父体ASIN": row.parent_asin or "",
                         })
                         _rag_csv_written += 1
+                    for original in extra_mcp_rows:
+                        writer.writerow({
+                            "ASIN": original.get("ASIN") or original.get("asin") or asin,
+                            "评论ID": original.get("评论ID") or original.get("review_id") or original.get("id") or "",
+                            "评论时间": original.get("评论时间") or original.get("date") or original.get("review_date") or "",
+                            "星级": original.get("星级") or original.get("rating") or original.get("star") or "",
+                            "标题": original.get("标题") or original.get("title") or "",
+                            "内容": original.get("内容") or original.get("评论内容") or original.get("body") or "",
+                            "型号": original.get("型号") or original.get("变体") or original.get("variant") or "",
+                            "父体ASIN": original.get("父体ASIN") or original.get("parent_asin") or "",
+                        })
+                        _rag_csv_written += 1
                 rag_load_audit[asin] = {
-                    "source": "rag",
+                    "source": "rag+csv_merge" if extra_mcp_rows else "rag",
                     "db_loaded_count": len(rows),
                     "csv_written_count": _rag_csv_written,
+                    "mcp_appended_count": len(extra_mcp_rows),
                 }
-                if _rag_csv_written != len(rows):
+                expected_csv_rows = len(rows) + len(extra_mcp_rows)
+                if _rag_csv_written != expected_csv_rows:
                     import logging as _lg3
                     _lg3.getLogger("review_rag").warning(
-                        "FULL 数量不一致 asin=%s job=%s: db_loaded_count=%d 但 rag CSV 写入 %d（缺失阶段：rag_csv 生成）",
-                        asin, job_id, len(rows), _rag_csv_written)
+                        "FULL 数量不一致 asin=%s job=%s: db_loaded_count=%d mcp_appended=%d 但 rag CSV 写入 %d（缺失阶段：rag_csv 生成）",
+                        asin, job_id, len(rows), len(extra_mcp_rows), _rag_csv_written)
                 if str(rag_csv) not in new_files:
                     new_files.append(str(rag_csv))
                 # 把该 ASIN 的原 mcp CSV 从喂给 plan 的输入里移除，改用 RAG 数据
@@ -4687,6 +6712,49 @@ def _ensure_rag_review_input(job_id: str, options: ReviewJobOptions, saved_files
             import logging as _lg4
             _lg4.getLogger("review_rag").warning("RAG 审计写入失败 job=%s: %s", job_id, _audit_exc)
     return new_files
+
+
+
+def _ingest_uploaded_reviews_to_rag(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> dict[str, Any]:
+    """把上传文件里的评论写进 RAG 知识库（失败不影响主流程）。"""
+    if options.source_mode == "mcp":
+        return {"skipped": True, "reason": "not-file-mode"}
+    settings = get_settings()
+    if not getattr(settings, "review_rag_embedding_enabled", False):
+        return {"skipped": True, "reason": "embedding-disabled"}
+    stats: dict[str, Any] = {"ingested": 0, "inserted": 0, "duplicate": 0, "asins": []}
+    try:
+        from app.db.rag_session import SessionLocal as _rag_session
+        from app.services.review_rag.bridge import ingest_from_mcp_rows
+    except Exception as exc:  # noqa: BLE001
+        return {"skipped": True, "reason": f"import-failed: {exc}"}
+
+    workspace_id = str((get_job(job_id) or {}).get("owner_id") or "") or None
+    db = _rag_session()
+    try:
+        for raw in saved_files:
+            path = Path(raw)
+            if not path.is_file() or not path.name.startswith("mcp-"):
+                continue
+            asin = path.stem[4:].upper()
+            try:
+                with path.open("r", encoding="utf-8-sig", newline="") as handle:
+                    rows = list(csv.DictReader(handle))
+                if not rows:
+                    continue
+                result = ingest_from_mcp_rows(
+                    db, rows, asin=asin, source_name="upload",
+                    source_version=options.marketplace, workspace_id=workspace_id, embed=True,
+                )
+                stats["asins"].append(asin)
+                stats["ingested"] += len(rows)
+                stats["inserted"] += int(result.get("inserted_count") or 0)
+                stats["duplicate"] += int(result.get("duplicate_count") or 0)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("upload rag ingest failed job=%s asin=%s error=%s", job_id, asin, exc)
+    finally:
+        db.close()
+    return stats
 
 
 def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> None:
@@ -4714,7 +6782,7 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             model_api_key_env = "DEEPSEEK_API_KEY"
             if options.model_choice == "deepseek_v4_pro":
                 model_reasoning_effort = settings.deepseek_pro_reasoning_effort
-        elif options.model_choice == "gpt_5_6_sol":
+        elif options.model_choice in {"gpt_5_6_sol", "gpt_6_1_sol"}:
             model_endpoint = settings.ephone_base_url
             model_id = settings.ephone_model_id
             model_version = "ephone-api"
@@ -4738,6 +6806,21 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             "requested_concurrency": options.concurrency, "effective_concurrency": effective_concurrency,
         })
         workspace = directory / "skill-workspace"
+        try:
+            _upload_rag = _ingest_uploaded_reviews_to_rag(job_id, options, saved_files)
+            if not _upload_rag.get("skipped"):
+                _rag_metrics = dict((get_job(job_id) or {}).get("metrics") or {})
+                _rag_metrics["rag_upload_ingest"] = _upload_rag
+                _update(job_id, metrics=_rag_metrics)
+        except Exception as _upload_exc:  # noqa: BLE001
+            logger.warning("upload rag ingest skipped job=%s error=%s", job_id, _upload_exc)
+        # 上传了文件：分析只用文件内评论，不从 RAG/MCP 补（上传内容仍会写进 RAG）
+        file_only_mode = bool(saved_files) and options.source_mode != "mcp"
+        if file_only_mode:
+            _update(job_id, metrics={
+                **dict((get_job(job_id) or {}).get("metrics", {})),
+                "review_source": "file_only",
+            })
         status_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
         resume_value = status_metrics.get("resume_run_dir")
         resume_run = Path(resume_value) if isinstance(resume_value, str) and resume_value else None
@@ -4781,11 +6864,18 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         client = None
         variant_fetch_strategies = {parent: "pending" for parent in parent_asins}
         variant_probe_metrics: dict[str, Any] = {}
+        if file_only_mode:
+            # 只听上传文件：不探测、不抓子体评论，多子体按父体评论池按型号路由
+            for parent in parent_asins:
+                members = asin_groups.get(parent) or [parent]
+                variant_fetch_strategies[parent] = "child_direct" if len(members) <= 1 else "parent_route"
+                variant_probe_metrics[parent] = {"reason": "file_only_mode", "mcp_requests": 0}
         if (
             options.variant_mode == "separate_children"
             and options.source_mode in {"mcp", "mixed"}
             and settings.sellersprite_mcp_url
             and not can_resume
+            and not file_only_mode
         ):
             client = SellerSpriteMCP(settings.sellersprite_mcp_url, options.timeout_seconds, options.max_attempts)
             for parent in parent_asins:
@@ -4848,22 +6938,32 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         sales_data_path = directory / "enrichment" / "销量数据.json"
         if options.fetch_sales_trend and (not can_resume or not sales_data_path.is_file()):
             _fetch_sales_trends(job_id, options, parent_asins, asin_groups)
-        if options.source_mode in {"mcp", "mixed"} and not can_resume:
+        incremental_since_map: dict[str, str] = {}
+        if options.source_mode in {"mcp", "mixed"} and not can_resume and not file_only_mode:
             _restore_mcp_cache(job_id, options, review_fetch_asins)
             vector_hits = _restore_vector_store_cache(job_id, options, review_fetch_asins)
+            incremental_since_map = {
+                str(item.get("asin") or "").upper(): str(item.get("incremental_since"))
+                for item in vector_hits if item.get("incremental_since")
+            }
+            if incremental_since_map:
+                _write_json(directory / "enrichment" / "增量补抓起点.json", incremental_since_map)
             if vector_hits:
                 metrics = dict((get_job(job_id) or {}).get("metrics", {}))
                 metrics["vector_store_cache_hits"] = vector_hits
                 _append_audit_event(job_id, "vector_store_cache_used", {"asins": vector_hits})
                 _update(
                     job_id, metrics=metrics,
-                    message=f"向量库已命中 {len(vector_hits)} 个 ASIN 的评论，跳过 MCP 抓取",
+                    message=(
+                        f"向量库命中 {len(vector_hits)} 个 ASIN 的评论"
+                        + (f"，其中 {len(incremental_since_map)} 个只补抓新评论" if incremental_since_map else "，跳过 MCP 抓取")
+                    ),
                 )
             for asin in review_fetch_asins:
                 cached_input = directory / "inputs" / f"mcp-{asin.upper()}.csv"
                 if cached_input.is_file() and str(cached_input) not in saved_files:
                     saved_files.append(str(cached_input))
-        if options.source_mode in {"mcp", "mixed"} and settings.sellersprite_mcp_url and not can_resume:
+        if options.source_mode in {"mcp", "mixed"} and settings.sellersprite_mcp_url and not can_resume and not file_only_mode:
             _update(job_id, status="running", stage="fetching_mcp", progress=8, message="正在从卖家精灵 MCP 获取评论")
             client = client or SellerSpriteMCP(settings.sellersprite_mcp_url, options.timeout_seconds, options.max_attempts)
             minimum_interval = 60.0 / options.mcp_requests_per_minute
@@ -4875,14 +6975,33 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                 asin = pending_asins.pop(0)
                 _raise_if_pause_requested(job_id)
                 csv_path = directory / "inputs" / f"mcp-{asin.upper()}.csv"
-                if csv_path.is_file() and not _mcp_review_crawl_needs_repair(
-                    directory, [asin], options.max_reviews_per_asin,
+                if (
+                    asin.upper() not in incremental_since_map
+                    and csv_path.is_file()
+                    and not _mcp_review_crawl_needs_repair(
+                        directory, [asin], options.max_reviews_per_asin,
+                    )
                 ):
                     continue
                 stream_dir = directory / "mcp-stream" / asin.upper()
                 stream_dir.mkdir(parents=True, exist_ok=True)
                 ndjson_path = stream_dir / "reviews.ndjson"
                 checkpoint_path = stream_dir / "checkpoint.json"
+                incremental_since = incremental_since_map.get(asin.upper())
+                if incremental_since:
+                    _added, last_request_at = _fetch_incremental_into_csv(
+                        job_id, client, options, asin, csv_path, incremental_since,
+                        minimum_interval, last_request_at,
+                    )
+                    _write_json(checkpoint_path, {
+                        "asin": asin.upper(), "last_page": 1,
+                        "rows": _csv_data_row_count(csv_path), "completed": True,
+                        "source": "vector-store+incremental", "incremental_added": _added,
+                    })
+                    if str(csv_path) not in saved_files:
+                        saved_files.append(str(csv_path))
+                    _update(job_id, message=f"{asin.upper()} 复用向量库历史评论，补抓新评论 {_added} 条")
+                    continue
                 rows: list[dict[str, Any]] = []
                 page = 1
                 total_available: int | None = None
@@ -5070,7 +7189,7 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                     job_id, metrics={**metrics, "mcp_degraded_asins": mcp_degraded_asins},
                     message=f"评论抓取已完成；{len(mcp_degraded_asins)} 个ASIN因连续空页按实际缓存数据降级处理",
                 )
-        elif options.source_mode in {"mcp", "mixed"} and not can_resume:
+        elif options.source_mode in {"mcp", "mixed"} and not can_resume and not file_only_mode:
             staged_asins = {Path(path).stem.removeprefix("mcp-").upper() for path in saved_files if Path(path).name.startswith("mcp-")}
             missing_asins = [asin.upper() for asin in review_fetch_asins if asin.upper() not in staged_asins]
             if missing_asins:
@@ -5087,7 +7206,9 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             if shared_parents:
                 saved_files = _route_variant_review_inputs(
                     job_id, skill, python, shared_parents, saved_files,
-                    include_parent_shared=market_mode,
+                    # 父体文件里只保留"无法唯一归属到子体"的评论；把它纳入分析不会与
+                    # 子体重复，反而能保住父体自己的评论（实测漏掉 637 条）。
+                    include_parent_shared=True,
                 )
             direct_groups = {
                 parent: asin_groups[parent] for parent in parent_asins
@@ -5105,7 +7226,7 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             ]
             if not product_with_reviews:
                 raise RuntimeError("产品父体评论中没有可唯一归属到任何子ASIN的评论")
-        if options.source_mode in {"mcp", "mixed"}:
+        if options.source_mode in {"mcp", "mixed"} and not file_only_mode:
             _publish_mcp_cache(job_id, options, review_fetch_asins)
         if options.source_mode == "mcp":
             product_members = [
@@ -5133,8 +7254,15 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         else:
             _update(job_id, status="running", stage="planning", progress=12, message="正在解析文件并规划批次")
             command = [python, str(skill / "scripts" / "run_review_intelligence.py"), "plan"]
-            if options.source_mode in {"mcp", "mixed"} and settings.review_rag_embedding_enabled:
+            if options.source_mode in {"mcp", "mixed"} and settings.review_rag_embedding_enabled and not file_only_mode:
                 saved_files = _ensure_rag_review_input(job_id, options, saved_files, directory)
+            # 父子体共享评论池：同一条评论会在父体和多个子体下各存一份，按家族去重一次
+            _family_dedupe = _dedupe_family_review_inputs(saved_files, asin_groups)
+            if _family_dedupe.get("dropped"):
+                _update(job_id, metrics={
+                    **dict((get_job(job_id) or {}).get("metrics", {})),
+                    "family_dedupe": _family_dedupe,
+                })
         file_asins = list(options.file_asins)
         if options.source_mode in {"mcp", "mixed"} and not can_resume:
             file_asins.extend(requested_asins)
@@ -5156,7 +7284,7 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             if settings.review_intelligence_node_modules:
                 command += ["--node-modules", settings.review_intelligence_node_modules]
             # 市场调研导入：传入细分目标条件（该细分里每个 ASIN 自身的形状/尺寸），
-            # 让不匹配型号的评论留在原始评论里但不进五维/15维统计。人工输入 ASIN 不传。
+            # 让不匹配型号的评论留在原始评论里但不进五维/16维统计。人工输入 ASIN 不传。
             segment_conditions_path, segment_conditions_warning = _write_segment_variant_conditions(job_id, options)
             if segment_conditions_path is not None:
                 command += ["--variant-conditions", str(segment_conditions_path)]
@@ -5385,7 +7513,8 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         if sales_data.is_file():
             summarize += ["--sales-data", str(sales_data)]
         _run(summarize)
-        _update(job_id, stage="aggregation", progress=82, message="正在由模型全局归并细标签并校验完整性")
+        _update(job_id, stage="aggregation", progress=82,
+                message="正在把细标签归并成五维母标签")
         label_map = enrichment_dir / "标签归一映射.json"
         consolidation_metrics = dict((get_job(job_id) or {}).get("metrics", {}))
         safe_consolidation = bool(consolidation_metrics.get("consolidation_safe_mode"))
@@ -5412,6 +7541,18 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         _raise_if_pause_requested(job_id)
         _run([*summarize, "--label-map", str(label_map)])
         payload = json.loads(result_json.read_text(encoding="utf-8"))
+        payload["编码统一"] = _unify_dimension_codes(payload)
+        payload["未满足命名修正"] = _fix_unmet_label_names(payload)
+        payload["母标签合并"] = {"merged_rows": _merge_rows_by_label(payload.get("aggregates") or [])}
+        payload["细标签归并"] = _merge_aggregate_fine_labels(payload)
+        payload["质量体检"] = _run_quality_checks(payload)
+        _quality = payload["质量体检"]
+        if _quality.get("issues"):
+            logger.warning("评论分析质量体检 job=%s: %s", job_id, "；".join(_quality["issues"]))
+        _update(
+            job_id,
+            metrics={**dict((get_job(job_id) or {}).get("metrics", {})), "quality_checks": _quality},
+        )
         degraded_asins = list(((get_job(job_id) or {}).get("metrics", {}).get("mcp_degraded_asins") or []))
         if degraded_asins:
             payload["MCP抓取降级"] = degraded_asins
@@ -5462,6 +7603,8 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
             "母标签归并模型": consolidation_models,
             "续跑是否切换模型": bool((get_job(job_id) or {}).get("metrics", {}).get("resume_model_changed")),
         }
+        _update(job_id, stage="aggregation", progress=88,
+                message="正在生成消费者画像与购买动机")
         # 消费者画像的时刻/地点/行为：把已有细标签归类提炼（只归类，不改统计）。
         # 人工 ASIN 与细分市场任务都需要，不再按市场模式跳过。
         try:
@@ -5474,6 +7617,8 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                 payload["画像维度_提炼"] = json.loads(profile_map_path.read_text(encoding="utf-8"))
             except Exception:  # noqa: BLE001 - 提炼数据坏了不影响主报告
                 pass
+        _update(job_id, stage="aggregation", progress=89,
+                message="正在汇总所有数据表")
         summary = _build_summary(payload)
         _supervise_hermes_stage(job_id, options, "aggregation", {
             "scenario_count": len(payload.get("场景与人群") or []),
@@ -5547,7 +7692,7 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                 pass
         _write_json(result_json, payload)
         summary["kpis"]["raw_reviews"] = raw_review_count
-        _update(job_id, stage="reporting", progress=88, message="正在生成中文工作簿和总结文档")
+        _update(job_id, stage="reporting", progress=92, message="正在生成中文工作簿和总结文档")
         _raise_if_pause_requested(job_id)
         report = directory / _DOWNLOADS["report_xlsx"][0]
         if settings.review_intelligence_node_modules:
@@ -5585,6 +7730,7 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
         current_scope["actual_asin_count"] = int(final_metrics.get("resolved_asins") or 0)
         final_message = f"部分成功：已分析 {execution_summary['completed_reviews']} / {total_reviews} 条，失败评论已跳过，可下载结果" if partial_success else "分析完成，可查看摘要并下载结果"
         _update(job_id, status="completed", stage="completed_partial" if partial_success else "completed", progress=100, processed=execution_summary["completed_reviews"], total=total_reviews, metrics=final_metrics, analysis_scope=current_scope, message=final_message, summary=summary, downloads=downloads)
+        _archive_job_now(job_id, directory)
     except JobPausedError:
         current = get_job(job_id) or {}
         metrics = dict(current.get("metrics", {}))
@@ -5975,8 +8121,8 @@ def _chat_context(job_dir: Path, question: str = "") -> str:
                     fine_text = f"；细标签={fine_labels}" if fine_labels else ""
                     lines.append(f"  - [{asin}；{scope}] {label}：提及 {base}（率 {rate:.1%}）｜{direction}｜{dim}｜{conf}{fine_text}{ev}{consistency}")
             dims = data.get("dimension_summary") or []
-            if dims and (not wanted_types or any(term in question for term in ("15维", "维度", "分类"))):
-                lines.append("15维汇总：")
+            if dims and (not wanted_types or any(term in question for term in ("16维", "15维", "维度", "分类"))):
+                lines.append("16维汇总：")
                 for item in dims[:14]:
                     if not isinstance(item, dict):
                         continue
@@ -6737,7 +8883,7 @@ def _alex_label_catalog(report: dict[str, Any], limit_per_type: int | None = Non
         by_type[str(row.get("type") or "其他")].append(row)
         by_label[label].append(row)
     compact: list[dict[str, Any]] = []
-    # P0: 15维按五维→分类→细标签分组排序
+    # P0: 16维按五维→分类→细标签分组排序
     _type_order = {"pain_point": 0, "selling_point": 1, "unmet_need": 2, "scenario": 3, "persona": 4}
     for item_type, rows in sorted(by_type.items(), key=lambda x: _type_order.get(x[0], 99)):
         # 按业务排序规则
@@ -6953,6 +9099,7 @@ def _rerender_reports_from_payload(job_id: str, directory: Path, payload: dict[s
         "--preview", str(directory / "previews" / "评论原始数据.png"),
         "--node-modules", settings.review_intelligence_node_modules,
     ])
+    _schedule_cos_sync(job_id, directory)
     return {"report": str(report), "raw_report": str(raw_report), "qa_report": str(qa_report)}
 
 
@@ -8791,6 +10938,7 @@ def _refresh_main_report_with_alex(job_id: str, report: dict[str, Any]) -> None:
     finally:
         temp_json.unlink(missing_ok=True)
         temp_report.unlink(missing_ok=True)
+    _schedule_cos_sync(job_id, directory)
 
 
 def _semantic_persona_match(

@@ -50,7 +50,11 @@ CREATE INDEX IF NOT EXISTS idx_review_documents_market ON review_documents (mark
 
 DROP VIEW IF EXISTS review_documents_dedup;
 CREATE VIEW review_documents_dedup AS
-SELECT DISTINCT ON (COALESCE(parent_asin, asin), content_hash)
+SELECT DISTINCT ON (
+           COALESCE(parent_asin, asin),
+           content_hash,
+           COALESCE(raw_payload->>'author', '')
+       )
        id, source_review_id, source_name, parent_asin, asin,
        review_title, review_body, review_rating, review_date,
        verified_purchase, raw_payload, content_hash,
@@ -58,6 +62,7 @@ SELECT DISTINCT ON (COALESCE(parent_asin, asin), content_hash)
        is_deleted_source, workspace_id, market
 FROM review_documents
 ORDER BY COALESCE(parent_asin, asin), content_hash,
+         COALESCE(raw_payload->>'author', ''),
          last_seen_at DESC, id DESC;
 
 -- ---------------------------------------------------------------------
@@ -71,7 +76,7 @@ CREATE TABLE IF NOT EXISTS review_chunks (
     chunk_no            INTEGER NOT NULL DEFAULT 1,
     text_original       TEXT    NOT NULL,            -- 原始片段文本
     text_normalized     TEXT    NOT NULL,            -- 用于检索的规范化文本
-    embedding           vector(4096) NULL,           -- qwen3-embedding 维度
+    embedding           halfvec(4000) NULL,          -- 4096 维模型截断到 4000，便于 HNSW
     embedding_model     VARCHAR(64)  NULL,
     embedding_dim       INTEGER      NULL,
     embedding_status    VARCHAR(16)  NOT NULL DEFAULT 'pending',  -- pending/ready/failed
@@ -84,9 +89,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_review_chunks_one_per_review
 
 CREATE INDEX IF NOT EXISTS idx_review_chunks_review_id ON review_chunks (review_id);
 
--- 评论量达到数十万后再启用 HNSW（当前 2k 规模直接余弦暴力扫描足够）：
--- CREATE INDEX IF NOT EXISTS idx_review_chunks_embedding_hnsw
---     ON review_chunks USING hnsw (embedding vector_cosine_ops);
+-- 关键词相似度检索：similarity(text_normalized, query) 的 GIN 索引
+CREATE INDEX IF NOT EXISTS idx_review_chunks_text_normalized_trgm
+    ON review_chunks USING gin (text_normalized gin_trgm_ops);
+
+-- halfvec(4000) 在 pgvector HNSW 的 4000 维上限内。
+CREATE INDEX IF NOT EXISTS idx_review_chunks_embedding_hnsw
+    ON review_chunks USING hnsw (embedding halfvec_cosine_ops);
 
 -- ---------------------------------------------------------------------
 -- 3. asin_variants：变体属性（来源 + 置信度）

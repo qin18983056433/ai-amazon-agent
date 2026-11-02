@@ -22,6 +22,10 @@ def test_auto_plan_requires_confirmation_before_launch(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "_job_dir", lambda _job_id: tmp_path)
     monkeypatch.setattr(jobs, "_alex_auto_plan_context", lambda *_args: {"product_asin": "B000000001"})
     monkeypatch.setattr(jobs, "request_alex_question_plan", lambda _context: ["购买前最担心什么？", "适合哪些场景？"])
+    # Use a deterministic local planner fixture; never call a real LLM in this test.
+    monkeypatch.setattr(jobs, "generate_alex_question_set", lambda *_args, **_kwargs: {
+        "items": [{"问题": "购买前最担心什么？"}, {"问题": "适合哪些场景？"}],
+    })
     launched = []
     monkeypatch.setattr(jobs, "_launch_alex_auto", lambda job_id: launched.append(job_id))
 

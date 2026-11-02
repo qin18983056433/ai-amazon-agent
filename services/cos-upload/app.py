@@ -37,6 +37,8 @@ MARKET_RESEARCH_SIGNED_URL_MAX_TTL_SECONDS = max(
     300, min(86400, int(os.getenv("MARKET_RESEARCH_SIGNED_URL_MAX_TTL_SECONDS", "7200")))
 )
 MARKET_RESEARCH_VERIFY_MAX_SIZE_MB = max(1, int(os.getenv("MARKET_RESEARCH_VERIFY_MAX_SIZE_MB", "50")))
+REVIEW_COS_PREFIX = os.getenv("REVIEW_COS_PREFIX", "review-intelligence").strip().strip("/")
+REVIEW_VERIFY_MAX_SIZE_MB = max(1, int(os.getenv("REVIEW_VERIFY_MAX_SIZE_MB", "200")))
 
 if not SECRET_ID or not SECRET_KEY:
     raise RuntimeError("TENCENT_COS_SECRET_ID and TENCENT_COS_SECRET_KEY are required")
@@ -46,7 +48,26 @@ if not BUCKET or not PUBLIC_BASE_URL:
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
 logger = logging.getLogger("cos-upload-service")
 
-client = CosS3Client(CosConfig(Region=REGION, SecretId=SECRET_ID, SecretKey=SECRET_KEY, Scheme="https"))
+COS_OUTBOUND_PROXY = os.getenv("COS_OUTBOUND_PROXY", "").strip()
+
+
+def _build_cos_session() -> requests.Session:
+    session = requests.Session()
+    # Windows 的全局代理（WinINET/注册表）会被 requests 自动读取，
+    # 部分本地代理转发 COS 时会截断 TLS，表现为 SSL: UNEXPECTED_EOF_WHILE_READING。
+    session.trust_env = False
+    if COS_OUTBOUND_PROXY:
+        session.proxies = {"http": COS_OUTBOUND_PROXY, "https": COS_OUTBOUND_PROXY}
+    adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=2)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
+client = CosS3Client(
+    CosConfig(Region=REGION, SecretId=SECRET_ID, SecretKey=SECRET_KEY, Scheme="https"),
+    session=_build_cos_session(),
+)
 app = FastAPI(title="COS Upload Service", version="1.3.1")
 
 
@@ -73,6 +94,10 @@ class ArtifactVerifyRequest(BaseModel):
     items: list[ArtifactVerifyItem] = Field(..., min_length=1, max_length=10)
 
 
+class ReviewDeleteRequest(BaseModel):
+    object_keys: list[str] = Field(..., min_length=1, max_length=50)
+
+
 class ImagePresignRequest(BaseModel):
     filename: str = Field(..., min_length=1, max_length=255)
     content_type: str = Field(..., min_length=1, max_length=255)
@@ -97,8 +122,9 @@ def _require_internal_api(authorization: str | None) -> None:
     _require_internal_token(authorization)
     if not MARKET_RESEARCH_COS_BUCKET:
         raise HTTPException(status_code=503, detail="private market research COS bucket is not configured")
-    if MARKET_RESEARCH_COS_BUCKET == BUCKET:
-        raise HTTPException(status_code=503, detail="market research reports must use a separate private COS bucket")
+    # 允许与图片桶共用同一个私有桶，但必须使用独立前缀，避免报告落进图片目录。
+    if MARKET_RESEARCH_COS_BUCKET == BUCKET and MARKET_RESEARCH_COS_PREFIX == UPLOAD_PREFIX:
+        raise HTTPException(status_code=503, detail="market research prefix must differ from the image prefix")
 
 
 def _validate_market_research_key(object_key: str) -> str:
@@ -123,6 +149,21 @@ def _validate_image_key(object_key: str) -> str:
     prefix = re.escape(UPLOAD_PREFIX)
     if not re.fullmatch(rf'{prefix}/[0-9]{{4}}/[0-9]{{2}}/[0-9]{{2}}/[0-9a-f]{{32}}\.(png|jpg|jpeg|webp|gif|bmp|svg)', key):
         raise HTTPException(status_code=400, detail='invalid image object key')
+    return key
+
+
+def _validate_review_key(object_key: str) -> str:
+    key = object_key.strip()
+    if key.startswith("/") or "\\" in key or any(part in {"", ".", ".."} for part in key.split("/")):
+        raise HTTPException(status_code=400, detail="invalid review intelligence object key")
+    prefix = re.escape(REVIEW_COS_PREFIX)
+    pattern = (
+        rf"{prefix}/jobs/"
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/"
+        r"(report\.xlsx|raw\.xlsx|qa\.xlsx|summary\.md|structured\.json|manifest\.json|report\.zip)"
+    )
+    if not re.fullmatch(pattern, key):
+        raise HTTPException(status_code=400, detail="invalid review intelligence object key")
     return key
 
 
@@ -321,6 +362,114 @@ def verify_artifacts(
             }
         )
     return {"verified": verified}
+
+
+@app.post("/internal/review-artifacts/presign")
+def presign_review_artifacts(
+    payload: ArtifactPresignRequest,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    _require_internal_token(authorization)
+    ttl = min(payload.expires_seconds, MARKET_RESEARCH_SIGNED_URL_MAX_TTL_SECONDS)
+    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=ttl)).isoformat()
+    results = []
+    for item in payload.items:
+        method = item.method.strip().upper()
+        if method not in {"GET", "PUT"}:
+            raise HTTPException(status_code=400, detail="artifact signing only supports GET and PUT")
+        key = _validate_review_key(item.object_key)
+        headers: dict[str, str] = {}
+        params: dict[str, str] = {}
+        if method == "PUT":
+            if not item.content_type:
+                raise HTTPException(status_code=400, detail="PUT signing requires content_type")
+            headers["Content-Type"] = item.content_type
+        elif item.filename:
+            params["response-content-disposition"] = _content_disposition(item.filename)
+        url = client.get_presigned_url(
+            Bucket=BUCKET,
+            Key=key,
+            Method=method,
+            Expired=ttl,
+            Headers=headers,
+            Params=params,
+        )
+        results.append(
+            {
+                "id": item.id,
+                "object_key": key,
+                "method": method,
+                "url": url,
+                "headers": headers,
+                "expires_at": expires_at,
+            }
+        )
+    return {"items": results}
+
+
+@app.post("/internal/review-artifacts/verify")
+def verify_review_artifacts(
+    payload: ArtifactVerifyRequest,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    _require_internal_token(authorization)
+    max_bytes = REVIEW_VERIFY_MAX_SIZE_MB * 1024 * 1024
+    verified = []
+    for item in payload.items:
+        key = _validate_review_key(item.object_key)
+        if item.size_bytes > max_bytes:
+            raise HTTPException(status_code=413, detail="artifact is larger than verification limit")
+        try:
+            response = client.get_object(Bucket=BUCKET, Key=key)
+            body = response["Body"]
+            stream = body.get_raw_stream() if hasattr(body, "get_raw_stream") else body
+            digest = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=413, detail="artifact is larger than verification limit")
+                digest.update(chunk)
+            if hasattr(body, "close"):
+                body.close()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("review_artifact_read_failed key=%s error=%s", key, exc)
+            raise HTTPException(status_code=404, detail="artifact not found in COS") from exc
+        actual_sha256 = digest.hexdigest()
+        if total != item.size_bytes or actual_sha256 != item.sha256:
+            raise HTTPException(status_code=409, detail="artifact size or sha256 mismatch")
+        verified.append(
+            {
+                "object_key": key,
+                "size_bytes": total,
+                "sha256": actual_sha256,
+                "etag": str(response.get("ETag") or "").strip('"') or None,
+            }
+        )
+    return {"verified": verified}
+
+
+@app.post("/internal/review-artifacts/delete")
+def delete_review_artifacts(
+    payload: ReviewDeleteRequest,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    _require_internal_token(authorization)
+    deleted = []
+    for object_key in payload.object_keys:
+        key = _validate_review_key(object_key)
+        try:
+            client.delete_object(Bucket=BUCKET, Key=key)
+        except Exception as exc:
+            logger.warning("review_artifact_delete_failed key=%s error=%s", key, exc)
+            raise HTTPException(status_code=502, detail=f"unable to delete {key}") from exc
+        deleted.append(key)
+    return {"deleted": deleted}
 
 
 @app.post('/internal/images/presign')

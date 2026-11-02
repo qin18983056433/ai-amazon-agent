@@ -26,6 +26,7 @@ def _item(user: User, db: Session) -> AdminUserItem:
         permission_mode=permission_mode,
         gpt_image_2_monthly_limit=user.gpt_image_2_monthly_limit,
         report_person_name=user.report_person_name,
+        wecom_user_id=user.wecom_user_id,
         created_at=user.created_at.isoformat() if user.created_at else '',
     )
 
@@ -69,6 +70,7 @@ def create_user(
         module_permissions_json=serialize_module_permissions(payload.module_permissions),
         gpt_image_2_monthly_limit=payload.gpt_image_2_monthly_limit,
         report_person_name=(payload.report_person_name or '').strip() or None,
+        wecom_user_id=(payload.wecom_user_id or '').strip() or None,
     )
     db.add(user)
     db.commit()
@@ -115,6 +117,8 @@ def update_user(
         user.gpt_image_2_monthly_limit = payload.gpt_image_2_monthly_limit
     if 'report_person_name' in payload.model_fields_set:
         user.report_person_name = (payload.report_person_name or '').strip() or None
+    if 'wecom_user_id' in payload.model_fields_set:
+        user.wecom_user_id = (payload.wecom_user_id or '').strip() or None
     if payload.password:
         user.password_hash = hash_password(payload.password)
         user.current_session_token = None
@@ -144,3 +148,38 @@ def delete_user(
     db.add(user)
     db.commit()
     return {'ok': True}
+
+
+@router.post('/sync-wecom')
+def sync_wecom_user_ids(
+    _: Annotated[User, Depends(get_current_admin)],
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.services.wecom_directory import WeComDirectoryError, sync_user_wecom_ids
+
+    users = db.query(User).filter(User.is_active.is_(True)).all()
+    payload = [
+        {
+            'id': user.id,
+            'username': user.username,
+            'report_person_name': user.report_person_name,
+            'wecom_user_id': user.wecom_user_id,
+        }
+        for user in users
+    ]
+    try:
+        result = sync_user_wecom_ids(payload)
+    except WeComDirectoryError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    for item in result.pop('updates', []):
+        user_id = item.get('user_id')
+        wecom_user_id = str(item.get('wecom_user_id') or '').strip()
+        if user_id is None or not wecom_user_id:
+            continue
+        db.query(User).filter(User.id == int(user_id)).update(
+            {User.wecom_user_id: wecom_user_id},
+            synchronize_session=False,
+        )
+    db.commit()
+    result['updated'] = result.get('matched', 0)
+    return result

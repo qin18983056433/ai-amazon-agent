@@ -3,16 +3,19 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 
 from app.api.deps import get_current_user
+from app.integrations import review_cos as review_cos_store
 from app.models.user import User
 from app.services.review_intelligence_jobs import (
     abandon_job, alex_qa_auto_status, alex_qa_summary, analyze_alex_qa_and_refresh_report,
-    cancel_queued_job, chat_about_job, chat_about_job_stream, claim_agent_job, create_job,
-    delete_alex_qa, get_job, get_market_segments, get_segment_asins, list_market_research_jobs,
+    cancel_queued_job, chat_about_job, chat_about_job_stream, claim_agent_job, create_job, create_jobs,
+    delete_alex_qa, delete_job, get_job, get_market_segments, get_segment_asins, list_jobs,
+    list_market_research_jobs,
     parse_alex_qa_bytes, parse_alex_qa_text, pause_running_job, preview_alex_qa_scope,
     register_agent_execution, resolve_alex_qa_export, resolve_download, resume_alex_qa_auto,
     retry_codex_dispatch, save_manual_variant_override, start_alex_qa_auto, store_alex_qa,
@@ -22,6 +25,33 @@ from app.schemas.review_intelligence import AlexQaAnalysisResponse, AlexQaAnalyz
 
 
 router = APIRouter(prefix='/review-intelligence', tags=['review-intelligence'])
+
+_STANDARD_MODEL_CHOICES = {'local_qwen', 'deepseek_v4_1_flash'}
+_ADMIN_MODEL_CHOICES = {
+    *_STANDARD_MODEL_CHOICES,
+    'deepseek_v4_flash',
+    'deepseek_v4_pro',
+    'gpt_5_6_sol',
+    'gpt_6_1_sol',
+}
+
+
+def _ensure_model_access(current_user: User, model_choice: str) -> None:
+    allowed = _ADMIN_MODEL_CHOICES if current_user.is_superuser else _STANDARD_MODEL_CHOICES
+    if model_choice not in allowed:
+        if model_choice in {'gpt_5_6_sol', 'gpt_6_1_sol'}:
+            raise HTTPException(status_code=403, detail='仅管理员可使用 GPT 模型')
+        raise HTTPException(status_code=403, detail='当前账号无权使用该分析模型')
+
+
+def _request_web_base_url(request: Request) -> str:
+    for value in (request.headers.get('origin'), request.headers.get('referer')):
+        if not value:
+            continue
+        parsed = urlsplit(value)
+        if parsed.scheme in {'http', 'https'} and parsed.netloc:
+            return f'{parsed.scheme}://{parsed.netloc}'
+    return ''
 
 
 @router.post('/jobs/{job_id}/variant-overrides')
@@ -54,6 +84,7 @@ def preview_variant_override(job_id: str, request: VariantOverridePreviewRequest
 
 @router.post('/jobs', response_model=ReviewJobStatus)
 async def start_review_job(
+    request: Request,
     options_json: Annotated[str, Form()],
     files: Annotated[list[UploadFile], File()] = [],
     current_user: User = Depends(get_current_user),
@@ -62,20 +93,113 @@ async def start_review_job(
         options = ReviewJobOptions.model_validate(json.loads(options_json))
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f'分析参数无效: {exc}') from exc
+    _ensure_model_access(current_user, options.model_choice)
     try:
-        return ReviewJobStatus.model_validate(await create_job(options, files, owner_id=current_user.id))
+        return ReviewJobStatus.model_validate(await create_job(
+            options,
+            files,
+            owner_id=current_user.id,
+            web_base_url=_request_web_base_url(request),
+        ))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post('/jobs/batch')
+async def start_review_jobs_batch(
+    request: Request,
+    options_json: Annotated[str, Form()],
+    models_json: Annotated[str, Form()],
+    files: Annotated[list[UploadFile], File()] = [],
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    if not current_user.is_superuser:
+        raise HTTPException(status_code=403, detail='仅管理员可一次提交多个分析模型')
+    try:
+        options = ReviewJobOptions.model_validate(json.loads(options_json))
+        model_choices = json.loads(models_json)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f'批量分析参数无效: {exc}') from exc
+    if not isinstance(model_choices, list) or not all(isinstance(item, str) for item in model_choices):
+        raise HTTPException(status_code=422, detail='分析模型必须是字符串列表')
+    model_choices = list(dict.fromkeys(model_choices))
+    if not model_choices:
+        raise HTTPException(status_code=422, detail='至少选择一个分析模型')
+    if len(model_choices) > 3:
+        raise HTTPException(status_code=422, detail='一次最多选择 3 个分析模型')
+    for model_choice in model_choices:
+        _ensure_model_access(current_user, model_choice)
+    try:
+        jobs = await create_jobs(
+            options,
+            files,
+            model_choices,
+            owner_id=current_user.id,
+            web_base_url=_request_web_base_url(request),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        'batch_id': str((jobs[0].get('metrics') or {}).get('batch_id') or ''),
+        'jobs': [ReviewJobStatus.model_validate(job).model_dump() for job in jobs],
+    }
+
+
+@router.post('/wecom/test')
+def test_wecom_notification(current_user: User = Depends(get_current_user)) -> dict:
+    if not current_user.is_superuser:
+        raise HTTPException(status_code=403, detail='仅管理员可测试企业微信推送')
+    from app.services.wecom_notifier import send_test_notification
+    try:
+        send_test_notification(current_user.username, str(getattr(current_user, 'wecom_user_id', '') or ''))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f'企业微信测试推送失败：{exc}') from exc
+    return {'sent': True}
+
+
+@router.post('/email/test')
+def test_email_notification(current_user: User = Depends(get_current_user)) -> dict:
+    from app.services.email_notifier import send_test_email
+    email = str(getattr(current_user, 'email', '') or '').strip()
+    if not email:
+        raise HTTPException(status_code=422, detail='当前账号尚未绑定邮箱')
+    try:
+        send_test_email(email, current_user.username)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f'邮件测试推送失败：{exc}') from exc
+    return {'sent': True, 'to': email}
 
 
 def _existing_job(job_id: str, current_user: User) -> dict:
     job = get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail='任务不存在')
-    owner_id = job.get('owner_id')
-    if owner_id is None or int(owner_id) != int(current_user.id):
-        raise HTTPException(status_code=404, detail='任务不存在')
     return job
+
+
+@router.get('/jobs')
+def list_review_jobs(limit: int = 100, mine: bool = False, current_user: User = Depends(get_current_user)) -> dict:
+    jobs = list_jobs(owner_id=current_user.id if mine else None, limit=limit)
+    for job in jobs:
+        owner_id = job.get('owner_id')
+        job['can_delete'] = bool(job.get('can_delete')) and (
+            current_user.is_superuser or owner_id is None or int(owner_id) == int(current_user.id)
+        )
+    return {'jobs': jobs}
+
+
+@router.delete('/jobs/{job_id}')
+def delete_review_job(job_id: str, current_user: User = Depends(get_current_user)) -> dict:
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail='任务不存在')
+    owner_id = job.get('owner_id')
+    if not current_user.is_superuser and owner_id is not None and int(owner_id) != int(current_user.id):
+        raise HTTPException(status_code=403, detail='只能删除自己的任务')
+    try:
+        return delete_job(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get('/jobs/{job_id}', response_model=ReviewJobStatus)
@@ -114,6 +238,8 @@ def abandon_review_job(job_id: str, current_user: User = Depends(get_current_use
 @router.post('/jobs/{job_id}/retry-codex', response_model=ReviewJobStatus)
 def retry_review_job_codex(job_id: str, request: ReviewRetryRequest = ReviewRetryRequest(), current_user: User = Depends(get_current_user)) -> ReviewJobStatus:
     _existing_job(job_id, current_user)
+    if request.model_choice is not None:
+        _ensure_model_access(current_user, request.model_choice)
     try:
         return ReviewJobStatus.model_validate(retry_codex_dispatch(
             job_id, model_choice=request.model_choice,
@@ -148,16 +274,28 @@ def review_job_execution_started(job_id: str, body: ReviewExecutionStartedReques
 
 
 @router.get('/jobs/{job_id}/downloads/{kind}')
-def download_review_result(job_id: str, kind: str) -> FileResponse:
+def download_review_result(job_id: str, kind: str):
     path, filename, media_type = resolve_download(job_id, kind)
-    if path is None:
+    if path is not None:
+        return FileResponse(
+            path,
+            filename=filename,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+        )
+    job = get_job(job_id) or {}
+    registered = job.get("downloads") if isinstance(job.get("downloads"), dict) else {}
+    if job.get("artifacts_expired") or (registered and kind not in registered):
+        # 产物已过期清理或该类型从未生成，直接 404，避免跳到 COS 的空链接
         raise HTTPException(status_code=404, detail='文件尚未生成')
-    return FileResponse(
-        path,
-        filename=filename,
-        media_type=media_type,
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
-    )
+    # 本地文件已被清理时回退到 COS 签名链接，不改变前端下载地址
+    try:
+        url = review_cos_store.signed_download_url(job_id, kind, filename)
+    except Exception:  # noqa: BLE001 - COS 不可用时仍然返回 404
+        url = None
+    if url:
+        return RedirectResponse(url=url, status_code=307)
+    raise HTTPException(status_code=404, detail='文件尚未生成')
 
 
 @router.post('/jobs/{job_id}/chat', response_model=ReviewChatResponse)

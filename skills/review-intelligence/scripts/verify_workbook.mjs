@@ -28,7 +28,7 @@ if (sheets.includes("型号与样本概览")) {
   for (const obsolete of ["子体对比", "规格筛选分析", "整体总结-需求卖点", "整体总结-场景人群"]) {
     if (sheets.includes(obsolete)) throw new Error(`自动产品层级报告不应生成重复工作表：${obsolete}`);
   }
-  for (const required of ["人群分析", "场景分析", "痛点分析", "卖点分析", "未满足需求分析", "15维需求明细", "证据索引"]) {
+  for (const required of ["人群分析", "场景分析", "痛点分析", "卖点分析", "未满足需求分析", "16维需求明细", "证据索引"]) {
     if (!sheets.includes(required)) throw new Error(`自动产品层级报告缺少工作表：${required}`);
   }
   // 产品竞品对比表当前生成器尚未实现（build_chinese_report.mjs 只输出产品/竞品列）。
@@ -41,12 +41,12 @@ if (sheets.includes("型号与样本概览")) {
 }
 const dimensionHeaders = await workbook.inspect({
   kind: "match",
-  searchTerm: "15维编码|15维分类",
+  searchTerm: "16维编码|16维分类",
   options: {useRegex: true, maxResults: 100},
-  summary: "15维业务分类字段检查",
+  summary: "16维业务分类字段检查",
 });
-if (!dimensionHeaders.ndjson.includes("15维分类")) {
-  throw new Error("工作簿缺少15维业务分类字段");
+if (!dimensionHeaders.ndjson.includes("16维分类")) {
+  throw new Error("工作簿缺少16维业务分类字段");
 }
 const errors = await workbook.inspect({
   kind: "match",
@@ -63,7 +63,7 @@ const requiredChartTitles = new Map([
   ["痛点分析", ["筛选后痛点 TOP 8"]],
   ["卖点分析", ["筛选后卖点 TOP 8"]],
   ["未满足需求分析", ["筛选后未满足需求 TOP 8"]],
-  ["15维需求明细", ["筛选后15维"]],
+  ["16维需求明细", ["筛选后16维"]],
   ["产品竞品对比", ["所选属性组合：产品/竞品维度提及强度（每100条评论）"]],
   ["ABA趋势数据", ["所选关键词 ABA排名周趋势（越低越好）"]],
   ["ASIN销量分析", ["累计销量最高的 ASIN 月销量趋势 TOP 8"]],

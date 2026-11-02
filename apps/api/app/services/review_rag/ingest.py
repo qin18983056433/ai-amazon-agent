@@ -246,8 +246,8 @@ def _upsert_variant_fact(db: Session, row: dict[str, Any], now: datetime) -> Non
 def _write_chunk(db: Session, doc: ReviewDocument, embeddings: list[list[float]] | None) -> None:
     """一条评论一个 chunk。embedding 由原生 SQL 写入（vector 列不入 ORM）。
 
-    注意：用 exec_driver_sql + CAST(%(emb)s AS vector)，避开 SQLAlchemy 冒号参数
-    （:param）与 PostgreSQL 类型转换（::vector）的语法冲突。
+    注意：用 exec_driver_sql + CAST(%(emb)s AS halfvec)，避开 SQLAlchemy 冒号参数
+    （:param）与 PostgreSQL 类型转换（::halfvec）的语法冲突。
     """
     title = doc.review_title
     body = doc.review_body
@@ -266,10 +266,12 @@ def _write_chunk(db: Session, doc: ReviewDocument, embeddings: list[list[float]]
     db.add(chunk)
     db.flush()
     if embeddings:
-        # vector 列用原生 SQL 写入；CAST(:emb AS vector) 避开 :: 与冒号参数的粘连冲突
+        # halfvec 列用原生 SQL 写入；CAST(:emb AS halfvec) 避开 :: 与冒号参数的粘连冲突
+        dim = embedder.storage_dim()
         db.execute(
             text(
-                "UPDATE review_chunks SET embedding = CAST(:emb AS vector), embedding_status = 'ready' WHERE id = :cid"
+                f"UPDATE review_chunks SET embedding = CAST(:emb AS halfvec({dim})), "
+                "embedding_status = 'ready' WHERE id = :cid"
             ),
             {"emb": str(list(embeddings[0])), "cid": chunk.id},
         )
@@ -304,26 +306,32 @@ def reembed_pending(db: Session, *, asin: str | None = None, limit: int = 200) -
         params,
     ).all()
     model = embedder._settings().review_rag_embedding_model
+    dim = embedder.storage_dim()
     ready = failed = 0
-    for chunk_id, text_normalized in rows:
+    batch_size = 32
+    for start in range(0, len(rows), batch_size):
+        batch = rows[start:start + batch_size]
+        texts = [str(text_normalized or "") for _, text_normalized in batch]
         try:
-            vector = embedder.embed_one(text_normalized or "")
-        except Exception as exc:  # noqa: BLE001  单条失败不连累其它
-            logger.warning("补向量失败 chunk=%s: %s", chunk_id, exc)
-            db.execute(
-                text("UPDATE review_chunks SET embedding_status = 'failed' WHERE id = :cid"),
-                {"cid": chunk_id},
-            )
-            failed += 1
+            vectors = embedder.embed_texts(texts)
+        except Exception as exc:  # noqa: BLE001  整批失败只标记该批，不连累其它批次
+            logger.warning("补向量批次失败 rows=%d-%d: %s", start + 1, start + len(batch), exc)
+            for chunk_id, _ in batch:
+                db.execute(
+                    text("UPDATE review_chunks SET embedding_status = 'failed' WHERE id = :cid"),
+                    {"cid": chunk_id},
+                )
+            failed += len(batch)
             continue
-        db.execute(
-            text(
-                "UPDATE review_chunks SET embedding = CAST(:emb AS vector), embedding_status = 'ready', "
-                "embedding_model = :model, embedding_dim = :dim WHERE id = :cid"
-            ),
-            {"emb": str(list(vector)), "model": model, "dim": len(vector), "cid": chunk_id},
-        )
-        ready += 1
+        for (chunk_id, _), vector in zip(batch, vectors):
+            db.execute(
+                text(
+                    f"UPDATE review_chunks SET embedding = CAST(:emb AS halfvec({dim})), embedding_status = 'ready', "
+                    "embedding_model = :model, embedding_dim = :dim WHERE id = :cid"
+                ),
+                {"emb": str(list(vector)), "model": model, "dim": len(vector), "cid": chunk_id},
+            )
+            ready += 1
     db.commit()
     logger.info("补向量完成 asin=%s 扫描=%d 成功=%d 失败=%d", asin or "-", len(rows), ready, failed)
     return {"scanned": len(rows), "ready": ready, "failed": failed}

@@ -11,6 +11,7 @@ class AdminUserItem(BaseModel):
     permission_mode: str = 'individual'
     gpt_image_2_monthly_limit: int | None = None
     report_person_name: str | None = None
+    wecom_user_id: str | None = None
     created_at: str
 
 
@@ -23,6 +24,7 @@ class AdminUserCreate(BaseModel):
     module_permissions: dict[str, bool] | None = None
     gpt_image_2_monthly_limit: int | None = Field(default=None, ge=0, le=10000)
     report_person_name: str | None = Field(default=None, max_length=128)
+    wecom_user_id: str | None = Field(default=None, max_length=128)
 
 
 class AdminUserUpdate(BaseModel):
@@ -34,3 +36,4 @@ class AdminUserUpdate(BaseModel):
     module_permissions: dict[str, bool] | None = None
     gpt_image_2_monthly_limit: int | None = Field(default=None, ge=0, le=10000)
     report_person_name: str | None = Field(default=None, max_length=128)
+    wecom_user_id: str | None = Field(default=None, max_length=128)

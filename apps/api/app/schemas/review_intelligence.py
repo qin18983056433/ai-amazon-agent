@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import re
 from typing import Literal
@@ -20,7 +20,7 @@ class ReviewJobOptions(BaseModel):
     analysis_mode: Literal['FULL', 'FAST'] = 'FULL'
     # Legacy V4 values remain parseable so historical jobs can still be opened.
     # New jobs and retries expose only local_qwen and deepseek_v4_1_flash.
-    model_choice: Literal['local_qwen', 'deepseek_v4_1_flash', 'deepseek_v4_flash', 'deepseek_v4_pro', 'gpt_5_6_sol'] = 'local_qwen'
+    model_choice: Literal['local_qwen', 'deepseek_v4_1_flash', 'deepseek_v4_flash', 'deepseek_v4_pro', 'gpt_5_6_sol', 'gpt_6_1_sol'] = 'local_qwen'
     time_window: Literal['30d', '3m', '6m', '12m', '18m', '24m', '36m', 'custom', 'all'] = '12m'
     start_date: str | None = None
     end_date: str | None = None
@@ -53,7 +53,9 @@ class ReviewJobOptions(BaseModel):
     @field_validator('product_asin')
     @classmethod
     def validate_product_asin(cls, value: str) -> str:
-        token = value.strip().upper()
+        token = (value or '').strip().upper()
+        if not token:
+            return ''
         if len(token) != 10 or not token.isalnum():
             raise ValueError('产品ASIN必须是10位字母数字')
         return token
@@ -122,7 +124,7 @@ class ReviewJobStatus(BaseModel):
 
 
 class ReviewRetryRequest(BaseModel):
-    model_choice: Literal['local_qwen', 'deepseek_v4_1_flash', 'deepseek_v4_flash', 'deepseek_v4_pro', 'gpt_5_6_sol'] | None = None
+    model_choice: Literal['local_qwen', 'deepseek_v4_1_flash', 'deepseek_v4_flash', 'deepseek_v4_pro', 'gpt_5_6_sol', 'gpt_6_1_sol'] | None = None
     execution_owner: Literal['local_skill_worker', 'hermes'] | None = None
     hermes_rescue: bool | None = None
 

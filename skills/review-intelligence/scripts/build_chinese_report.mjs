@@ -254,7 +254,11 @@ const fineSummary = value => {
   return shown.join("、");
 };
 const evidenceKeys = value => {
-  const keys = new Set((value?.evidence_review_keys || []).filter(Boolean).map(String));
+  // 证据导航必须与「提及评论数」同口径：聚合行的 evidence_review_keys 就是
+  // 提到该母标签的独立评论，直接用；只有老数据缺这个字段时才回退到扫证据表。
+  const explicit = [...new Set((value?.evidence_review_keys || []).filter(Boolean).map(String))];
+  if (explicit.length) return explicit;
+  const keys = new Set();
   const asins = new Set(String(value?.asin || "").split(/[、,\s]+/).filter(Boolean));
   const type = String(value?.type || value?.type_zh || "");
   const label = String(value?.canonical_en || value?.canonical_zh || "");
@@ -692,7 +696,7 @@ const evidenceForFineLabel = (aggregate,fine) => evidenceRows.filter(row=>(
 )).map(evidenceId).filter(Boolean);
 const fixedSecondaryDimensions = [
   ["P01","购买角色"],["P02","实际使用者"],["P03","专业程度"],
-  ["S01","使用对象"],["S02","使用地点"],["S03","使用任务"],
+  ["S01","使用对象"],["S02","使用地点"],["S03","使用任务"],["S04","使用时刻"],
   ["N01","质量失效"],["N02","安装或操作困难"],["N03","规格或适配不符"],
   ["V01","性能效果"],["V02","易用性"],["V03","性价比"],
   ["U01","功能改进"],["U02","规格扩展"],["U03","配件或套装完善"],
@@ -975,7 +979,7 @@ const painRows = aggregateOverviewByLabel(aggregates.filter(x=>x.type==="pain_po
 const dashboardScenes = aggregateOverviewByLabel(sceneRows, analyzedCount);
 const dashboardDiffs = comparisonRows.filter(x=>x.comparison_eligible===true).sort((a,b)=>(b.comparison_score||0)-(a.comparison_score||0));
 // 可选业务子报表：只有分析引擎明确产出结构化数据时才创建，避免用
-// 五维/15维标签臆造消费者画像或购买动机。
+// 五维/16维标签臆造消费者画像或购买动机。
 const summaryPayload = data?.summary && typeof data.summary === "object" ? data.summary : {};
 const consumerProfileSource = Array.isArray(data.consumer_profile)
   ? data.consumer_profile
@@ -1003,7 +1007,7 @@ if (consumerProfileRows.length) {
       evidence: rows.map(row => ({ keys: evidenceKeyList(row[7]), item: { asin: row[6], type_zh: title, name: row[1] } })),
     };
   });
-  writeSectionedTable("消费者画像", profileSections, ["描述","提及次数","维度内占比","15维标签","细标签","涉及ASIN"], [28, 12, 14, 22, 36, 22], profileSections.map(section => section.evidence));
+  writeSectionedTable("消费者画像", profileSections, ["描述","提及次数","维度内占比","16维标签","细标签","涉及ASIN"], [28, 12, 14, 22, 36, 22], profileSections.map(section => section.evidence));
 }
 const purchaseMotiveSource = Array.isArray(data.purchase_motives)
   ? data.purchase_motives
@@ -1027,8 +1031,8 @@ const purchaseMotiveRows = purchaseMotiveSource.length
 if (purchaseMotiveRows.length) {
   writeLinkedTable(
     "购买动机",
-    ["购买动机","提及次数","板块内占比","15维标签","关联标签","涉及ASIN"],
-    // 表头是 6 列（购买动机/提及次数/板块内占比/15维标签/关联标签/涉及ASIN）；
+    ["购买动机","提及次数","板块内占比","16维标签","关联标签","涉及ASIN"],
+    // 表头是 6 列（购买动机/提及次数/板块内占比/16维标签/关联标签/涉及ASIN）；
     // row[5] 与 row[7] 内容重复（都是同一批细标签名），只保留一列，避免值超宽触发工作簿自检。
     purchaseMotiveRows.map(row => [row[0], row[2], row[3], row[4], row[5], row[8]]),
     [28, 12, 14, 22, 36, 22],
@@ -1090,7 +1094,7 @@ if (dimensionSummary.length) {
     unique_review_count:Number(dimensionByCode.get(dimension_code)?.unique_review_count || 0),
   }));
   addBarChart(overview, completeDimensionSummary, {
-    title:"15项二级分类覆盖评论数", label:x=>`${x.dimension_code} ${x.dimension_name}`,
+    title:"16项二级分类覆盖评论数", label:x=>`${x.dimension_code} ${x.dimension_name}`,
     value:x=>x.unique_review_count, helperColumn:56, limit:15,
     chartStart:variantComparisonRows.length?"A65":"A52", chartEnd:variantComparisonRows.length?"L85":"L72",
   });
@@ -1266,24 +1270,24 @@ if (aggregates.length) {
   }
   dimensionItems.sort((a,b)=>Number(b.fine_mention_count||0)-Number(a.fine_mention_count||0)||String(a.dimension_code||"").localeCompare(String(b.dimension_code||""))||String(a.fine_label_zh||"").localeCompare(String(b.fine_label_zh||""),"zh-CN"));
   if (dimensionItems.length) {
-    const headers=[...(explicitRoleMode?["产品/竞品"]:[]),"父ASIN","子ASIN",...attributeDefinitions.map(item=>item.字段),"五维类型","15维分类","母标签","细分需求点","细标签英文","总提及次数","提及率","评论总数","置信度"];
+    const headers=[...(explicitRoleMode?["产品/竞品"]:[]),"父ASIN","子ASIN",...attributeDefinitions.map(item=>item.字段),"五维类型","16维分类","母标签","细分需求点","细标签英文","总提及次数","提及率","评论总数","置信度"];
     const rows=dimensionItems.map(item=>[
       ...(explicitRoleMode?[roleForAsin(item.asin)]:[]),parentForAsin(item.asin),item.asin,...attributesForAsin(item.asin),
       item.type_zh||fiveDimensionNames[item.type]||"",item.dimension_name||"",displayLabel(item),item.fine_label_zh||"",item.fine_label_en||"",
       item.fine_mention_count,Number(item.review_total||0)?item.fine_mention_count/Number(item.review_total):0,Number(item.review_total||0),item.confidence||"",
     ]);
-    const {sheet,evidenceCount}=writeEvidenceTable("15维需求明细",headers,rows,[12,18,18,...attributeDefinitions.map(()=>16),16,24,28,30,30,16,14,14,18],dimensionItems);
+    const {sheet,evidenceCount}=writeEvidenceTable("16维需求明细",headers,rows,[12,18,18,...attributeDefinitions.map(()=>16),16,24,28,30,30,16,14,14,18],dimensionItems);
     sheet.getRange(`A2:${excelColumn(headers.length+evidenceCount-1)}${dimensionItems.length+1}`).format.rowHeight=22;
     // 注意：这些列号是 0-based 的数组索引，excelColumn 函数会自动 +1 转成 Excel 列号
-    // 数组索引：父ASIN(0) 子ASIN(1) ...动态属性(2~1+attr) 五维类型(2+attr) 15维分类(3+attr)
+    // 数组索引：父ASIN(0) 子ASIN(1) ...动态属性(2~1+attr) 五维类型(2+attr) 16维分类(3+attr)
     // 母标签(4+attr) 细标签(5+attr) 细标签英文(6+attr) 提及评论数(7+attr) 提及率(8+attr)
     const baseCol = explicitRoleMode ? 2 : 1;
-    const labelColumn = baseCol + attributeDefinitions.length + 2;  // 15维分类 = 3+attr
+    const labelColumn = baseCol + attributeDefinitions.length + 2;  // 16维分类 = 3+attr
     const valueColumn = baseCol + attributeDefinitions.length + 6;  // 提及评论数 = 7+attr
     const rateColumn = baseCol + attributeDefinitions.length + 7;  // 提及率 = 8+attr
     sheet.getRange(`${excelColumn(rateColumn)}2:${excelColumn(rateColumn)}${dimensionItems.length+1}`).format.numberFormat="0.0%";
     const helperColumn=headers.length+evidenceCount;
-    addFilterAwareBarChart(sheet,{rowCount:dimensionItems.length,title:"筛选后15维标签 TOP 8",labelColumn,valueColumn,helperColumn,chartStart:`${excelColumn(helperColumn+4)}2`,chartEnd:`${excelColumn(helperColumn+11)}18`,aggregateDuplicateLabels:true});
+    addFilterAwareBarChart(sheet,{rowCount:dimensionItems.length,title:"筛选后16维标签 TOP 8",labelColumn,valueColumn,helperColumn,chartStart:`${excelColumn(helperColumn+4)}2`,chartEnd:`${excelColumn(helperColumn+11)}18`,aggregateDuplicateLabels:true});
   }
 }
 // if (variantComparisonRows.length) {
@@ -1305,7 +1309,7 @@ if (aggregates.length) {
 //   compareSheet.getRange(`${variantParentKeyLetter}1`).format.columnWidth = 2;
 //   addVariantComparisonChart(compareSheet, variantComparisonRows.length);
 // } else if (!explicitRoleMode && comparisonRows.length) {
-//   const compareSheet = writeTable("同型号变体统计", ["标签类型","15维编码","15维分类","归一标签英文","归一标签中文","提及率","评论池提及率","备注"], comparisonRows.map(x=>[x.type_zh,x.dimension_code||"",x.dimension_name||"",x.canonical_en,x.canonical_zh,x.product_rate,x.competitor_average_rate,"仅展示统计，不生成产品/竞品差异结论"]), [16,14,22,30,24,18,18,42]);
+//   const compareSheet = writeTable("同型号变体统计", ["标签类型","16维编码","16维分类","归一标签英文","归一标签中文","提及率","评论池提及率","备注"], comparisonRows.map(x=>[x.type_zh,x.dimension_code||"",x.dimension_name||"",x.canonical_en,x.canonical_zh,x.product_rate,x.competitor_average_rate,"仅展示统计，不生成产品/竞品差异结论"]), [16,14,22,30,24,18,18,42]);
 //   compareSheet.getRange(`F2:H${comparisonRows.length+1}`).format.numberFormat = "0.0%";
 //   compareSheet.getRange(`N2:N${comparisonRows.length+1}`).format.numberFormat = "0.0%";
 //   addFilterAwareBarChart(compareSheet, {rowCount:comparisonRows.length,title:"筛选后可信差异 TOP 8",labelColumn:4,valueColumn:7,sortColumn:13,eligibilityColumn:14,helperColumn:16,chartStart:"U2",chartEnd:"AB18",percent:true});
@@ -1415,7 +1419,7 @@ if (evidenceGroups.size) {
   // 这里做一次映射；匹配不到同类型时**不再回退取任意行**（否则会显示成别维度的细标签）。
   const evidenceTypeAlias=(name)=>({"使用时刻":"scenario","时刻":"scenario","使用地点":"scenario","地点":"scenario",
     "行为":"scenario","使用行为":"scenario","人物特征":"persona",
-    "购买动机":"selling_point,pain_point,unmet_need"})[name]||"";
+    "购买动机":"selling_point,unmet_need"})[name]||"";
   const pickEvidence=(item,id)=>{
     const matches=evidenceRowsById.get(id)||[];
     const rawType=String(item?.type||item?.type_zh||"");
@@ -1440,7 +1444,7 @@ if (evidenceGroups.size) {
       indexRows.push(["","",row.asin||"",evidenceId(row)||id,row.evidence_quote||"证据详情缺失",row.raw_label||row.fine_label_zh||"",variantForEvidence(row),label,row.dimension_name||item.dimension_name||"",""]);
     }
   }
-  const evidenceSheet=writeTable("证据索引",["证据组（最终母标签口径）","本组证据数","ASIN","证据编号","证据摘录","原始细标签","变体/型号","最终母标签","15维分类","返回分析"],indexRows,[62,16,18,24,64,30,26,28,24,24]);
+  const evidenceSheet=writeTable("证据索引",["证据组（最终母标签口径）","本组证据数","ASIN","证据编号","证据摘录","原始细标签","变体/型号","最终母标签","16维分类","返回分析"],indexRows,[62,16,18,24,64,30,26,28,24,24]);
   for (const group of evidenceGroups.values()) {
     const headerRow=groupHeaderRows.get(group.id);
     evidenceSheet.getRange(`A${headerRow}:J${headerRow}`).format={fill:"#FFF2CC",font:{bold:true,color:"#7F6000"},wrapText:true,rowHeight:30};
@@ -1537,7 +1541,7 @@ missingSales.forEach(x=>sourceRows.push(["MCP","销量接口","",x.范围||"未�
     "痛点分析":["核心业务表","按ASIN和动态属性查看痛点标签、频次与评论证据"],
     "卖点分析":["核心业务表","按ASIN和动态属性查看卖点标签、频次与评论证据"],
     "未满足需求分析":["核心业务表","按ASIN和动态属性查看未满足需求、频次与评论证据"],
-    "15维需求明细":["核心业务表","在五维下继续查看15维、母标签、细标签和评论证据"],
+    "16维需求明细":["核心业务表","在五维下继续查看16维、母标签、细标签和评论证据"],
     "证据索引":["底层证据","从结论追溯到原始评论"],
     "型号与样本概览":["数据质量审计","父子ASIN、动态属性来源、归属量和识别质量"],
   };
@@ -1590,9 +1594,9 @@ if (aggregates.length) {
     const viewPng = await workbook.render({ sheetName, range: "A1:Z20", scale: 0.8, format: "png" });
     await fs.writeFile(path.join(get("render-dir"), `${sheetName}.png`), new Uint8Array(await viewPng.arrayBuffer()));
   }
-  if (workbook.worksheets.items.some(sheet=>sheet.name==="15维需求明细")) {
-    const dimensionPng = await workbook.render({ sheetName: "15维需求明细", range: "A1:Z20", scale: 0.8, format: "png" });
-    await fs.writeFile(path.join(get("render-dir"), "15维需求明细.png"), new Uint8Array(await dimensionPng.arrayBuffer()));
+  if (workbook.worksheets.items.some(sheet=>sheet.name==="16维需求明细")) {
+    const dimensionPng = await workbook.render({ sheetName: "16维需求明细", range: "A1:Z20", scale: 0.8, format: "png" });
+    await fs.writeFile(path.join(get("render-dir"), "16维需求明细.png"), new Uint8Array(await dimensionPng.arrayBuffer()));
   }
 }
 if (workbook.worksheets.items.some(sheet=>sheet.name==="同型号变体统计")) {

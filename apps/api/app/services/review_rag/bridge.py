@@ -164,7 +164,7 @@ def normalize_mcp_row(row: dict[str, Any], *, asin: str, source_name: str) -> di
     原始行字段全量保留进 raw_payload（含图片/视频/国家/认证等 MCP 额外字段）。
     review_body 用内容正文；无正文则跳过。
     """
-    body = _mcp_pick(row, "content", "reviewContent", "body", "review_body", "评论内容")
+    body = _mcp_pick(row, "content", "reviewContent", "body", "review_body", "评论内容", "内容", "正文")
     if body is None:
         return None
     rating = _mcp_pick(row, "star", "rating", "score", "星级")
