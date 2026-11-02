@@ -83,6 +83,7 @@ class OperationsResearchContinue(BaseModel):
 
 class ProductSelectionResearchCreate(BaseModel):
     product_name: str = Field(..., min_length=1, max_length=255)
+    keyword_type: Literal['exact', 'broad'] = 'broad'
     marketplace: str = Field(default='US')
     asin: str | None = Field(default=None, max_length=10)
     category: str | None = Field(default=None, max_length=255)

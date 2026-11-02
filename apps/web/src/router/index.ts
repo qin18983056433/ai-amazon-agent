@@ -4,6 +4,7 @@ import { fetchMe, hasToken } from '../api/auth'
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
+    { path: '/workspace/admin-compute', name: 'workspace-admin-compute', component: () => import('../views/AdminComputeView.vue'), meta: { requiresAuth: true, adminOnly: true } },
     { path: '/', name: 'home', component: () => import('../views/HomeView.vue') },
     { path: '/login', name: 'login', component: () => import('../views/LoginView.vue') },
     { path: '/workspace', name: 'workspace', component: () => import('../views/WorkspaceView.vue'), meta: { requiresAuth: true } },

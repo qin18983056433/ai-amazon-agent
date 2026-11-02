@@ -1,0 +1,12 @@
+[
+  {
+    "id": "flux2", "name": "FLUX2", "runtime": "Diffusers 独立 API",
+    "artifact_paths": ["E:\\FLUX2\\model_index.json", "E:\\FLUX2\\ae.safetensors"],
+    "health_url": "http://127.0.0.1:7866/health", "loaded_field": "model_loaded"
+  },
+  {
+    "id": "ltx2.3", "name": "LTX2.3", "runtime": "LTX Desktop",
+    "artifact_paths": ["E:\\ltx\\LTX Desktop\\LTX Desktop.exe", "E:\\models\\LTX-2.3\\Lightricks\\LTX-2.3\\ltx-2.3-22b-dev.safetensors"],
+    "health_url": "http://127.0.0.1:41954/health", "loaded_field": "models_loaded"
+  }
+]

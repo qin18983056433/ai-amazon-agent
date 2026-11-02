@@ -72,6 +72,7 @@ export interface ProductSelectionContinuePayload {
 
 export interface ProductSelectionPayload {
   product_name: string
+  keyword_type: 'exact' | 'broad'
   marketplace: string
   asin?: string
   category?: string

@@ -11,6 +11,7 @@ Use `schema_version: "3.0"` and `skill: "market-product-selection-research"`. Ne
 | Action | Required input | Status | Stage | Artifact set |
 |---|---|---|---|---|
 | `collect_raw` (complete) | keyword, marketplace | `needs_input` | `raw_data_ready` | exactly `raw_xlsx` |
+| `collect_raw` (complete, keyword_type=exact) | keyword, marketplace; preserve rows and embed images | `awaiting_review` | `clean_review` | exactly `cleaned_xlsx` |
 | `collect_raw` (partial) | keyword, marketplace | `needs_input` | `collect_partial` | none |
 | `clean_after_raw` | cleaning_keywords | `awaiting_review` | `clean_review` | exactly `cleaned_xlsx` |
 | `build_data_summary` | reviewed cleaned upload | `awaiting_review` | `data_review` | exactly `review_xlsx` |
@@ -24,6 +25,8 @@ Invalid transitions return `needs_input` with no artifact and a precise correcti
 For `accept_data_review (rejected)`, set `summary.status: data_review_rejected`, explain the concrete mismatch, and instruct the user to upload the corrected workbook. It is a recoverable input rejection, not a failed task. Never return the rejected upload as an artifact and never expose conclusions.
 
 ## Required messages
+
+For `keyword_type=exact`, the raw-ready message does not apply. Require an explicit 人工审核 instruction to download the embedded-image workbook, retain similar products, delete unrelated rows, then upload the reviewed workbook. Include `summary.manual_review_audit` from the real workbook verifier. Missing keyword_type retains broad behavior. Both modes retain the clean_review human approval boundary.
 
 Raw ready:
 

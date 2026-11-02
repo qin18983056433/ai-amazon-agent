@@ -6,6 +6,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    # Read-only model-host telemetry; never used to load/unload models.
+    compute_metrics_url: str = ""
+    compute_metrics_token: str = ""
+    compute_metrics_token_file: str = ""
+    compute_monitor_timeout_seconds: float = 3.0
+    compute_monitor_cache_seconds: float = 10.0
+
     database_url: str = "postgresql://agent:agent_dev_change_me@127.0.0.1:5432/amazon_agent"
     secret_key: str = "dev-only-change-in-production"
     access_token_expire_minutes: int = 60 * 24 * 7

@@ -208,6 +208,7 @@ def build_operations_prompt(request_id: str, payload: dict[str, Any]) -> str:
 
 def build_product_selection_prompt(request_id: str, payload: dict[str, Any]) -> str:
     action = str(payload.get('workflow_action') or '').strip() or 'collect_raw'
+    exact_keyword = payload.get('keyword_type', 'broad') == 'exact'
     skill_input = {
         'action': action,
         'skill_name': 'market-product-selection-research',
@@ -217,6 +218,7 @@ def build_product_selection_prompt(request_id: str, payload: dict[str, Any]) -> 
         'asin': payload.get('asin'),
         'category': payload.get('category'),
         'keyword': payload.get('keyword'),
+        'keyword_type': 'exact' if exact_keyword else 'broad',
         'competitor_asins': payload.get('competitor_asins') or [],
         'new_product_definition_days': payload.get('new_product_days', 180),
         'cache_policy': 'reuse_first',
@@ -243,7 +245,9 @@ def build_product_selection_prompt(request_id: str, payload: dict[str, Any]) -> 
             'cache_each_page': True,
             'resume_from_successful_pages': True,
             'embed_images_during_raw_collection': False,
-            'embed_images_after_cleaning': True,
+            'embed_images_after_cleaning': not exact_keyword,
+            'skip_automatic_cleaning': exact_keyword,
+            'embed_all_images_before_manual_review': exact_keyword,
         },
         'execution_policy': {
             'reuse_successful_cache': True,
@@ -277,7 +281,12 @@ def build_product_selection_prompt(request_id: str, payload: dict[str, Any]) -> 
         'market-operations-research 或通用分析。如果该 skill 未安装，返回 status=failed 和 '
         'code=SKILL_NOT_INSTALLED，不得伪造结果。\n\n'
         f'输入数据：\n{json.dumps(skill_input, ensure_ascii=False, indent=2)}\n\n'
-        'collect_raw 必须获取工具报告的全部分页，每页成功后立即缓存；原始表只保留图片URL，不下载图片。'
+        'collect_raw 必须获取工具报告的全部分页，每页成功后立即缓存；先保存含图片URL的完整原始表。'
+        'keyword_type=exact 时，原始表生成后必须跳过自动清洗：使用 prepare_manual_review.py 保留全部商品和源值，'
+        '再用 embed_cleaned_images.py 把图片嵌入图片列单元格，验证 ASIN 集合、顺序与源值未变化；'
+        '返回 awaiting_review/clean_review 和 cleaned_xlsx，禁止返回仅含URL的 raw_xlsx 供人工审核。'
+        'keyword_type=broad（含旧任务未提供此字段）保持原流程：返回 needs_input/raw_data_ready，等待清洗关键词。'
+        '关键词类型仅决定工作流程，不改变 SellerSprite matchType=3 或采集范围参数。'
         '所有后续动作必须严格遵守该 skill 的五阶段状态机和两次人工审核边界。'
         '最终报告前必须完成离群指标复核；无法复核的高影响指标必须停在 outlier_review，禁止用其生成选品结论。'
         '非阻断的未验证指标可以保留在审计计数中，但具体数值必须从 Markdown/XLSX、排名和结论中隐藏，不得为了通过验收将 unverified_count 伪报为 0。'
@@ -396,7 +405,7 @@ def _validate_product_selection_report_quality(summary: dict[str, Any]) -> None:
     validate_v11_audits(summary)
 
 
-def _validate_product_selection_result(workflow_action: str, result: dict[str, Any]) -> None:
+def _validate_product_selection_result(workflow_action: str, result: dict[str, Any], keyword_type: str = 'broad') -> None:
     status = str(result.get('status') or '').strip().lower()
     if status == 'failed':
         return
@@ -416,6 +425,18 @@ def _validate_product_selection_result(workflow_action: str, result: dict[str, A
                 raise RuntimeError('Hermes 原始数据采集未完整时缺少 partial 摘要')
             if COLLECT_PARTIAL_MESSAGE not in assistant_message:
                 raise RuntimeError('Hermes 原始数据采集未完整时缺少重试引导消息')
+            return
+        if keyword_type == 'exact':
+            if status != 'awaiting_review' or stage != 'clean_review' or artifact_types != ['cleaned_xlsx']:
+                raise RuntimeError('精准词采集后必须返回嵌图人工审核表 awaiting_review/clean_review 和 cleaned_xlsx')
+            summary = result.get('summary')
+            audit = summary.get('manual_review_audit') if isinstance(summary, dict) else None
+            if not isinstance(audit, dict) or any(audit.get(key) is not True for key in (
+                'source_values_preserved', 'asin_order_preserved', 'images_verified',
+            )) or audit.get('automatic_cleaning_applied') is not False:
+                raise RuntimeError('精准词人工审核表缺少保留源值、ASIN顺序及图片核验审计')
+            if '人工审核' not in assistant_message:
+                raise RuntimeError('精准词人工审核表缺少人工审核引导消息')
             return
         if status != 'needs_input' or stage != 'raw_data_ready' or artifact_types != ['raw_xlsx']:
             raise RuntimeError('Hermes 原始市场数据阶段必须返回 needs_input/raw_data_ready 和一个 raw_xlsx')
@@ -605,6 +626,8 @@ def continue_product_selection_job(db: Session, job: MarketResearchJob, payload:
         if _job_failure_metadata(job)[0] == 'COS_ARTIFACT_FAILED' and saved_result.get('status') in {'completed', 'partial', 'awaiting_review', 'needs_input'}:
             phase = {'collect_raw': 'selection_raw', 'clean_after_raw': 'selection_clean',
                      'build_data_summary': 'selection_data_review', 'accept_data_review': 'selection_rule_prompt'}.get(failed_action, 'final')
+            if failed_action == 'collect_raw' and request_payload.get('keyword_type') == 'exact':
+                phase = 'selection_clean'
             try:
                 _apply_hermes_result(db, job, saved_result, failed_action, phase, hold_lock=True)
             except RuntimeError as exc:
@@ -698,7 +721,7 @@ def run_job(job_id: str) -> None:
         runtime_payload = dict(job.request_json or {})
         runtime_payload['workflow_action'] = workflow_action
         if job.research_type == 'product_selection' and workflow_action == 'collect_raw':
-            cos_phase = 'selection_raw'
+            cos_phase = 'selection_clean' if runtime_payload.get('keyword_type') == 'exact' else 'selection_raw'
         elif job.research_type == 'product_selection' and workflow_action == 'clean_after_raw':
             cos_phase = 'selection_clean'
         elif job.research_type == 'product_selection' and workflow_action == 'build_data_summary':
@@ -795,7 +818,7 @@ def _apply_hermes_result(db: Session, job: MarketResearchJob, result: dict[str, 
     if not hold_lock:
         db.commit()
     if job.research_type == 'product_selection':
-        _validate_product_selection_result(workflow_action, result)
+        _validate_product_selection_result(workflow_action, result, (job.request_json or {}).get('keyword_type', 'broad'))
     else:
         validate_market_research_result(result, job.research_type, workflow_action)
     progress = result.get('progress')
