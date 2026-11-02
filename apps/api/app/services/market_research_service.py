@@ -834,6 +834,13 @@ def _apply_hermes_result(db: Session, job: MarketResearchJob, result: dict[str, 
             artifact_phase = ('data_review' if result_status == 'awaiting_review' and result_stage == 'data_review'
                               else 'clean' if result_status == 'awaiting_review' else 'final')
         verify_cos_artifacts(job.id, result, phase=artifact_phase)
+    # 报告完成时把（ASIN → 细分市场）写进 result_json，评论分析不再依赖产物目录
+    if result_status in {'completed', 'partial'}:
+        try:
+            from app.services.market_research_segments import attach_segment_mapping
+            attach_segment_mapping(job, result)
+        except Exception:  # noqa: BLE001
+            pass
     job.status = result_status if result_status in FINAL_STATUSES else 'completed'
     job.stage = result_stage or (_failure_stage(workflow_action, job.status) if job.status == 'failed' else job.status)
     if job.status == 'needs_input' and job.stage == 'collect_partial':

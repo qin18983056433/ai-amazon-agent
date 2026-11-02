@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -128,8 +129,58 @@ def ensure_artifact(job: MarketResearchJob, format_name: str) -> Path:
         return path
 
     if _job_manifest_items(job, format_name):
+        downloaded = _download_from_cos(job, format_name)
+        if downloaded is not None:
+            return downloaded
         raise ArtifactUnavailableError(
-            'Hermes 已生成报告，但 FastAPI 无法读取远端产物。请配置 MARKET_RESEARCH_ARTIFACT_MIRROR_DIR，'
-            '将 /home/leping/.hermes/artifacts 映射为后端可读的共享目录。系统不会用 JSON 或占位内容生成兜底报告。'
+            'Hermes 已生成报告，但 FastAPI 读不到产物，COS 自动下载也失败。'
+            '请检查 COS 服务是否可达，或配置 MARKET_RESEARCH_ARTIFACT_MIRROR_DIR 映射 /home/leping/.hermes/artifacts。'
         )
     raise ArtifactUnavailableError('Hermes 本次结果没有返回 artifact_manifest，请修复对应 Skill 后重新运行调研任务。')
+
+
+def _cos_cache_root() -> Path:
+    settings = get_settings()
+    configured = str(getattr(settings, 'market_research_artifact_mirror_dir', '') or '').strip()
+    root = Path(configured).expanduser() if configured else Path(tempfile.gettempdir()) / 'market-research-artifacts'
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _download_from_cos(job: MarketResearchJob, format_name: str) -> Path | None:
+    """按 manifest 的 object_key 生成签名链接，下载到缓存目录并校验 size/sha256。"""
+    expected_types = {'xlsx'} if format_name == 'xlsx' else ({format_name} if format_name in {'report_zip', 'raw_xlsx', 'cleaned_xlsx', 'review_xlsx'} else {'md', 'markdown'})
+    try:
+        import requests
+
+        from app.integrations.market_research_cos import create_cos_download_url
+    except Exception:  # noqa: BLE001
+        return None
+    settings = get_settings()
+    timeout = max(30, int(getattr(settings, 'market_research_cos_request_timeout_seconds', 180)))
+    for item in _job_manifest_items(job, format_name):
+        if str(item.get('type') or '').lower() not in expected_types:
+            continue
+        if not str(item.get('object_key') or '').strip():
+            continue
+        try:
+            response = requests.get(create_cos_download_url(item), timeout=timeout)
+            response.raise_for_status()
+            payload = response.content
+        except Exception:  # noqa: BLE001
+            continue
+        expected_size = item.get('size_bytes')
+        if expected_size is not None and int(expected_size) != len(payload):
+            continue
+        expected_sha = str(item.get('sha256') or '').lower()
+        if expected_sha and hashlib.sha256(payload).hexdigest() != expected_sha:
+            continue
+        suffix = Path(str(item.get('filename') or 'report.xlsx')).suffix or '.xlsx'
+        cache_dir = _cos_cache_root() / str(job.id or 'unknown')
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        target = cache_dir / f'{format_name}{suffix}'
+        temporary = target.with_suffix(target.suffix + '.part')
+        temporary.write_bytes(payload)
+        temporary.replace(target)
+        return target
+    return None
