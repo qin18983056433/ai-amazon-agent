@@ -536,8 +536,8 @@ def verify_image_upload(
 async def upload_image(file: UploadFile = File(...), prefix: Optional[str] = Form(None)) -> dict:
     request_id = uuid.uuid4().hex[:12]
     started_at = time.time()
-    content = await file.read()
     max_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
+    content = await file.read(max_bytes + 1)
 
     if not content:
         raise HTTPException(status_code=400, detail="uploaded file is empty")

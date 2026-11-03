@@ -41,3 +41,20 @@
 ```bash
 python -m unittest -v test_market_research_keys.py
 ```
+# Multipart security baseline (2026-11-03)
+
+`python-multipart` is pinned to `0.0.32`, covering the seven Dependabot advisories
+reported against the previous `0.0.20`. Upgrade must preserve FastAPI/Starlette
+upload compatibility and the existing COS key/authentication contracts.
+Malformed or excessive multipart part headers must be rejected before storage;
+upload reads are bounded to the configured size limit plus one byte.
+
+Offline regression (with this service's requirements installed):
+
+```bash
+python -m unittest discover -s services/cos-upload -p 'test_*.py' -q
+```
+
+Tests mock all COS operations and do not upload objects. They cover normal upload,
+header limits, negative lengths, query-string field separation, filename safety,
+size/type validation, signing/verification contracts and authentication.
