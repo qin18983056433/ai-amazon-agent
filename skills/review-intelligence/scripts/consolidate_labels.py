@@ -1079,14 +1079,7 @@ def consolidate_type(
         # 只有场景类（时刻/地点/行为）需要小批拆分；人群/痛点/未满足本身标签少，
         # 再拆会出大量单成员父组（实测 unmet_need 因此校验不过）。
         _target_batch = 60 if (item_type == "scenario" and len(rows) < 240) else TAXONOMY_BATCH_SIZE
-        if taxonomy_chunk_size:
-            # 安全模式/显式分块必须优先，不能被默认的 120 覆盖。
-            batch_size = max(5, min(TAXONOMY_BATCH_SIZE, taxonomy_chunk_size, _target_batch))
-        elif item_type == "scenario" and len(rows) >= 240:
-            # 大场景标签集保留旧的 120/批，避免 60/批把母标签归并糊成一团。
-            batch_size = TAXONOMY_BATCH_SIZE
-        else:
-            batch_size = max(20, min(TAXONOMY_BATCH_SIZE, taxonomy_chunk))
+        batch_size = max(20, min(TAXONOMY_BATCH_SIZE, max(taxonomy_chunk, _target_batch)))
         batches = [rows[start:start + batch_size] for start in range(0, len(rows), batch_size)]
         collected: list[dict[str, str]] = []
         for batch in batches:
