@@ -89,6 +89,35 @@ def test_old_task_attribute_schema_is_upgraded_without_product_specific_values()
     }
 
 
+def test_compound_color_value_is_split_without_mixing_size_and_pack_count():
+    attributes = normalize_filter_attributes([
+        {"字段": "颜色", "值": "Black-8pcs-12inch", "来源": "模型判定", "置信度": "高"},
+    ])
+    pairs = {(row["字段"], row["值"]) for row in attributes}
+    assert ("颜色", "Black") in pairs
+    assert ("包装数量", "8件") in pairs
+    assert ("尺寸", "12英寸") in pairs
+    assert all("8pcs" not in row["值"] and "12inch" not in row["值"] for row in attributes)
+
+
+def test_pack_only_value_does_not_remain_as_color():
+    for value in ("3 Pack", "3件"):
+        attributes = normalize_filter_attributes([
+            {"字段": "颜色", "值": value, "来源": "模型判定", "置信度": "高"},
+        ])
+        assert [(row["字段"], row["值"]) for row in attributes] == [("包装数量", "3件")]
+
+
+def test_style_compound_value_keeps_style_after_measurements_are_removed():
+    attributes = normalize_filter_attributes([
+        {"字段": "Style", "值": "8Pcs 8in Tent Stakes and Hammer", "来源": "模型判定", "置信度": "高"},
+    ])
+    pairs = {(row["字段"], row["值"]) for row in attributes}
+    assert ("包装数量", "8件") in pairs
+    assert ("尺寸", "8英寸") in pairs
+    assert ("款式", "Tent Stakes and Hammer") in pairs
+
+
 def test_model_facet_schema_can_only_rename_all_observed_fields():
     summary = [{"动态筛选属性": [
         {"字段": "尺寸1", "值": "16英寸"}, {"字段": "尺寸2", "值": "3/8英寸"},

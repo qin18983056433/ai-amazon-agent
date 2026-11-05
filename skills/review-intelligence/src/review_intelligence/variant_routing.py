@@ -10,7 +10,7 @@ from typing import Any, Iterable
 
 _ASIN_RE = re.compile(r"\b[A-Z0-9]{10}\b", re.I)
 _TOKEN_RE = re.compile(r"[a-z]+|\d+(?:\.\d+)?(?:/\d+)?|[\u4e00-\u9fff]+", re.I)
-_MEASURE_RE = re.compile(r"(\d+(?:\.\d+)?(?:\s*/\s*\d+)?)[\s-]*(inch(?:es)?|in\.?|\"|'{1,2}|\u2032{1,2}|\u2033|cm|mm|ft|feet|oz|ounces?|lb|lbs|pounds?|kg|gb|g|ml|l|tb|watts?|w|volts?|v|packs?|pcs?|pieces?|count|ct)(?:\b|(?<=\"|'|\u2032|\u2033))", re.I)
+_MEASURE_RE = re.compile(r"(\d+(?:\.\d+)?(?:\s*/\s*\d+)?)[\s-]*(inch(?:es)?|in\.?|\"|'{1,2}|\u2032{1,2}|\u2033|cm|mm|ft|feet|oz|ounces?|lb|lbs|pounds?|kg|gb|g|ml|l|tb|watts?|w|volts?|v|packs?|pcs?|pieces?|count|ct|件|个|只|支|条|片|包|套|副|英寸|厘米|毫米|英尺)(?:\b|(?<=\"|'|\u2032|\u2033))", re.I)
 _PAIR_RE = re.compile(r"(?:^|[|;,])\s*([a-z\u4e00-\u9fff][a-z0-9 _\-/\u4e00-\u9fff]{0,30})\s*:\s*([^|;,]+)", re.I)
 _ATTRIBUTE_KEYS = {"variant", "variation", "attribute", "option", "size", "color", "colour", "style", "model", "material", "capacity", "compatibility", "compatible", "pattern", "dimension", "length", "width", "height", "diameter", "shape", "pack", "count"}
 _ATTRIBUTE_KEYS_ZH = ("规格", "型号", "变体", "尺寸", "颜色", "款式", "材质", "容量", "适配", "长度", "宽度", "高度", "直径", "形状", "数量")
@@ -23,7 +23,9 @@ _FIELD_ALIASES = {
     "length": "长度", "width": "宽度", "height": "高度", "diameter": "直径",
     "material": "材质", "capacity": "容量", "volume": "容量",
     "model": "型号", "compatibility": "适配对象", "compatible": "适配对象",
+    "setname": "款式",
     "pack": "包装数量", "count": "包装数量", "quantity": "包装数量",
+    "件数": "包装数量", "数量": "包装数量",
     "flavor": "口味", "flavour": "口味", "scent": "香型",
 }
 
@@ -97,6 +99,9 @@ UNIT_ALIASES = {
     "watt": "w", "watts": "w", "volt": "v", "volts": "v",
     "pack": "count", "packs": "count", "pc": "count", "pcs": "count",
     "piece": "count", "pieces": "count", "ct": "count",
+    "件": "count", "个": "count", "只": "count", "支": "count",
+    "条": "count", "片": "count", "包": "count", "套": "count", "副": "count",
+    "英寸": "in", "厘米": "cm", "毫米": "mm", "英尺": "ft",
 }
 UNIT_DISPLAY_LABELS = {
     "in": "英寸", "ft": "英尺", "cm": "厘米", "mm": "毫米",
@@ -121,6 +126,11 @@ def _canonical_attribute_name(raw_field: Any, original_field: Any = "") -> str:
     candidate = re.sub(r"(?:\s*[_-]?\s*\d+)$", "", candidate)
     compact = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", candidate.lower()).strip()
     tokens = set(compact.split())
+    aliased = next((label for token, label in _FIELD_ALIASES.items() if token in tokens), "")
+    if not aliased:
+        aliased = next((label for token, label in _FIELD_ALIASES.items() if token in compact), "")
+    if aliased:
+        return aliased
     if "numberofitems" in compact or tokens & {"quantity", "count", "pack", "packs", "包装数量", "数量"}:
         return "包装数量"
     if tokens & {"color", "colour", "颜色"}:
@@ -322,6 +332,35 @@ def normalize_filter_attributes(value: Any) -> list[dict[str, str]]:
     """Upgrade stored/provider attributes to the current Chinese facet schema."""
     if not isinstance(value, list):
         return []
+
+    def split_compound_value(
+        raw_field: str,
+        raw_value: str,
+        *,
+        source: str,
+        confidence: str,
+    ) -> list[dict[str, str]]:
+        """Split measurements out of a model/provider compound value.
+
+        Variant providers and the model sometimes return a whole SKU string in
+        one field, for example ``Color: Black-8pcs-12inch`` or
+        ``Style: 8Pcs 8in Tent Stakes and Hammer``.  The original field is not
+        allowed to keep the count/size text after it has been classified.
+        """
+        if not _MEASURE_RE.search(raw_value):
+            return []
+        canonical = _canonical_attribute_name(raw_field, raw_field)
+        if canonical in {"尺寸", "长度", "宽度", "高度", "直径", "包装数量", "容量", "重量"}:
+            return []
+        expanded = dynamic_filter_attributes(f"{canonical}: {raw_value}", source=source)
+        for item in expanded:
+            item["置信度"] = confidence
+            if item.get("字段") == "颜色":
+                residual = str(item.get("值") or "").strip()
+                if len(residual.split()) > 1 or re.search(r"[+&/]", residual):
+                    item["字段"] = "款式"
+        return expanded
+
     normalized: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     raw_option_values: dict[str, list[str]] = {}
@@ -340,6 +379,24 @@ def normalize_filter_attributes(value: Any) -> list[dict[str, str]]:
         numbered = re.fullmatch(r"尺寸(?:\([^)]*\))?(\d+)", raw_field, re.I)
         match = _MEASURE_RE.fullmatch(raw_value.strip())
         display_value = _display_measure(*match.groups()) if match else raw_value
+        expanded = split_compound_value(
+            raw_field,
+            raw_value,
+            source=str(raw.get("来源") or "模型判定"),
+            confidence=str(raw.get("置信度") or "中（待确认）"),
+        )
+        if expanded:
+            for item in expanded:
+                item.setdefault("原始筛选字段", canonical_hint or raw_field)
+                item.setdefault("字段来源", raw.get("字段来源") or "确定性解析")
+                if raw.get("原始值"):
+                    item.setdefault("原始值", raw["原始值"])
+                key = (_norm(item["字段"]), _norm(item["值"]))
+                if key in seen:
+                    continue
+                seen.add(key)
+                normalized.append(item)
+            continue
         if numbered:
             unit = _unit(match.group(2)) if match else ""
             field = "容量" if unit in {"ml", "l"} else f"尺寸{numbered.group(1)}"

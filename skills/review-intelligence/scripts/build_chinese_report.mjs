@@ -102,10 +102,11 @@ const marketTargetAsins = new Set([
 const normalizeFacetValue = value => {
   let text=String(value||"").trim().replace(/\s+/g," ");
   text=text
-    .replace(/(\d+(?:\s*\/\s*\d+)?(?:\.\d+)?)\s*(?:inches?|in\.?|英寸|寸)\b/gi,(_,n)=>`${n.replace(/\s+/g,"")}英寸`)
-    .replace(/(\d+(?:\.\d+)?)\s*(?:centimeters?|cm|厘米)\b/gi,"$1厘米")
-    .replace(/(\d+(?:\.\d+)?)\s*(?:millimeters?|mm|毫米)\b/gi,"$1毫米")
-    .replace(/(\d+)\s*(?:count|packs?|pcs?|pieces?|ct|件)\b/gi,"$1件");
+    .replace(/(\d+(?:\s*\/\s*\d+)?(?:\.\d+)?)\s*(?:inch(?:es)?|in\.?|英寸|寸)(?![A-Za-z])/gi,(_,n)=>`${n.replace(/\s+/g,"")}英寸`)
+    .replace(/(\d+(?:\.\d+)?)\s*(?:centimeters?|cm|厘米)(?![A-Za-z])/gi,"$1厘米")
+    .replace(/(\d+(?:\.\d+)?)\s*(?:millimeters?|mm|毫米)(?![A-Za-z])/gi,"$1毫米")
+    .replace(/(\d+(?:\.\d+)?)\s*(?:feet|foot|ft|英尺)(?![A-Za-z])/gi,"$1英尺")
+    .replace(/(\d+)\s*(?:count|packs?|pcs?|pieces?|ct|件)(?![A-Za-z])/gi,"$1件");
   return text;
 };
 const canonicalFacet = (rawField,rawValue) => {
@@ -137,23 +138,55 @@ const canonicalFacet = (rawField,rawValue) => {
   }
   return {字段:name,值:value};
 };
+const measurementFields = new Set(["尺寸","长度","宽度","高度","直径","包装数量","容量","重量"]);
+const embeddedMeasurementPattern = /(\d+(?:\.\d+)?(?:\s*\/\s*\d+(?:\.\d+)?)?)\s*(inch(?:es)?|in\.?|centimeters?|cm|millimeters?|mm|feet|foot|ft|pcs?|pieces?|packs?|count|ct|件|英寸|厘米|毫米|英尺)/gi;
+const measurementFieldName = unit => {
+  const token=String(unit||"").toLowerCase().replace(/\.$/,"");
+  if(["pc","pcs","piece","pieces","pack","packs","count","ct","件"].includes(token)) return "包装数量";
+  if(["ml","l","oz","ounce","ounces","毫升","升"].includes(token)) return "容量";
+  if(["lb","lbs","kg","g","磅","千克","克"].includes(token)) return "重量";
+  return "尺寸";
+};
+const expandVariantFacet = item => {
+  const normalized=canonicalFacet(item.字段,item.值);
+  if(!normalized.字段 || !normalized.值 || measurementFields.has(normalized.字段)) return [normalized];
+  const matches=[...normalized.值.matchAll(embeddedMeasurementPattern)];
+  if(!matches.length) return [normalized];
+  const expanded=[];
+  for(const match of matches) {
+    const value=normalizeFacetValue(`${match[1]} ${match[2]}`);
+    if(value) expanded.push({...item,字段:measurementFieldName(match[2]),值:value});
+  }
+  let residual=normalized.值
+    .replace(embeddedMeasurementPattern," ")
+    .replace(/^[\s,;|/+\-&]+|[\s,;|/+\-&]+$/g," ")
+    .replace(/\s+/g," ")
+    .trim();
+  if(residual) {
+    let field=normalized.字段;
+    if(field==="颜色" && (residual.split(/\s+/).length>1 || /[+&/]/.test(residual))) field="款式";
+    const leftover=canonicalFacet(field,residual);
+    if(leftover.字段 && leftover.值) expanded.push({...item,...leftover});
+  }
+  return expanded;
+};
 const normalizeVariantAttributes = attributes => {
-  const result=[], seen=new Set(), fieldCounts=new Map();
+  const result=[], seen=new Set();
   for(const item of attributes||[]) {
     if(!item?.字段 || !item?.值) continue;
-    const normalized=canonicalFacet(item.字段,item.值);
-    if(!normalized.字段 || !normalized.值) continue;
-    const dedupe=`${normalized.字段}\u0000${normalized.值}`;
-    if(seen.has(dedupe)) continue;
-    seen.add(dedupe);
-    const previous=result.find(row=>row.字段===normalized.字段);
-    if(previous) {
-      // 同一规范字段只保留一个值；调用方已按来源优先级排列属性，
-      // 因此保留首个值，不拼接，也不生成“颜色2/长度2”。
-      continue;
+    for(const normalized of expandVariantFacet(item)) {
+      if(!normalized.字段 || !normalized.值) continue;
+      const dedupe=`${normalized.字段}\u0000${normalized.值}`;
+      if(seen.has(dedupe)) continue;
+      seen.add(dedupe);
+      const previous=result.find(row=>row.字段===normalized.字段);
+      if(previous) {
+        // 同一规范字段只保留一个值；调用方已按来源优先级排列属性，
+        // 因此保留首个值，不拼接，也不生成“颜色2/长度2”。
+        continue;
+      }
+      result.push({...item,...normalized});
     }
-    fieldCounts.set(normalized.字段,1);
-    result.push({...item,...normalized});
   }
   return result;
 };
