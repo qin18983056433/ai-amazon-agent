@@ -621,8 +621,11 @@ onMounted(async () => {
   // 普通打开：只展示当前用户自己的任务
   let mineJobs: Awaited<ReturnType<typeof listReviewJobs>> = []
   try { mineJobs = await listReviewJobs(200, true) } catch { mineJobs = [] }
-  // 只取最近一次跑完（completed / completed_partial）的任务，没有就留空
-  const candidate = mineJobs.find(item => ['completed', 'completed_partial'].includes(String(item.status)))
+  // 优先展示正在排队/运行的任务，避免刷新或切页后进度被历史任务顶掉；
+  // 没有运行中的任务时，才回退到最近一次跑完的任务。
+  const candidate =
+    mineJobs.find(item => ['queued', 'running'].includes(String(item.status)))
+    || mineJobs.find(item => ['completed', 'completed_partial'].includes(String(item.status)))
   if (!candidate) {
     job.value = null
     localStorage.removeItem(JOB_STORAGE_KEY)
