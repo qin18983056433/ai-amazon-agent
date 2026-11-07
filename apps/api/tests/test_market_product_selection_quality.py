@@ -239,7 +239,12 @@ class SelectionWorkerReplayTests(unittest.TestCase):
                                                 side_effect=verify_side_effect, return_value={}))
             executor = stack.enter_context(patch(base + '_executor'))
             stack.enter_context(patch(base + 'logger'))
+            # Segment extraction is tested separately; this replay verifies the
+            # quality/COS gates without allowing a second real download request.
+            segment_mapping = stack.enter_context(patch('app.services.market_research_segments.attach_segment_mapping'))
             run_job(job.id)
+            if job.status == 'completed':
+                segment_mapping.assert_called_once_with(job, value)
         call.assert_called_once()
         executor.submit.assert_not_called()
         db.close.assert_called_once()

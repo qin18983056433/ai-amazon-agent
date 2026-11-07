@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -128,8 +129,75 @@ def ensure_artifact(job: MarketResearchJob, format_name: str) -> Path:
         return path
 
     if _job_manifest_items(job, format_name):
+        downloaded = _download_from_cos(job, format_name)
+        if downloaded is not None:
+            return downloaded
         raise ArtifactUnavailableError(
-            'Hermes 已生成报告，但 FastAPI 无法读取远端产物。请配置 MARKET_RESEARCH_ARTIFACT_MIRROR_DIR，'
-            '将 /home/leping/.hermes/artifacts 映射为后端可读的共享目录。系统不会用 JSON 或占位内容生成兜底报告。'
+            'Hermes 已生成报告，但 FastAPI 读不到产物，COS 自动下载也失败。'
+            '请检查 COS 服务是否可达，或配置 MARKET_RESEARCH_ARTIFACT_MIRROR_DIR 映射 /home/leping/.hermes/artifacts。'
         )
     raise ArtifactUnavailableError('Hermes 本次结果没有返回 artifact_manifest，请修复对应 Skill 后重新运行调研任务。')
+
+
+def _cos_cache_root() -> Path:
+    settings = get_settings()
+    configured = str(getattr(settings, 'market_research_artifact_mirror_dir', '') or '').strip()
+    root = Path(configured).expanduser() if configured else Path(tempfile.gettempdir()) / 'market-research-artifacts'
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _download_from_cos(job: MarketResearchJob, format_name: str) -> Path | None:
+    """按 manifest 的 object_key 生成签名链接，下载到缓存目录并校验 size/sha256。"""
+    try:
+        import requests
+
+        from app.integrations.market_research_cos import create_cos_download_url
+    except Exception:  # noqa: BLE001
+        return None
+    settings = get_settings()
+    timeout = max(30, int(getattr(settings, 'market_research_cos_request_timeout_seconds', 180)))
+    # Reuse the independently checked task-owned COS manifest, never sign an
+    # arbitrary object key supplied in a legacy/display-only manifest.
+    try:
+        item = cos_artifact(job, format_name)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if item is None:
+        return None
+    expected_size = int(item['size_bytes'])
+    if expected_size > 256 * 1024 * 1024:
+        return None
+    cache_root = _cos_cache_root().resolve()
+    cache_dir = (cache_root / str(job.id)).resolve()
+    if cache_dir == cache_root or cache_root not in cache_dir.parents:
+        return None
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        suffix = {'xlsx': '.xlsx', 'md': '.md', 'report_zip': '.zip'}.get(format_name, '.xlsx')
+        target = cache_dir / f'{format_name}{suffix}'
+        digest = hashlib.sha256()
+        size = 0
+        with requests.get(create_cos_download_url(item), timeout=timeout,
+                          stream=True, allow_redirects=False) as response:
+            response.raise_for_status()
+            if response.status_code != 200:
+                return None
+            with tempfile.NamedTemporaryFile(dir=cache_dir, suffix='.part', delete=False) as output:
+                temporary = Path(output.name)
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    size += len(chunk)
+                    if size > expected_size:
+                        return None
+                    digest.update(chunk)
+                    output.write(chunk)
+        if size != expected_size or digest.hexdigest() != str(item['sha256']).lower():
+            return None
+        temporary.replace(target)
+        return target
+    except Exception:  # Network/storage failures are unavailable, not a local fallback to unverified bytes.
+        return None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)

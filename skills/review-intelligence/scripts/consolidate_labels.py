@@ -1079,6 +1079,8 @@ def consolidate_type(
         # 只有场景类（时刻/地点/行为）需要小批拆分；人群/痛点/未满足本身标签少，
         # 再拆会出大量单成员父组（实测 unmet_need 因此校验不过）。
         _target_batch = 60 if (item_type == "scenario" and len(rows) < 240) else TAXONOMY_BATCH_SIZE
+        # Explicit safety-mode limits remain hard caps, including for categories
+        # that normally benefit from a larger global taxonomy batch.
         batch_size = max(5, min(TAXONOMY_BATCH_SIZE, taxonomy_chunk, _target_batch))
         batches = [rows[start:start + batch_size] for start in range(0, len(rows), batch_size)]
         collected: list[dict[str, str]] = []

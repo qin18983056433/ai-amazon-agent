@@ -4064,8 +4064,14 @@ def _model_variant_field_judgement(
             continue
         family_fields = parsed.get("字段") if isinstance(parsed, dict) else None
         if not isinstance(family_fields, list) or not family_fields:
-            _append_audit_event(job_id, "variant_fields_model_empty", {"parent": parent})
-            continue
+            family_fields = _raw_variant_family_fields(payload)
+            if family_fields:
+                _append_audit_event(job_id, "variant_fields_model_fallback_raw", {
+                    "parent": parent, "fields": [str(item.get("名称") or "") for item in family_fields],
+                })
+            else:
+                _append_audit_event(job_id, "variant_fields_model_empty", {"parent": parent})
+                continue
         per_parent[parent.upper()] = {"输入哈希": digest, "字段": family_fields}
         fields.extend(family_fields)
     if not per_parent:
@@ -4076,7 +4082,7 @@ def _model_variant_field_judgement(
     return cache_path
 
 
-_VARIANT_DISPLAY_PROMPT_VERSION = "display-v1"
+_VARIANT_DISPLAY_PROMPT_VERSION = "display-v3"
 
 
 def _normalized_value_grounded(value: Any, source_text: str) -> bool:
@@ -4092,6 +4098,232 @@ def _normalized_value_grounded(value: Any, source_text: str) -> bool:
     if not tokens:
         return True
     return all(token in source_text for token in tokens)
+
+
+def _flatten_variant_relation(
+    payload: Any,
+    parent: str,
+    title_by_asin: dict[str, str],
+    review_model_samples: dict[str, list[str]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """把西柚的嵌套变体关系整理成 ASIN × 属性明细。
+
+    模型不应该自己从 variationDimensions / variationDistribution 的嵌套结构里
+    猜每个子体的值。先由确定性代码展平，模型只负责把原始值拆成单条业务属性。
+    """
+    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return [], []
+
+    def asin_of(value: Any) -> str:
+        if isinstance(value, dict):
+            return str(value.get("asin") or value.get("ASIN") or value.get("childAsin") or "").strip().upper()
+        return str(value or "").strip().upper()
+
+    parent_asin = str(data.get("parentAsin") or data.get("parent_asin") or parent).strip().upper()
+    raw_children = data.get("childAsins") or data.get("child_asins") or data.get("children") or data.get("variations") or []
+    if isinstance(raw_children, dict):
+        raw_children = list(raw_children.values())
+    child_asins = [asin for asin in (asin_of(item) for item in raw_children) if asin]
+
+    raw_dimensions = data.get("variationDimensions") or data.get("variation_dimensions") or []
+    if isinstance(raw_dimensions, dict):
+        raw_dimensions = [{"dimension": key, "options": value} for key, value in raw_dimensions.items()]
+    dimensions: list[dict[str, Any]] = []
+    for item in raw_dimensions if isinstance(raw_dimensions, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("dimension") or item.get("name") or item.get("field") or "").strip()
+        options = item.get("options") or item.get("values") or []
+        if not name:
+            continue
+        dimensions.append({
+            "维度": name,
+            "可选值": [str(value).strip() for value in options if str(value).strip()],
+        })
+
+    raw_distribution = data.get("variationDistribution") or data.get("variation_distribution") or []
+    if isinstance(raw_distribution, dict):
+        raw_distribution = [{"asin": key, "attributes": value} for key, value in raw_distribution.items()]
+    by_asin: dict[str, list[dict[str, str]]] = {}
+    for item in raw_distribution if isinstance(raw_distribution, list) else []:
+        if not isinstance(item, dict):
+            continue
+        asin = asin_of(item)
+        if not asin:
+            continue
+        raw_attributes = item.get("attributes") or item.get("variants") or item.get("values") or []
+        if isinstance(raw_attributes, dict):
+            raw_attributes = [{"dimension": key, "value": value} for key, value in raw_attributes.items()]
+        attributes: list[dict[str, str]] = []
+        for attribute in raw_attributes if isinstance(raw_attributes, list) else []:
+            if not isinstance(attribute, dict):
+                continue
+            name = str(
+                attribute.get("dimension")
+                or attribute.get("name")
+                or attribute.get("field")
+                or attribute.get("attribute")
+                or attribute.get("key")
+                or ""
+            ).strip()
+            value = str(
+                attribute.get("value")
+                or attribute.get("option")
+                or attribute.get("text")
+                or attribute.get("val")
+                or ""
+            ).strip()
+            if name and value:
+                attributes.append({"维度": name, "原始值": value})
+        by_asin[asin] = attributes
+
+    ordered = list(dict.fromkeys([parent_asin, *child_asins, *by_asin.keys()]))
+    rows = [{
+        "父体ASIN": parent_asin,
+        "子ASIN": asin,
+        "商品标题": title_by_asin.get(asin, ""),
+        "变体属性": by_asin.get(asin, []),
+        "评论型号样例": review_model_samples.get(asin, [])[:6],
+    } for asin in ordered if asin]
+    return rows, dimensions
+
+
+def _normalize_display_field_rows(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """用共享的变体解析器把模型输出再拆一次，并统一可识别的跨父体字段别名。"""
+    skill_root = Path(str(getattr(get_settings(), "review_intelligence_skill_root", "") or ""))
+    source = skill_root / "src"
+    if source.is_dir() and str(source) not in sys.path:
+        sys.path.insert(0, str(source))
+    try:
+        from review_intelligence.variant_routing import normalize_filter_attributes
+    except ImportError:
+        return fields
+
+    normalized_items: list[tuple[str, str, str]] = []
+    for field in fields:
+        if not isinstance(field, dict):
+            continue
+        name = str(field.get("名称") or "").strip()
+        values = field.get("取值") if isinstance(field.get("取值"), dict) else {}
+        if not name:
+            continue
+        for asin, value in values.items():
+            raw_value = str(value or "").strip()
+            if not raw_value:
+                continue
+            normalized = normalize_filter_attributes([{
+                "字段": name, "值": raw_value, "来源": "模型规范化", "置信度": "高",
+            }])
+            for item in normalized or [{"字段": name, "值": raw_value}]:
+                normalized_name = str(item.get("字段") or name).strip()
+                normalized_value = str(item.get("值") or raw_value).strip()
+                if normalized_name and normalized_value:
+                    normalized_items.append((normalized_name, str(asin).upper(), normalized_value))
+
+    names = {name for name, _, _ in normalized_items}
+    # 同一父体里只有“长度”没有“尺寸”时，统一归到尺寸；同时存在时保留两者。
+    if "长度" in names and "尺寸" not in names:
+        normalized_items = [
+            ("尺寸" if name == "长度" else name, asin, value)
+            for name, asin, value in normalized_items
+        ]
+
+    count_fields = {"包装数量", "件数", "数量"}
+    merged: dict[str, dict[str, str]] = {}
+    for name, asin, value in normalized_items:
+        if name in count_fields and not re.search(r"\d", value):
+            continue
+        merged.setdefault(name, {}).setdefault(asin, value)
+    return [{"名称": name, "取值": values} for name, values in merged.items() if values]
+
+
+def _merge_display_field_rows(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """跨父体按统一字段名合并，避免同一任务出现多组重复列。"""
+    merged: dict[str, dict[str, str]] = {}
+    for field in fields:
+        if not isinstance(field, dict):
+            continue
+        name = str(field.get("名称") or "").strip()
+        values = field.get("取值") if isinstance(field.get("取值"), dict) else {}
+        if not name:
+            continue
+        for asin, value in values.items():
+            asin_key, value_text = str(asin).upper(), str(value or "").strip()
+            if asin_key and value_text:
+                merged.setdefault(name, {}).setdefault(asin_key, value_text)
+    return [{"名称": name, "取值": values} for name, values in merged.items() if values]
+
+
+def _raw_variant_family_fields(payload: Any) -> list[dict[str, Any]]:
+    """模型字段判定为空时，直接把西柚 variationDistribution 转成字段结构。"""
+    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict):
+        return []
+    fields: dict[str, dict[str, str]] = {}
+    for item in data.get("variationDistribution") or data.get("variation_distribution") or []:
+        if not isinstance(item, dict):
+            continue
+        asin = str(item.get("asin") or item.get("ASIN") or "").strip().upper()
+        if not asin:
+            continue
+        for attribute in item.get("attributes") or item.get("variants") or []:
+            if not isinstance(attribute, dict):
+                continue
+            name = str(
+                attribute.get("dimension")
+                or attribute.get("name")
+                or attribute.get("field")
+                or attribute.get("attribute")
+                or ""
+            ).strip()
+            value = str(
+                attribute.get("value")
+                or attribute.get("option")
+                or attribute.get("text")
+                or attribute.get("val")
+                or ""
+            ).strip()
+            if name and value:
+                fields.setdefault(name, {})[asin] = value
+    return [
+        {"名称": name, "可区分": len(set(values.values())) > 1, "取值": values}
+        for name, values in fields.items()
+        if values
+    ]
+
+
+def _title_variant_display_fields(titles: dict[str, str]) -> list[dict[str, Any]]:
+    """把标题里的尺寸/件数等作为展示兜底，不覆盖 distribution 原值。"""
+    try:
+        from review_intelligence.variant_routing import dynamic_filter_attributes
+    except ImportError:
+        skill_root = Path(str(getattr(get_settings(), "review_intelligence_skill_root", "") or ""))
+        source = skill_root / "src"
+        if source.is_dir() and str(source) not in sys.path:
+            sys.path.insert(0, str(source))
+        try:
+            from review_intelligence.variant_routing import dynamic_filter_attributes
+        except ImportError:
+            return []
+    fields: dict[str, dict[str, str]] = {}
+    for asin, title in titles.items():
+        for attr in dynamic_filter_attributes(title, source="商品标题补充"):
+            name = str(attr.get("字段") or "").strip()
+            value = str(attr.get("值") or "").strip()
+            if name and value:
+                fields.setdefault(name, {})[str(asin).upper()] = value
+    return [{"名称": name, "取值": values} for name, values in fields.items() if values]
+
+
+def _raw_variant_display_fields(
+    payload: Any,
+    titles: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """模型展示字段为空时，用原始分布 + 标题做确定性兜底。"""
+    raw = _normalize_display_field_rows(_raw_variant_family_fields(payload))
+    supplement = _title_variant_display_fields(titles or {})
+    return _merge_display_field_rows([*raw, *supplement])
 
 
 def _model_variant_display_fields(
@@ -4176,7 +4408,17 @@ def _model_variant_display_fields(
         family_asins.add(parent.upper())
         title_context = {asin: title_by_asin[asin] for asin in sorted(title_by_asin) if asin in family_asins}
         model_samples = {asin: values for asin, values in review_model_samples.items() if asin in family_asins}
-        model_input = {"变体关系原文": payload, "商品标题原文": title_context, "评论型号原文": model_samples}
+        variant_rows, dimension_definitions = _flatten_variant_relation(
+            payload, parent, title_by_asin, review_model_samples,
+        )
+        model_input = {
+            "父体ASIN": parent.upper(),
+            "属性定义": dimension_definitions,
+            "子体属性明细": variant_rows,
+            "变体关系原文": payload,
+            "商品标题原文": title_context,
+            "评论型号原文": model_samples,
+        }
         digest = hashlib.sha256(
             (_VARIANT_DISPLAY_PROMPT_VERSION + json.dumps(model_input, ensure_ascii=False, sort_keys=True)).encode("utf-8")
         ).hexdigest()
@@ -4186,11 +4428,12 @@ def _model_variant_display_fields(
             display_fields.extend(cached.get("字段") or [])
             continue
         prompt = (
-            "下面是亚马逊一个父体商品及其子体的三份原始资料：【供应商变体关系原文】【商品标题原文】【卖家精灵评论型号原文】。\n"
-            "请输出每个子体的规范化属性，供人阅读。规则：\n"
-            "1. 一个属性只放一条信息；原始写法里混了多条信息的，必须拆成多个属性分别输出。\n"
+            "下面是同一父体下已经整理好的【子体属性明细】（每个子ASIN一行，含原始维度、原始值和评论型号样例），以及用于核对的原始资料。\n"
+            "请以【子体属性明细】为主，输出每个子体的规范化属性，供人阅读。规则：\n"
+            "1. 一个属性只放一条信息；原始写法里混了多条信息的，必须拆成多个属性分别输出。例如颜色值里同时有颜色、件数、尺寸时，必须拆开。\n"
             "2. 同一属性在所有子体上用同一种写法；属性名称与写法由你根据本次数据决定，不要臆造数据里没有的属性。\n"
             "3. 每个取值都必须能在上述原始资料里找到依据；找不到依据就保留原文写法，不要猜测、不要补全。\n"
+            "4. 不要把多个原始属性合并成一个字段，也不要把整串原始值直接抄到颜色、款式等字段。\n"
             "只输出 JSON，不要任何解释。格式：\n"
             '{"字段": [{"名称": "属性名", "取值": {"子ASIN": "规范化取值"}}]}\n\n'
             + json.dumps(model_input, ensure_ascii=False)
@@ -4240,12 +4483,23 @@ def _model_variant_display_fields(
         if not kept_fields:
             _append_audit_event(job_id, "variant_display_model_ungrounded", {"parent": parent, "dropped": dropped[:8]})
             continue
+        kept_fields = _normalize_display_field_rows(kept_fields)
+        if not kept_fields:
+            kept_fields = _raw_variant_display_fields(payload, title_context)
+            if kept_fields:
+                _append_audit_event(job_id, "variant_display_model_fallback_raw", {
+                    "parent": parent, "fields": [str(item.get("名称") or "") for item in kept_fields],
+                })
+            else:
+                _append_audit_event(job_id, "variant_display_model_empty_after_normalization", {"parent": parent})
+                continue
         if dropped:
             _append_audit_event(job_id, "variant_display_model_partial_dropped", {"parent": parent, "dropped": dropped[:8]})
         per_parent[parent.upper()] = {"输入哈希": digest, "字段": kept_fields, "prompt版本": _VARIANT_DISPLAY_PROMPT_VERSION}
         display_fields.extend(kept_fields)
     if not per_parent:
         return None
+    display_fields = _merge_display_field_rows(display_fields)
     merged: dict[str, Any] = {"父体": per_parent, "字段": display_fields, "模型": model_id, "用途": "报表展示专用，不参与归属匹配"}
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -6013,6 +6267,7 @@ def _route_variant_review_inputs(
     saved_files: list[str],
     *,
     include_parent_shared: bool = False,
+    build_display_fields: bool = True,
 ) -> list[str]:
     """Turn parent review files into mutually exclusive child-ASIN inputs."""
     directory = _job_dir(job_id)
@@ -6048,9 +6303,9 @@ def _route_variant_review_inputs(
     if model_fields_path is not None:
         command += ["--model-fields", str(model_fields_path)]
     _run(command)
-    if not include_parent_shared:
-        # 人工 ASIN 才额外生成"给人看"的规范属性（只写 enrichment 文件，不参与归属匹配）。
-        # 细分市场的属性以市场调研 JSON 为准，这里不生成、也不覆盖。
+    if build_display_fields:
+        # 父体共享只影响评论归属口径，不应关闭展示属性规范化。
+        # 细分市场的属性以市场调研 JSON 为准，才跳过这一步。
         try:
             _model_variant_display_fields(job_id, directory, list(parent_inputs))
         except Exception as exc:  # noqa: BLE001 - 展示层失败不影响归属与后续分析
@@ -7209,6 +7464,7 @@ def _run_job(job_id: str, options: ReviewJobOptions, saved_files: list[str]) -> 
                     # 父体文件里只保留"无法唯一归属到子体"的评论；把它纳入分析不会与
                     # 子体重复，反而能保住父体自己的评论（实测漏掉 637 条）。
                     include_parent_shared=True,
+                    build_display_fields=not market_mode,
                 )
             direct_groups = {
                 parent: asin_groups[parent] for parent in parent_asins
