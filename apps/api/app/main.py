@@ -54,11 +54,14 @@ async def lifespan(_: FastAPI):
                 print(f"COS maintenance failed: {exc}")
             await asyncio.sleep(max(3600, int(settings.review_cos_cleanup_interval_seconds)))
     maintenance_task = asyncio.create_task(_review_cos_maintenance())
+    from app.services.model_versions import scheduler_loop
+    model_version_task = asyncio.create_task(scheduler_loop())
     try:
         yield
     finally:
         maintenance_task.cancel()
-        await asyncio.gather(maintenance_task, return_exceptions=True)
+        model_version_task.cancel()
+        await asyncio.gather(maintenance_task, model_version_task, return_exceptions=True)
         stop_polling()
 
 

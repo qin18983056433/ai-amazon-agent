@@ -32,6 +32,16 @@ const route = useRoute()
 const skills = ref<SkillSummaryItem[]>([])
 const detail = ref<SkillDetail | null>(null)
 const selectedFile = ref<SkillFileContent | null>(null)
+const ruleLocale = ref<'original' | 'zh-CN'>('zh-CN')
+const isMainRule = computed(() => selectedFile.value?.path === 'SKILL.md')
+const chineseAvailable = computed(() => {
+  const file = selectedFile.value
+  return file?.translation?.status === 'available'
+    && file.translation.source_sha256 === file.sha256 && !!file.translation.content
+})
+const displayedContent = computed(() => isMainRule.value && ruleLocale.value === 'zh-CN' && chineseAvailable.value
+  ? selectedFile.value?.translation?.content : selectedFile.value?.content)
+let fileRequest = 0
 const loading = ref(true)
 const fileLoading = ref(false)
 const error = ref('')
@@ -72,10 +82,15 @@ function formatTime(value: string): string {
 
 async function loadFile(path: string) {
   if (!detail.value) return
+  const request = ++fileRequest
+  const name = detail.value.name
   fileLoading.value = true
   error.value = ''
   try {
-    selectedFile.value = await fetchAdminSkillFile(detail.value.name, path)
+    const file = await fetchAdminSkillFile(name, path)
+    if (request !== fileRequest || detail.value?.name !== name) return
+    selectedFile.value = file
+    ruleLocale.value = 'zh-CN'
     selectedDraft.value = null
     selectedDiff.value = null
     validation.value = null
@@ -83,14 +98,16 @@ async function loadFile(path: string) {
     editorContent.value = selectedFile.value.content
     changeNote.value = ''
   } catch (err) {
+    if (request !== fileRequest) return
     error.value = err instanceof Error ? err.message : 'Skill 文件读取失败'
   } finally {
-    fileLoading.value = false
+    if (request === fileRequest) fileLoading.value = false
   }
 }
 
 function beginEdit() {
   if (!selectedFile.value?.editable) return
+  ruleLocale.value = 'original'
   editorContent.value = selectedFile.value.content
   changeNote.value = ''
   actionError.value = ''
@@ -244,6 +261,7 @@ async function runValidation() {
 }
 
 async function load() {
+  ++fileRequest
   loading.value = true
   error.value = ''
   detail.value = null
@@ -376,7 +394,11 @@ onMounted(() => { void load() })
               <div><span>{{ selectedFile.category }}</span><h2>{{ selectedFile.path }}</h2></div>
               <div class="file-heading-actions">
                 <code>{{ shortHash(selectedFile.sha256) }}…</code>
-                <button v-if="selectedFile.editable && !editorOpen" type="button" @click="beginEdit">编辑 Markdown</button>
+                <div v-if="isMainRule" class="rule-language-switch" role="group" aria-label="主规则语言">
+                  <button type="button" :aria-pressed="ruleLocale === 'zh-CN' && chineseAvailable" :disabled="editorOpen || fileLoading || !chineseAvailable" @click="ruleLocale = 'zh-CN'">中文</button>
+                  <button type="button" :aria-pressed="ruleLocale === 'original' || !chineseAvailable" :disabled="editorOpen || fileLoading" @click="ruleLocale = 'original'">原文</button>
+                </div>
+                <button v-if="selectedFile.editable && !editorOpen" type="button" :disabled="fileLoading" @click="beginEdit">{{ isMainRule ? '编辑原文' : '编辑 Markdown' }}</button>
               </div>
             </div>
             <p v-if="fileLoading" class="file-state">正在读取文件…</p>
@@ -389,7 +411,14 @@ onMounted(() => { void load() })
                 <button type="button" class="primary" :disabled="saving" @click="saveDraft">{{ saving ? '保存并校验中…' : '保存草稿并离线校验' }}</button>
               </div>
             </div>
-            <pre v-else-if="selectedFile"><code>{{ selectedFile.content }}</code></pre>
+            <template v-else-if="selectedFile">
+              <p v-if="isMainRule" class="translation-note" role="status">
+                <template v-if="!chineseAvailable">{{ selectedFile.translation?.status === 'stale' ? '原文已更新，中文版本待同步；当前显示原文。' : '当前版本暂无中文译文，显示原文。' }}</template>
+                <template v-else-if="ruleLocale === 'zh-CN'">中文阅读版 · 与当前原文对应，仅供阅读；运行、编辑和发布均以原文为准。</template>
+                <template v-else>原文 · Skill 实际执行规则。中文切换不修改任何文件。</template>
+              </p>
+              <pre :lang="isMainRule && ruleLocale === 'zh-CN' && chineseAvailable ? 'zh-CN' : undefined"><code>{{ displayedContent }}</code></pre>
+            </template>
             <p v-else class="file-state">请选择可查看的文本文件。</p>
           </article>
         </section>
@@ -508,7 +537,11 @@ onMounted(() => { void load() })
 .file-heading span { color:#67e8f9; font-size:12px; font-weight:900; }
 .file-heading h2 { margin:5px 0 0; font-size:20px; overflow-wrap:anywhere; }
 .file-heading code { color:#94a3b8; }
-.file-heading-actions { display:flex; align-items:center; gap:12px; }
+.file-heading-actions { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:12px; }
+.rule-language-switch { display:inline-flex; gap:3px; padding:3px; border:1px solid rgba(148,163,184,.25); border-radius:12px; }
+.rule-language-switch button[aria-pressed="true"] { background:#155e75; color:#fff; border-color:#22d3ee; }
+.file-heading-actions button:disabled { opacity:.45; cursor:not-allowed; }
+.translation-note { padding:10px 14px; border-radius:10px; background:rgba(8,145,178,.1); color:#a5dce7; font-size:13px; line-height:1.7; }
 .file-heading-actions button,.diff-heading button { border:1px solid rgba(103,232,249,.28); border-radius:10px; padding:8px 11px; color:#cffafe; background:rgba(8,145,178,.16); font-weight:800; cursor:pointer; }
 .file-content pre { max-height:670px; margin:0; overflow:auto; border-radius:14px; padding:18px; color:#dbeafe; background:#020617; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
 .file-state { color:#94a3b8; }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { fetchComputeOverview, type ComputeOverview } from '../api/adminCompute'
+import ModelVersionPanel from '../components/ModelVersionPanel.vue'
 
 const data = ref<ComputeOverview | null>(null)
 const loading = ref(false)
@@ -51,6 +52,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); controller?.abort(); d
       <button :disabled="loading" @click="refresh">{{ loading ? '正在采集…' : '刷新指标' }}</button>
     </header>
     <p class="muted">每 15 秒刷新，离开页面或切到后台后暂停。最近采集：{{ formatTime(data?.observed_at ?? null) }}</p>
+    <ModelVersionPanel />
     <p v-if="error" class="warning" role="alert">{{ error }}{{ data ? ' · 以下保留上次成功快照，并非当前实时状态。' : '' }}</p>
     <div v-if="!data && loading" class="panel">正在读取模型服务与任务状态…</div>
     <template v-if="data">

@@ -36,6 +36,12 @@ export interface SkillDetail extends SkillSummaryItem {
 }
 
 export interface SkillFileContent {
+  translation?: {
+    locale: 'zh-CN'
+    status: 'available' | 'stale' | 'unavailable'
+    source_sha256: string
+    content: string | null
+  } | null
   skill_name: string
   path: string
   category: string

@@ -1,16 +1,44 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_db
 from app.core.modules import user_has_module_access
-from app.integrations.hermes_agent import call_hermes_agent, suggest_whitelist_action
 from app.models.user import User
-from app.schemas.agent import AgentChatRequest, AgentChatResponse, AgentActionResult
+from app.schemas.agent import AgentChatTaskCreate, AgentChatTaskResponse, AgentActionResult
 from app.schemas.listing import ListingGenerateRequest
 from app.services.listing import generate_listing
+from app.services import agent_chat_tasks as tasks
 
-router = APIRouter(prefix='/agent', tags=['agent'])
+class AgentChatRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def compatible_handler(request):
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                errors = exc.errors()
+                if request.method == 'POST' and self.path.endswith('/agent/chat') and errors and all(
+                    tuple(error.get('loc', ())) == ('body', 'client_request_id') and error.get('type') == 'missing'
+                    for error in errors
+                ):
+                    # An already-open immutable old bundle cannot consume the
+                    # new task contract. Do not submit a task or invent an ID.
+                    return JSONResponse(status_code=409, content={
+                        'detail': '聊天页面版本已更新，请按 Ctrl+F5 刷新页面后重新发送。本次消息未提交、未执行，不会重复操作。',
+                        'code': 'CLIENT_UPDATE_REQUIRED', 'submitted': False,
+                    }, headers={'Cache-Control': 'no-store', 'X-Agent-Client-Update': 'required'})
+                raise
+
+        return compatible_handler
+
+
+router = APIRouter(prefix='/agent', tags=['agent'], route_class=AgentChatRoute)
 
 ACTION_MODULES = {
     'create_listing_draft': 'listing_draft',
@@ -94,34 +122,40 @@ def execute_whitelist_action(action: str, message: str) -> AgentActionResult:
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Unsupported action')
 
 
-@router.post('/chat', response_model=AgentChatResponse)
+@router.post('/chat', response_model=AgentChatTaskResponse, status_code=202)
 def chat_with_agent(
-    body: AgentChatRequest,
+    body: AgentChatTaskCreate,
+    background: BackgroundTasks,
     current_user: Annotated[User, Depends(get_current_user)],
-) -> AgentChatResponse:
-    try:
-        action_result = None
-        action_name = body.action.strip() if body.action else None
-        if action_name:
-            if action_name not in {'create_listing_draft', 'generate_daily_report', 'summarize_reviews', 'generate_image_prompt', 'optimize_ads'}:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Unsupported action')
-            ensure_action_access(current_user, action_name)
-            action_result = execute_whitelist_action(action_name, body.message)
-            reply = call_hermes_agent(
-                f"用户显式选择白名单动作 {action_name}。请结合动作结果生成简洁回复。原始消息：{body.message}"
-            )
-            return AgentChatResponse(reply=reply, action_result=action_result)
+    db: Session = Depends(get_db),
+) -> dict:
+    action = body.action.strip() if body.action else None
+    if action and action not in ACTION_MODULES:
+        raise HTTPException(400, 'Unsupported action')
+    if action:
+        ensure_action_access(current_user, action)
+    task = tasks.create(db, current_user.id, body, action)
+    payload = tasks.pack(task)
+    if task.status == 'queued':
+        background.add_task(tasks.prepare, task.id)
+    return payload
 
-        suggestion = suggest_whitelist_action(body.message)
-        if suggestion is not None:
-            ensure_action_access(current_user, suggestion['action'])
-            action_result = execute_whitelist_action(suggestion['action'], body.message)
-            reply = call_hermes_agent(
-                f"用户意图已触发白名单动作 {suggestion['action']}，原因：{suggestion['reason']}。请在回复中说明已完成的动作，并给出简短结果摘要。原始消息：{body.message}"
-            )
-            return AgentChatResponse(reply=reply, action_result=action_result)
 
-        reply = call_hermes_agent(body.message)
-        return AgentChatResponse(reply=reply)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+@router.get('/chat/tasks/{task_id}', response_model=AgentChatTaskResponse)
+def chat_task(task_id: str, response: Response, background: BackgroundTasks,
+    current_user: Annotated[User, Depends(get_current_user)], db: Session = Depends(get_db)) -> dict:
+    response.headers['Cache-Control'] = 'no-store'
+    payload = tasks.poll(db, current_user.id, task_id=task_id)
+    if payload['status'] == 'queued':
+        background.add_task(tasks.prepare, payload['id'])
+    return payload
+
+
+@router.get('/chat/requests/{client_request_id}', response_model=AgentChatTaskResponse)
+def chat_request(client_request_id: str, response: Response, background: BackgroundTasks,
+    current_user: Annotated[User, Depends(get_current_user)], db: Session = Depends(get_db)) -> dict:
+    response.headers['Cache-Control'] = 'no-store'
+    payload = tasks.poll(db, current_user.id, client_request_id=client_request_id)
+    if payload['status'] == 'queued':
+        background.add_task(tasks.prepare, payload['id'])
+    return payload

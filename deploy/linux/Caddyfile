@@ -26,6 +26,11 @@
 	@assets path /assets/*
 	header @assets Cache-Control "public, max-age=31536000, immutable"
 
+	# SPA entry pages must be reloaded across API contract upgrades. Hashed
+	# assets remain immutable; already-open old pages receive an update hint.
+	@appPages not path /api/* /assets/*
+	header @appPages Cache-Control "no-store"
+
 	handle {
 		root * /srv
 		try_files {path} /index.html

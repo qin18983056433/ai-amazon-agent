@@ -39,6 +39,13 @@ class SkillDetailResponse(SkillSummaryItem):
     files: list[SkillFileItem]
 
 
+class SkillTranslationResponse(BaseModel):
+    locale: str = 'zh-CN'
+    status: str
+    source_sha256: str
+    content: str | None = None
+
+
 class SkillFileContentResponse(BaseModel):
     skill_name: str
     path: str
@@ -48,6 +55,7 @@ class SkillFileContentResponse(BaseModel):
     sha256: str
     content: str
     editable: bool = False
+    translation: SkillTranslationResponse | None = None
 
 
 class SkillDraftSaveRequest(BaseModel):

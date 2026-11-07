@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { chatWithLepingAgent, getAgentActionOptions, type AgentActionOption } from '../api/agent'
+import { onMounted, onUnmounted, ref } from 'vue'
+import { chatWithLepingAgent, resumeLepingAgent, getAgentActionOptions, type AgentActionOption, type AgentChatTask } from '../api/agent'
 
 interface ChatMessage {
   role: 'user' | 'agent' | 'action'
@@ -9,6 +9,19 @@ interface ChatMessage {
 
 const input = ref('')
 const loading = ref(false)
+const pending = ref(false)
+const progress = ref('正在提交任务…')
+let controller: AbortController | undefined
+let disposed = false
+const renderedActions = new Set<string>()
+function showTask(task: AgentChatTask) {
+  const labels: Record<string,string> = {queued:'任务已登记，正在准备…',preparing:'正在执行已授权的业务动作…',submitting:'正在向 Hermes 提交任务…',running:'Hermes 正在处理，请稍候，无需重复发送。',waiting_for_approval:'Hermes 正在等待审批，请由管理员处理，不要重复发送。'}
+  progress.value = task.poll_warning || labels[task.status] || '正在读取结果…'
+  if (task.action_result && !renderedActions.has(task.id)) {
+    renderedActions.add(task.id)
+    messages.value.push({role:'action',content:`白名单动作「${task.action_result.action}」已执行：${task.action_result.detail}`})
+  }
+}
 const error = ref('')
 const activeAction = ref<string | null>(null)
 const actionPanelOpen = ref(true)
@@ -30,29 +43,42 @@ const quickPrompts = [
 
 async function sendMessage(text = input.value, action?: string | null) {
   const message = text.trim()
-  if (!message || loading.value) return
+  if (!message || loading.value || pending.value) return
 
   messages.value.push({ role: 'user', content: message })
   input.value = ''
   error.value = ''
   loading.value = true
+  controller = new AbortController()
 
   try {
-    const res = await chatWithLepingAgent(message, action ?? activeAction.value ?? undefined)
-    if (res.action_result) {
-      messages.value.push({
-        role: 'action',
-        content: `白名单动作「${res.action_result.action}」已执行：${res.action_result.detail}`,
-      })
-    }
+    const res = await chatWithLepingAgent(message, action ?? activeAction.value ?? undefined, {signal:controller.signal,onTask:showTask,onPending:value=>{pending.value=value}})
+    if (disposed) return
     messages.value.push({ role: 'agent', content: res.reply })
     activeAction.value = null
   } catch (e) {
-    error.value = e instanceof Error ? e.message : '乐萍智能体调用失败'
+    if (!disposed) error.value = e instanceof Error ? e.message : '乐萍智能体调用失败'
   } finally {
     loading.value = false
   }
 }
+
+async function resume() {
+  if (loading.value) return
+  loading.value = true; error.value = ''; progress.value = '正在检查上次消息状态…'
+  controller = new AbortController()
+  let restoredMessage = false
+  try {
+    const res = await resumeLepingAgent({signal:controller.signal,onPending:value=>{pending.value=value},onTask:task=>{
+      if (!restoredMessage && !messages.value.some(m=>m.role==='user')) { messages.value.push({role:'user',content:task.message}); restoredMessage=true }
+      showTask(task)
+    }})
+    if (res && !disposed) messages.value.push({role:'agent',content:res.reply})
+  } catch (reason) { if (!disposed) error.value = reason instanceof Error ? reason.message : '查询失败，请稍后继续查询' }
+  finally { loading.value = false }
+}
+onMounted(() => { void resume() })
+onUnmounted(() => { disposed = true; controller?.abort() })
 
 function selectAction(action: string) {
   activeAction.value = action
@@ -79,21 +105,22 @@ function clearAction() {
           </article>
           <article v-if="loading" class="message agent loading">
             <small>乐萍智能体</small>
-            <p>正在连接 Hermes-agent 并准备回复…</p>
+            <p>{{ progress }}</p>
           </article>
         </div>
 
         <div class="quick-grid">
-          <button v-for="item in quickPrompts" :key="item" type="button" @click="sendMessage(item)">
+          <button v-for="item in quickPrompts" :key="item" type="button" :disabled="loading || pending" @click="sendMessage(item)">
             {{ item }}
           </button>
         </div>
 
         <p v-if="error" class="err">{{ error }}</p>
+        <button v-if="pending && !loading" type="button" class="secondary-btn" @click="resume">继续查询上次消息（不会重新发送）</button>
 
         <form class="composer" @submit.prevent="sendMessage()">
           <textarea v-model="input" rows="3" placeholder="输入你想让乐萍智能体处理的内容…" />
-          <button type="submit" :disabled="loading || !input.trim()">
+          <button type="submit" :disabled="loading || pending || !input.trim()">
             {{ loading ? '发送中…' : '发送' }}
           </button>
         </form>
@@ -161,7 +188,7 @@ function clearAction() {
             >
               打开页面
             </RouterLink>
-            <button v-else type="button" class="primary-btn" @click="sendMessage(`请执行 ${item.label}`, item.action)">
+            <button v-else type="button" class="primary-btn" :disabled="loading || pending" @click="sendMessage(`请执行 ${item.label}`, item.action)">
               直接执行
             </button>
           </div>

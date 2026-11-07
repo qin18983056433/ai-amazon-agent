@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import ModelVersionBadge from './ModelVersionBadge.vue'
 
 const props = defineProps<{ user: { username: string; is_superuser: boolean } | null }>()
 const emit = defineEmits<{ logout: [] }>()
@@ -55,7 +56,7 @@ onUnmounted(() => { document.removeEventListener('pointerdown', closeOutside) })
       <div v-if="user?.is_superuser" class="dropdown">
         <button ref="adminButton" class="admin-trigger" :class="{ selected: adminActive || open === 'admin' }" type="button" :aria-expanded="open === 'admin'" aria-controls="header-admin-panel" @click="toggle('admin')">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7l-9-4Zm0 5v6m0 3h.01" /></svg>
-          管理中心<svg class="chevron" :class="{ rotated: open === 'admin' }" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5" /></svg>
+          管理中心<ModelVersionBadge /><svg class="chevron" :class="{ rotated: open === 'admin' }" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5" /></svg>
         </button>
         <nav v-if="open === 'admin'" id="header-admin-panel" class="dropdown-panel admin-panel" aria-label="管理功能">
           <div class="panel-label">管理员工作区</div>

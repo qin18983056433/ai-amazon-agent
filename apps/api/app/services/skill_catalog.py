@@ -11,6 +11,33 @@ from app.core.config import get_settings
 TEXT_EXTENSIONS = {'.md', '.yaml', '.yml', '.json', '.py', '.txt'}
 MAX_VIEW_BYTES = 512 * 1024
 EDITABLE_PATHS = {'SKILL.md'}
+TRANSLATION_ROOT = Path(__file__).resolve().parents[1] / 'resources' / 'skill_translations'
+
+
+def _main_rule_translation(skill_name: str, content: str, source_sha256: str) -> dict:
+    """Reading aid only. Never publish translations or serve one for different rules.
+
+    Bind the decoded source text, normalizing CRLF only, so a Git checkout's
+    line-ending conversion does not invalidate an otherwise identical rule.
+    The original byte hash is still returned for editing/version concurrency.
+    """
+    result = {'locale': 'zh-CN', 'status': 'unavailable', 'content': None,
+              'source_sha256': source_sha256}
+    try:
+        manifest = json.loads((TRANSLATION_ROOT / 'manifest.json').read_text(encoding='utf-8'))
+        expected = manifest.get(skill_name) if isinstance(manifest, dict) else None
+        if not expected:
+            return result
+        actual = hashlib.sha256(content.replace('\r\n', '\n').encode('utf-8')).hexdigest()
+        if actual != expected:
+            return {**result, 'status': 'stale'}
+        translated = (TRANSLATION_ROOT / f'{skill_name}.zh-CN.md').read_text(encoding='utf-8')
+        if translated.strip() and len(translated.encode('utf-8')) <= MAX_VIEW_BYTES:
+            return {**result, 'status': 'available', 'content': translated}
+    except (OSError, ValueError, UnicodeError):
+        # An optional reading aid must not break access to the executable original.
+        pass
+    return result
 
 SKILL_CATALOG: dict[str, dict[str, Any]] = {
     'market-operations-research': {
@@ -289,14 +316,19 @@ def get_skill_file(skill_name: str, file_path: str, root: Path | None = None) ->
     size = effective.stat().st_size
     if effective.suffix.lower() not in TEXT_EXTENSIONS or size > MAX_VIEW_BYTES:
         raise ValueError('This Skill file is not available as text')
+    raw = effective.read_bytes()
+    content = raw.decode('utf-8').replace('\r\n', '\n')
+    sha256 = hashlib.sha256(raw).hexdigest()
     return {
         'skill_name': skill_name,
         'path': pure_path.as_posix(),
         'category': _category(pure_path.as_posix()),
         'language': _language(candidate),
         'size_bytes': size,
-        'sha256': _file_sha256(effective),
-        'content': effective.read_text(encoding='utf-8'),
+        'sha256': sha256,
+        'content': content,
+        'translation': _main_rule_translation(skill_name, content, sha256)
+            if pure_path.as_posix() == 'SKILL.md' else None,
         'editable': pure_path.as_posix() in EDITABLE_PATHS or (
             pure_path.as_posix().startswith('references/') and candidate.suffix.lower() == '.md'
         ),

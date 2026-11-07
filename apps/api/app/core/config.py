@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     compute_metrics_token_file: str = ""
     compute_monitor_timeout_seconds: float = 3.0
     compute_monitor_cache_seconds: float = 10.0
+    # Public official metadata only. Never download weights or change routing.
+    model_version_checks_enabled: bool = True
+    model_version_http_timeout_seconds: float = 8.0
 
     database_url: str = "postgresql://agent:agent_dev_change_me@127.0.0.1:5432/amazon_agent"
     secret_key: str = "dev-only-change-in-production"

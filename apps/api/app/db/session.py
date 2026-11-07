@@ -13,6 +13,7 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
 def init_db() -> None:
+    from app.models import model_version  # noqa: F401
     from app.models import email_verification  # noqa: F401
     from app.models import image_history  # noqa: F401
     from app.models import image_template  # noqa: F401
