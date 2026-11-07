@@ -168,7 +168,8 @@ class Settings(BaseSettings):
     ephone_api_key: str = ""
     ephone_base_url: str = "https://api.ephone.ai/v1/chat/completions"
     ephone_model_id: str = "gpt-6.1-sol"
-    ephone_extraction_reasoning_effort: str = "none"
+    # Preserve the production extraction setting when rebuilding from Git.
+    ephone_extraction_reasoning_effort: str = "low"
     ephone_reasoning_effort: str = "medium"
     deepseek_pro_reasoning_effort: str = ""
 
