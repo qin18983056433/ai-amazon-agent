@@ -1,789 +1,312 @@
-# ai-amazon-agent
+# 乐萍电商 AI 工作台
 
-`ai-amazon-agent` 是一个面向公司内部亚马逊业务场景的 AI 工作台项目，采用 **前后端分离** 架构，核心目标是把业务数据、AI Agent、Listing 生成、图片生成、视频生成、历史记录与后台管理整合到一个统一平台中。
+将市场调研、评论与需求分析、商品文案、图片与视频制作、智能体协作和报告查看集中到一个工作台，帮助业务同事减少重复整理工作。
 
-这份 README 的目标不是给终端用户看，而是给 **Codex / 其他智能体 / 新接手开发者** 快速建立完整项目心智模型：
+本说明面向**普通使用者、管理员、部署人员和开发者**。第一次使用先看“如何开始”和“业务模块”；安装维护时再看后半部分。AI 输出是辅助材料，不代替人工核实、业务审批和平台合规审查。
 
-- 这个项目到底做什么
-- 代码目录如何划分
-- 前后端分别承担什么职责
-- 依赖哪些外部服务
-- 哪些链路最关键、最容易出问题
-- 本地如何启动与调试
-- 接手时优先看哪些文件
+> 本仓库包含应用代码、集成适配和部分工作流资源，不包含可直接使用的公司账号、密钥、业务数据库或全部模型文件。功能以实际部署版本、账号权限和外部服务状态为准。页面存在不等于全部依赖已经配置完成。
 
----
+## 目录
 
-## 1. 项目定位
+- [如何开始](#如何开始)
+- [业务模块与使用流程](#业务模块与使用流程)
+- [任务状态与人工审核](#任务状态与人工审核)
+- [管理员功能](#管理员功能)
+- [系统如何工作](#系统如何工作)
+- [本地安装与启动](#本地安装与启动)
+- [配置与外部服务](#配置与外部服务)
+- [部署、维护与安全](#部署维护与安全)
+- [常见问题](#常见问题)
+- [目录与进一步阅读](#目录与进一步阅读)
 
-这个项目不是单一功能站点，而是一套内部 AI 业务平台。当前代码和文档反映出的主要能力包括：
+## 如何开始
 
-1. **账号登录与后台管理**
-2. **AI Listing / 亚马逊业务分析相关功能**
-3. **通用 Agent 能力接入**
-4. **文生图工作区**
-5. **视频生成工作区**
-6. **历史记录、模板管理、任务队列、图片持久化**
+### 普通使用者
 
-从仓库现状看，当前已经落地的重点更偏向两条主线：
+1. 向管理员获取工作台地址、账号和所需模块权限，不要共用管理员账号。
+2. 使用用户名和密码登录。已绑定邮箱时，也可用邮箱验证码登录；“注册”入口目前提供管理员创建账号的说明。
+3. 在“账号设置”检查邮箱。绑定或更换邮箱需要完成验证码验证；忘记密码可通过已绑定邮箱重置。
+4. 进入“工作台”，选择模块。灰色卡片可能表示功能筹备中或账号无权限。
+5. 准备资料、提交任务，按页面提示完成审核，最后下载并检查结果。“上传成功”不等于“任务完成”。
 
-- **AI 业务工作台主线**：登录、Listing、日报、广告优化、评论洞察、Agent 调用
-- **AIGC 媒体工作区主线**：文生图、视频生成、模板、图库、队列、历史、存储归档
+### 先选对工具
 
----
+| 你的需求 | 使用模块 | 主要结果 |
+| --- | --- | --- |
+| 了解现有市场、趋势与竞争变化 | 市场调研 → 运营调研 | 数据表和分析报告 |
+| 研究新品方向与细分市场机会 | 市场调研 → 选品调研 | 审核后的数据、细分市场报告 |
+| 整理评论中的需求、痛点与反馈 | 评论与需求 | 结构化分析、画像和报告，取决于任务配置 |
+| 起草商品详情页文案 | Listing 粗稿 | 标题、五点、描述、搜索词及视觉脚本 |
+| 生成图片、扩图、局部修改 | 视觉 → 图片生成 | 图片与生成记录 |
+| 制作短视频 | 视觉 → 视频生成 | 按所选工作流生成的视频 |
+| 查看已有日报、半月报 | 报告 | 预览及下载 |
+| 对话、询问进展、整理任务 | 乐萍智能体 | 回复、进度或业务入口 |
 
-## 2. 仓库结构总览
+“站外与产品改进、关键词库与推广计划、Listing 终稿、广告、后勤流程自动化”等卡片当前标为筹备中，财务分析仍是占位页。不要将这些入口理解为完整业务能力已经上线。
 
-```text
-ai-amazon-agent/
-├─ apps/
-│  ├─ api/                    # FastAPI 后端
-│  └─ web/                    # Vue 3 + Vite 前端
-├─ backups/                   # 备份目录（预留/运行期数据）
-├─ data/                      # 本地运行数据目录（预留）
-├─ docker-compose/            # 外部依赖或部署相关编排目录
-├─ docs/                      # 项目补充文档
-├─ knowledge-base/            # 知识库资料目录（预留）
-├─ models/                    # 模型目录（预留）
-├─ prompts/                   # Prompt 模板目录（预留）
-├─ workflows/                 # 工作流目录（预留）
-├─ DESIGN.md                  # 设计规范文档
-├─ README.md                  # 当前文档
-├─ run-all.ps1                # Windows 一键启动脚本
-└─ start-dev.bat              # Windows 开发启动脚本
-```
+## 业务模块与使用流程
 
-### 结构理解建议
+### 市场调研与竞对分析
 
-可以把整个仓库分成三层理解：
+先明确国家站点、产品范围、时间范围和想回答的问题。同名关键词可能包含不同用途的商品，搜索结果不能直接当作最终市场样本。
 
-1. **产品代码层**：`apps/api`、`apps/web`
-2. **AI/部署资源层**：`models`、`prompts`、`workflows`、`knowledge-base`
-3. **环境与运维层**：`docker-compose`、`data`、`backups`
-
-如果只是接手代码维护，优先聚焦：
-
-- `apps/api`
-- `apps/web`
-- 根目录 `README.md`
-- `docs/` 下的补充说明
-
----
-
-## 3. 前后端职责划分
-
-## 3.1 后端：`apps/api`
-
-技术栈：
-
-- `FastAPI`
-- `SQLAlchemy`
-- `Pydantic Settings`
-- `PostgreSQL`
-- 多个外部 AI / 业务服务集成
-
-后端主要负责：
-
-- 登录鉴权
-- 用户与后台管理
-- Listing / 日报 / 分析类接口
-- Agent 能力统一封装
-- 文生图任务调用与轮询
-- 视频生成任务调用
-- 模板、历史、图片队列管理
-- 图片上传 / COS 持久化 / NAS 归档
-- Teable / Hermes / ComfyUI / 外部 image agent 集成
-- 管理员可查看市场调研 Skill，并以“只读基线 → 不可变草稿 → Diff/离线校验 → 任务排空 → 原子发布/reload/健康检查 → 可回滚版本”的方式维护规则；发布审计可同步为独立 GitHub PR
-
-### 后端目录结构
+**运营调研**服务于现有业务的市场与竞争观察：
 
 ```text
-apps/api/
-├─ app/
-│  ├─ api/                    # 路由层
-│  ├─ core/                   # 配置与安全
-│  ├─ db/                     # 数据库初始化与会话
-│  ├─ integrations/           # 外部服务适配层
-│  ├─ models/                 # SQLAlchemy 模型
-│  ├─ schemas/                # Pydantic 请求/响应模型
-│  ├─ services/               # 业务逻辑层
-│  └─ main.py                 # FastAPI 应用入口
-├─ scripts/                   # 管理脚本，如创建管理员
-├─ sql/                       # 补充 SQL 脚本
-├─ requirements.txt           # Python 依赖
-├─ .env / .env.example        # 环境变量
-└─ run.py                     # 启动辅助入口（如有）
+说明产品、问题和站点
+  → 按需上传原始商品表、填写清洗关键词
+  → 系统采集和整理
+  → 按页面提示人工审核商品、审核数据
+  → 查看并下载分析结果
 ```
 
-### 后端启动入口
-
-后端入口是 `apps/api/app/main.py`，启动时会：
-
-- 创建 FastAPI 应用
-- 初始化数据库
-- 注册 CORS
-- 挂载 `/api/v1` 路由
-
-关键点：
-
-- 所有业务接口都挂在 `/api/v1`
-- 启动时会执行 `init_db()`，因此模型变更可能影响建表行为
-
-### 后端路由总表
-
-根据当前路由注册，主要接口模块包括：
-
-- `health`：健康检查
-- `auth`：登录与身份
-- `listing`
-- `listing_workflows`
-- `listing_analysis`
-- `image`
-- `image_history`
-- `image_workspace`
-- `image_queue`
-- `template_management`
-- `history_admin`
-- `admin_users`
-- `video`
-- `agent`
-
-这说明后端目前至少覆盖了以下业务域：
-
-1. **认证与后台**
-2. **Listing 相关业务**
-3. **图片工作区全链路**
-4. **视频生成功能**
-5. **通用 Agent 调用能力**
-
----
-
-## 3.2 前端：`apps/web`
-
-技术栈：
-
-- `Vue 3`
-- `Vue Router`
-- `Vite`
-- `TypeScript`
-- `xlsx`
-
-前端主要负责：
-
-- 登录与工作台界面
-- 业务页面路由
-- 调用后端 API
-- 图片/视频/Listing 等工作区交互
-- 历史记录和后台管理界面
-
-### 前端目录结构
+**选品调研**从原始市场关键词开始，提供两条入口：
 
 ```text
-apps/web/
-├─ src/
-│  ├─ api/                    # 前端请求封装
-│  ├─ router/                 # 路由定义
-│  ├─ views/                  # 页面级组件
-│  ├─ App.vue
-│  └─ main.ts
-├─ package.json
-└─ vite.config.ts
+选择站点、关键词类型，输入原始关键词
+  ├─ 精准词：采集 → 保留候选商品并嵌入图片
+  └─ 泛词：采集 → 提供清洗关键词 → 自动清洗并嵌入图片
+                    ↓
+  人工看图审核商品 → 上传审核表
+    → 生成数据汇总 → 人工核对数字、补充可靠数据 → 上传汇总表
+    → 确认细分规则 → 验证与分析 → 最终报告
 ```
 
-### 当前前端页面概览
+精准词只跳过自动清洗，**不跳过人工审核**。使用当前任务提供的嵌图文件，回传对应阶段的表格；不要混用其他任务的文件，也不要破坏表头、商品编号和工作表结构。
 
-`src/views` 中已存在的页面包括：
+数据缺失不等于销量为零；父体数据不等于每个子体的数据。重复统计、样本不可比或证据不足等问题可能阻断排名和推荐。程序检查通过、跨格式一致，不代表原始来源已全部验证。
 
-- `LoginView.vue`
-- `HomeView.vue`
-- `ListingView.vue`
-- `ListingHistoryView.vue`
-- `DailyReportView.vue`
-- `AdOptimizerView.vue`
-- `ReviewInsightsView.vue`
-- `AgentView.vue`
-- `WorkspaceView.vue`
-- `TextToImageView.vue`
-- `TextToImageGalleryView.vue`
-- `VideoGenerationView.vue`
-- `AdminHistoryView.vue`
-- `AdminUserHistoryView.vue`
-- `AdminUsersView.vue`
+### 评论与需求
 
-从这些视图名可以推断，前端信息架构已经覆盖：
+按页面支持的方式提供商品或评论资料，选择分析流程，等待采集、提取、聚合和报告输出。此模块依赖对应 Skill、数据工具和提取模型；启用向量知识库时还依赖 RAG 数据库与嵌入模型。
 
-- 登录
-- 首页/工作台
-- Listing 生成及历史
-- 日报功能
-- 广告优化
-- 评论洞察
-- Agent 对话/调用
-- 图片工作区与图库
-- 视频生成
-- 管理后台
+- 发起前确认商品、站点、输入范围及分析方式，避免把不同商品的评论混为一组。
+- 执行中查询原任务，等待和轮询不等于需要重新提交。
+- 阅读结论时区分原始评论证据、模型归纳和需要人工确认的推断。
+- 结果通知取决于邮件／企业微信服务及账号绑定，并非所有部署都启用。
 
----
+### Listing 粗稿
 
-## 4. 关键业务链路
+```text
+真实商品资料 → 前置需求分析 → Rufus／Alexa 洞察
+  → 关键词分析 → 市场分析 → Listing 草稿与视觉脚本
+```
 
-## 4.1 登录与后台管理链路
+按页面顺序完成前置步骤，再生成标题、五点、描述和 Search Terms。主副图提示词及 A+ 视频脚本是后续制作材料，**不是已经生成的图片或视频**。
 
-基础链路：
+业务负责人应核实品牌、材质、尺寸、套装数量和性能描述。AI 模拟的用户问题不能冒充真实提问；本模块不会自动把文案发布到亚马逊。
 
-1. 前端登录页提交账号密码
-2. 后端 `auth` 模块签发令牌或返回用户信息
-3. 前端保存登录态
-4. 管理后台页面调用 `admin_users` / `history_admin` 等接口
+### 视觉：图片、扩图与局部修改
 
-这条链路通常依赖最少，是判断“系统是否基本可用”的第一步。
+| 操作 | 准备材料 | 注意事项 |
+| --- | --- | --- |
+| 文字／参考图生成 | 提示词，可选参考图 | 可选 GPT Image 2 或 FLUX2，实际可用性取决于配置 |
+| 扩图 | 原图、四边扩展范围、提示词 | 使用 GPT Image 2，检查画布尺寸与边缘衔接 |
+| 局部修改 | 原图、涂抹选区、提示词 | 使用 GPT Image 2，红色选区表示要修改的区域 |
+| 任务队列 | 多条提示词及各自参数 | 保存后启动；暂停／取消通常不能立即中止已提交的当前请求 |
 
----
+等待上传完成再生成，先用少量任务验证效果。最终图片需人工检查结构、数量、比例、文字和细节；商品展示不能凭 AI 添加不存在的认证或功能。
 
-## 4.2 Listing / 业务分析链路
+通过图库整理记录、模板和文件夹。删除前备份重要成果，不应假定所有记录都有回收站。
 
-根据代码命名与页面结构，Listing 方向至少包含：
+### 视觉：视频生成
 
-- Listing 基础生成
-- Listing 工作流
-- Listing 分析
-- 历史记录
+普通视频页提供文生视频、图生视频和首尾帧等工作流入口，依赖已配置的视频服务／ComfyUI。另有 MiniMax-H3 入口，支持文字、首尾帧与多模态参考；参数、素材限制和保存方式以对应页面为准。
 
-可能的数据来源：
+先制作短片，核对产品结构和动作连续性，再增加复杂度。MiniMax-H3 页面提示结果仅保留在当前页面，重要视频应及时下载。
 
-- 用户输入
-- Teable
-- 外部 AI Agent
-- 模板或业务资料
+> 当前普通视频页“图片语音合成”虽然有音频上传界面，但提交逻辑尚未携带 `audio_url`；部署人员确认修复前，不将它视为完整可用流程。
 
-建议接手时重点读这些后端文件：
+### 报告与乐萍智能体
 
-- `app/api/v1/endpoints/listing.py`
-- `app/api/v1/endpoints/listing_workflows.py`
-- `app/api/v1/endpoints/listing_analysis.py`
-- `app/services/listing_service.py`
-- `app/services/listing_workflow_service.py`
-- `app/services/listing_analysis_service.py`
-- `app/integrations/hermes_agent.py`
-- `app/integrations/teable.py`
+- **报告中心**：查看本人关联的日报和半月报，预览并下载已有报告。市场报告、Listing、图片等仍需在各自任务中查看。
+- **乐萍智能体**：用“目标＋对象＋资料＋输出形式＋限制”描述需求。回复建议、通知草稿或跳转链接，不等于已经发送通知或执行业务变更。
+- 连接超时、结果未确认时，优先“继续查询上次消息”，避免重复提交与重复成本。
 
----
+## 任务状态与人工审核
 
-## 4.3 文生图工作区链路
+| 状态 | 含义 | 建议操作 |
+| --- | --- | --- |
+| 排队／运行中 | 已登记，等待或正在执行 | 保留任务编号，不重复创建 |
+| 等待审核 | 需要人工检查文件 | 下载、审核并按要求回传 |
+| 需要补充 | 缺资料或待确认选项 | 看当前阶段提示再补充 |
+| 部分完成 | 有结果，但存在缺口 | 保留限制，不当作完整成功 |
+| 完成 | 程序步骤结束 | 下载最终文件，人工验收 |
+| 失败 | 某一步未成功 | 看原因，优先原任务重试或联系管理员 |
 
-这是当前项目最关键、也最容易出现外部依赖问题的一条链路。
+交付前检查：对象与站点正确、期间和单位一致、数字有依据、缺失如实披露、商品结构未编造、拿到的是本次最终版本。建议保存任务编号、时间、审核文件及最终结果。
 
-简化理解如下：
+## 管理员功能
 
-1. 前端提交文生图任务
-2. 后端调用上游 `image agent`
-3. 后端轮询任务结果
-4. 获取上游返回的图片 URL
-5. 后端调用图片上传服务进行持久化
-6. 成功后写入图片历史 / 图库 / 队列状态
-7. 如启用归档，再同步到 NAS
+- **用户与用户组**：创建／停用账号、绑定人员信息、配置模块权限与图片额度。用户在多个组时权限按并集生效，管理员不受普通组限制。
+- **Skill 管理**：查看规则，编辑原文草稿，检查差异与离线校验，再经授权发布／回滚。中文是阅读版，运行、编辑和发布以原文为准；保存草稿不等于发布。
+- **模型与算力**：只读查看主机、GPU、显存、模型、队列和错误，不自动加载／卸载模型或重启服务。
+- **模型版本提醒**：查询官方发布信息，只检查和提醒，不下载、不自动升级；升级需人工评估兼容性、许可、成本及向量重建影响。
+- **历史、使用与反馈**：查看记录、使用情况和反馈。API 请求量包含轮询，不能直接当作任务量或成果量。
 
-### 这一链路为什么复杂
+## 系统如何工作
 
-因为它不是一次 RPC，而是串了多个异步外部步骤：
+```text
+浏览器：Vue 3 + TypeScript + Vite
+  → FastAPI：身份验证、权限、业务流程与任务管理
+      ├─ PostgreSQL：账号、任务、模板和历史
+      ├─ Hermes / Skills / 数据工具：智能体与业务分析
+      ├─ 图片服务 / FLUX2 / 视频服务 / ComfyUI：视觉生成
+      ├─ COS 上传服务 / NAS：文件上传、持久化与归档
+      ├─ Reports Service：独立日报／半月报服务
+      └─ 可选：pgvector RAG、嵌入模型、邮件与企业微信
+```
 
-- 上游生图是否成功
-- 轮询是否超时
-- 返回格式是否稳定
-- 图片 URL 是否可被服务端下载
-- 上传服务是否可用
-- COS 持久化是否成功
-- NAS 是否可写
+网站启动成功不代表全部依赖在线。模型、数据库、对象存储与 Hermes 可以部署在不同机器上，需要正确的地址、鉴权和文件传输配置。
 
-也就是说：
+## 本地安装与启动
 
-- **生成成功** 不等于 **持久化成功**
-- **持久化成功** 不等于 **归档成功**
+以下为 **Windows PowerShell 开发环境**示例，不是生产上线命令。建议 Python 3.11、Node.js 20.19+、Git；没有本机 PostgreSQL 时可用 Docker Desktop 启动开发数据库。
 
-### 这条链路重点文件
+### 1. 获取代码，准备数据库
 
-- `app/api/v1/endpoints/image.py`
-- `app/api/v1/endpoints/image_workspace.py`
-- `app/api/v1/endpoints/image_history.py`
-- `app/api/v1/endpoints/image_queue.py`
-- `app/services/image_generation.py`
-- `app/services/image_quota.py`
-- `app/integrations/image_agent.py`
-- `app/integrations/image_upload.py`
+```powershell
+git clone https://github.com/qin18983056433/ai-amazon-agent.git
+cd ai-amazon-agent
+docker compose -f docker-compose/postgres/docker-compose.yaml up -d
+```
 
-如果 Codex 需要修图片链路，优先从这些文件入手。
+该数据库编排提供开发默认配置。生产必须设置强密码并限制网络访问，不得沿用开发口令或将数据库暴露到公网。
 
-图片额度口径：GPT 图片按上游实际返回图片张数扣减，单次默认 1 张、最多 3 张；普通用户每月 50 张，`hxx`、`ysy`、`lcrzxh` 每月 100 张，管理员不限。旧的“按请求次数”当月记录会在用户下一次使用额度时，根据成功图片任务懒迁移为实际图片张数。
+### 2. 安装并配置后端
 
-全局反馈与使用统计由 `product_analytics` 模型、接口和 `UsageTrackingMiddleware` 提供。管理员入口为 `/workspace/admin-analytics`，页面访问与 API 请求分别展示。
-
----
-
-## 4.4 视频生成链路
-
-视频功能入口在：
-
-- `app/api/v1/endpoints/video.py`
-- 前端 `VideoGenerationView.vue`
-
-现有文档表明视频能力调用的是 **本地 ComfyUI 视频服务**，并与历史记录、模板管理等工作区能力结合。
-
-相关关键集成文件：
-
-- `app/integrations/comfyui.py`
-- `app/schemas/video_generation.py`
-- `app/models/video_generation.py`
-
-这意味着视频功能整体风格与图片链路相似：
-
-- 前端提交任务
-- 后端调外部生成服务
-- 轮询/接收结果
-- 记录历史与状态
-
----
-
-## 4.5 通用 Agent 链路
-
-Agent 相关接口入口：
-
-- `app/api/v1/endpoints/agent.py`
-
-相关服务与校验：
-
-- `app/integrations/hermes_agent.py`
-- `app/services/hermes_validation.py`
-- `app/services/rufus_service.py`
-- `app/services/review_service.py`
-
-项目中提到的 `Hermes Agent` 看起来是统一的大模型 / 智能体上游服务。后端的作用主要是：
-
-- 统一配置 base URL / key / model
-- 做鉴权与请求封装
-- 在内部业务页面中稳定调用
-
----
-
-## 5. 外部依赖与系统边界
-
-本项目并不是“只启动前后端就能完整运行”的类型，而是明显依赖多个外部系统。
-
-当前配置和文档中出现的主要依赖包括：
-
-- `PostgreSQL`
-- `Teable`
-- `Hermes Agent`
-- `Image Agent`
-- `Image Upload Service`
-- `ComfyUI`
-- `NAS 共享目录`
-
-### 各依赖大致职责
-
-#### PostgreSQL
-用于：
-
-- 平台用户
-- 管理后台数据
-- 图片/视频/历史/模板等平台数据
-- 可能的业务记录与状态表
-
-#### Teable
-用于：
-
-- 承载部分业务数据
-- 可能是运营、报表或任务状态的协作底座
-
-#### Hermes Agent
-用于：
-
-- 通用 Agent / AI 业务接口能力
-- Listing 或其他分析型任务的上游推理服务
-
-#### Image Agent
-用于：
-
-- 文生图上游生成
-- 任务提交与轮询
-
-#### Image Upload Service
-用于：
-
-- 下载上游生成图片
-- 上传并持久化到 COS 或统一存储
-
-#### ComfyUI
-用于：
-
-- 本地图片或视频生成能力
-- 尤其是视频工作区相关能力
-
-#### NAS
-用于：
-
-- 最终媒体文件归档
-- 内网共享存储
-
-### 重要边界认识
-
-对 Codex 来说，最关键的一点是：
-
-> 很多问题不在前端，也不在 FastAPI 本身，而是外部服务不可用、配置错误、返回格式漂移、超时过短或存储链路失败。
-
-因此做修改时，不要默认所有错误都来自业务代码。
-
----
-
-## 6. 配置系统说明
-
-后端配置集中在：
-
-- `apps/api/app/core/config.py`
-- `apps/api/.env`
-- `apps/api/.env.example`
-
-配置内容大致可分为几类：
-
-1. **数据库与鉴权**
-2. **CORS**
-3. **Teable**
-4. **Hermes Agent**
-5. **Image Agent**
-6. **Image Upload**
-7. **NAS 归档**
-8. **ComfyUI**
-
-### 配置注意事项
-
-- 不要把仓库里现存明文值视为安全值
-- 接手后应优先检查 `.env` 是否适合当前环境
-- 文档中可以写“需要哪些变量”，但不要在新文档里重复扩散敏感值
-
-### 重点配置组
-
-#### 基础运行
-- `DATABASE_URL`
-- `SECRET_KEY`
-- `CORS_ORIGINS`
-
-#### 业务数据/Agent
-- `TEABLE_BASE_URL`
-- `TEABLE_API_KEY`
-- `HERMES_AGENT_BASE_URL`
-- `HERMES_AGENT_API_KEY`
-- `HERMES_AGENT_MODEL`
-
-#### 图片链路
-- `IMAGE_AGENT_BASE_URL`
-- `IMAGE_AGENT_API_KEY`
-- `IMAGE_UPLOAD_BASE_URL`
-- 轮询/超时相关参数
-
-#### 归档与视频
-- `NAS_ARCHIVE_*`
-- `COMFYUI_BASE_URL`
-
----
-
-## 7. 本地开发启动
-
-## 7.1 后端启动
-
-进入后端目录：
-
-```bash
+```powershell
 cd apps/api
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-创建虚拟环境并安装依赖：
+编辑 `apps/api/.env`：确认 `DATABASE_URL` 指向正确数据库，设置独立强随机 `SECRET_KEY`，按需配置外部服务。示例中的内网地址属于部署示例，不保证适用于你的电脑。
 
-```bash
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
+```powershell
+.\.venv\Scripts\python.exe run.py
 ```
 
-复制环境变量模板：
+后端从当前目录读取 `.env`，请在 `apps/api` 目录运行。默认地址 `http://127.0.0.1:8000`，接口文档 `/docs`，基础健康接口 `/api/v1/health`。健康接口能响应，不代表全部依赖已通过检查。
 
-```bash
-copy .env.example .env
-```
+### 3. 安装并启动前端
 
-邮箱验证码登录、邮箱绑定和验证码改密需要在 `apps/api/.env` 配置 SMTP。QQ 邮箱使用的是 SMTP 授权码，不是邮箱登录密码：
+另开终端，在仓库根目录执行：
 
-```dotenv
-SMTP_HOST=smtp.qq.com
-SMTP_PORT=465
-SMTP_USERNAME=your-account@qq.com
-SMTP_PASSWORD=填写邮箱授权码
-SMTP_FROM_EMAIL=your-account@qq.com
-SMTP_USE_SSL=true
-SMTP_USE_STARTTLS=false
-```
-
-真实邮箱和授权码只允许保存在 `.env`，不得提交到 Git。公开注册接口已移除，新账号由管理员在 `/workspace/admin-users` 创建。
-
-初始化管理员：
-
-```bash
-python scripts/create_admin.py --username admin --password 你的密码
-```
-
-启动后端：
-
-```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-```
-
-常用地址：
-
-- API 根：`http://127.0.0.1:8000`
-- 健康检查：`http://127.0.0.1:8000/api/v1/health`
-
----
-
-## 7.2 前端启动
-
-进入前端目录：
-
-```bash
+```powershell
 cd apps/web
-npm install
+npm ci
 npm run dev
 ```
 
-通常本地地址：
+打开 `http://localhost:5173`。前端默认把 `/api` 转发到本机 `8000`。后端不在本机时，在启动前设置：
 
-- `http://127.0.0.1:5173`
+```powershell
+$env:VITE_API_TARGET = "http://<后端主机>:8000"
+npm run dev
+```
 
----
+局域网访问还需检查防火墙、CORS 与实际端口。不要把开发服务器直接作为公网生产入口。
 
-## 7.3 前端代理规则
+### 4. 首次创建管理员
 
-前端代理定义在：
+在 `apps/api` 目录执行，先阅读参数：
 
-- `apps/web/vite.config.ts`
+```powershell
+.\.venv\Scripts\python.exe scripts/create_admin.py --help
+```
 
-当前代理逻辑：
+管理员按脚本要求提供 `--username` 和 `--password`。对已有同名用户，该脚本会重置密码并启用管理员权限；不要对不明确的账号执行，也不要在共享终端或文档中留下真实密码。
 
-- `/api` -> `VITE_API_TARGET` 或默认 `http://127.0.0.1:8000`
-- `/api/v1/reports` -> 主 FastAPI 权限网关，再由后端请求独立报表服务
+### 5. 可选向量知识库与构建检查
 
-这意味着：
+需要评论 RAG 时，在仓库根目录启动 pgvector，并配置 `REVIEW_RAG_DATABASE_URL` 和对应嵌入服务：
 
-1. 前端页面能打开，不代表 API 正常
-2. `/api/v1/reports` 会先校验当前用户的报告模块权限和日报人员映射
-3. 如果报表页面单独报错，要检查额外上游服务
+```powershell
+docker compose -f docker-compose/rag-kb/docker-compose.yaml up -d
+```
 
----
+该开发编排默认用宿主机 `5433` 端口，主数据库用 `5432`。启动空库不等于已经导入知识、生成向量或验证检索；向量维度须与模型和表结构匹配。
 
-## 8. 接手时建议优先阅读的文件
+前端构建检查：
 
-如果 Codex 需要快速理解项目，建议按以下顺序阅读：
+```powershell
+cd apps/web
+npm run build
+```
 
-### 第一层：入口与配置
+根目录启动脚本适用于已有配置的环境，不会自动安装模型或补齐外部服务。首次安装建议分开启动，方便定位问题。
 
-1. `apps/api/app/main.py`
-2. `apps/api/app/api/v1/router.py`
-3. `apps/api/app/core/config.py`
-4. `apps/web/vite.config.ts`
-5. `apps/web/src/router/*`
+## 配置与外部服务
 
-### 第二层：核心业务域
+完整字段以 [`.env.example`](apps/api/.env.example) 和 [Settings](apps/api/app/core/config.py) 为准。密钥只存环境变量／受保护的 `.env`，前端不得持有长期密钥。
 
-#### 图片工作区
-1. `apps/api/app/api/v1/endpoints/image_workspace.py`
-2. `apps/api/app/services/image_generation.py`
-3. `apps/api/app/integrations/image_agent.py`
-4. `apps/api/app/integrations/image_upload.py`
-5. `apps/web/src/views/TextToImageView.vue`
-6. `apps/web/src/views/TextToImageGalleryView.vue`
+| 配置范围 | 主要配置或资源 | 影响功能 |
+| --- | --- | --- |
+| 数据库与登录 | `DATABASE_URL`、`SECRET_KEY`、`CORS_ORIGINS` | 账号及业务接口 |
+| 邮件验证码 | `SMTP_*` | 邮箱登录、密码重置、相关通知 |
+| Hermes | `HERMES_AGENT_*`、网关与 Skill 部署 | 智能体、市场与文案 |
+| 市场文件传输 | `MARKET_RESEARCH_*` | 审核文件、附件和报告 |
+| 图片与上传 | `IMAGE_AGENT_*`、`IMAGE_UPLOAD_*`、COS 服务配置 | 生图、参考图上传与持久化 |
+| 视频 | `COMFYUI_*`、相应视频服务和工作流 | 视频生成 |
+| 评论与 RAG | `REVIEW_INTELLIGENCE_*`、`REVIEW_RAG_*` | 评论提取、分析与检索 |
+| 日报服务 | `REPORTS_SERVICE_*`、人员关联 | 日报、半月报 |
+| 归档与监控 | `NAS_ARCHIVE_*`、`COMPUTE_*` | 历史归档、算力面板 |
 
-#### 视频工作区
-1. `apps/api/app/api/v1/endpoints/video.py`
-2. `apps/api/app/integrations/comfyui.py`
-3. `apps/web/src/views/VideoGenerationView.vue`
+`skills/` 与 `hermes-skills/` 包含不同用途的资源。克隆网站代码不会自动将 Skill 安装到 Hermes 主机；部署时核对目录、依赖、权限和版本，参见[Skill 交接说明](docs/hermes-skills-handoff.md)。
 
-#### Listing / AI 业务
-1. `apps/api/app/api/v1/endpoints/listing.py`
-2. `apps/api/app/api/v1/endpoints/listing_workflows.py`
-3. `apps/api/app/api/v1/endpoints/listing_analysis.py`
-4. `apps/api/app/services/listing_workflow_service.py`
-5. `apps/web/src/views/ListingView.vue`
-6. `apps/web/src/views/ListingHistoryView.vue`
+## 部署、维护与安全
 
-#### 通用 Agent
-1. `apps/api/app/api/v1/endpoints/agent.py`
-2. `apps/api/app/integrations/hermes_agent.py`
-3. `apps/web/src/views/AgentView.vue`
+Linux 容器部署见 [`deploy/linux/README.md`](deploy/linux/README.md)，主编排为 [`compose.yaml`](deploy/linux/compose.yaml)。生产数据库、RAG、上传服务及宿主机依赖应按实际环境配置，开发 Compose 与生产 Compose 不可混用。
 
-### 第三层：数据模型与状态字段
+维护前检查服务、正在执行的任务与备份。数据库、Skill、模型变更应先测试并保留回滚方案；不要用清空缓存、删除卷或重跑任务代替诊断。
 
-- `apps/api/app/models/*`
-- `apps/api/app/schemas/*`
+- 不提交 `.env`、SMTP 授权码、API 密钥、MCP-Key、SSH 凭据、业务数据库或用户隐私；示例只用占位值。
+- 私有仓库也不应存真实密钥。仓库可见性需单独核对，远程名称不代表仓库一定私有。
+- 区分代码推送、合并、Skill 发布、数据库迁移和线上部署；完成一步不代表其他步骤已执行。
+- 数据获取与模型生成可能产生费用和限流，先做小样本测试，不自动无限重试。
+- 使用模型、参考素材和第三方工具前确认许可、隐私与平台规则；本仓库不代表已取得全部商业使用授权。
 
-当你需要改接口入参、返回值、数据库字段时，再深入到这层。
+## 常见问题
 
----
+| 问题 | 优先检查 |
+| --- | --- |
+| 登录失败或看不到模块 | 账号是否启用、密码／邮箱是否正确、个人和组权限 |
+| 验证码发送失败 | SMTP、授权码状态、邮件限制及垃圾邮件箱 |
+| 后端启动报数据库错误 | 数据库是否在线、`.env` 所在目录与连接配置 |
+| `No module named PIL` | 正确虚拟环境内是否安装了 requirements 中的 Pillow |
+| 上传失败／COS CORS 错误 | 上传服务、桶 CORS、签名有效期、文件大小与类型 |
+| Skill 内容不可用 | Hermes 上的文件、挂载路径、白名单和权限 |
+| 超时／524／一直等待 | 先查原任务，再看网关、网络与上游状态 |
+| 参数错误／422 | 请求字段、文件格式、表头与前后端版本 |
+| 有销量却缺价格或不能排名 | 数据缺失、父子体口径、可比样本、异常与来源阻断 |
+| 模型或指标缺失 | 区分 Ollama 和独立服务，检查采集器与更新时间 |
 
-## 9. 高频问题与排查路径
+求助时提供模块、时间、任务编号、文件名、复现步骤和脱敏报错，不发送密码或完整签名链接。浏览器扩展的控制台提示不一定是业务故障，应结合实际请求排查。
 
-## 9.1 页面能打开，但接口大量报错
+## 目录与进一步阅读
 
-优先检查：
+```text
+apps/api/          FastAPI 后端、配置、数据库与业务流程
+apps/web/          Vue 前端、路由与模块页面
+hermes-skills/     市场调研等 Hermes 规则资源
+skills/            评论分析等业务能力资源
+services/          COS 上传、Skill Manager、算力采集等独立服务
+docker-compose/    开发数据库、RAG、Teable 等编排
+deploy/linux/      Linux 部署编排、示例与操作说明
+docs/              详细设计、集成、部署及验证文档
+```
 
-1. 后端是否已启动
-2. `.env` 是否完整
-3. PostgreSQL 是否可连接
-4. Vite 代理目标是否正确
-5. 外部依赖是否在线
-
----
-
-## 9.2 前端出现 `ECONNRESET`
-
-通常含义：
-
-- 请求已经发出
-- 连接在代理或后端阶段被中断
-
-常见原因：
-
-- 后端重启
-- 后端崩溃
-- 上游接口超时导致连接断开
-
-先看后端日志，不要先改前端页面。
-
----
-
-## 9.3 图片任务返回 `502` 或长时间无结果
-
-优先检查：
-
-1. `image agent` 是否正常
-2. 任务提交是否成功
-3. 轮询超时参数是否过短
-4. 上游返回格式是否变了
-5. 后端 `detail` 与异常日志
-
----
-
-## 9.4 图片生成成功，但图库链接仍是临时地址
-
-这通常说明：
-
-- 图片生成成功
-- 但上传 / COS 持久化失败
-
-应重点看：
-
-- 持久化状态字段
-- 上传服务是否可达
-- 服务端下载原图是否被 403/防盗链拦截
-
----
-
-## 9.5 视频任务异常
-
-优先检查：
-
-1. ComfyUI 服务是否在线
-2. 工作流参数是否匹配当前模型
-3. 返回结果格式是否与后端预期一致
-4. 历史记录写入是否失败
-
----
-
-## 9.6 Listing / Agent 结果异常
-
-优先检查：
-
-1. Hermes Agent 地址和模型名是否正确
-2. 上游是否超时
-3. 请求参数是否符合 Hermes 预期
-4. 业务校验逻辑是否拦截
-5. Teable 数据是否缺失或格式不匹配
-
----
-
-## 10. Codex 修改代码时的注意事项
-
-### 10.1 不要只看单文件
-
-这个项目的大多数功能都至少横跨：
-
-- 前端页面
-- 前端 API 封装
-- 后端 endpoint
-- service
-- integration
-- schema / model
-
-如果只改 endpoint 而不看 schema 或前端调用，容易造成联调断裂。
-
-### 10.2 先判断问题属于哪一层
-
-建议先分类：
-
-1. **前端展示问题**
-2. **前端请求问题**
-3. **后端参数校验问题**
-4. **后端业务逻辑问题**
-5. **数据库问题**
-6. **外部服务问题**
-7. **存储归档问题**
-
-### 10.3 对外部依赖要保守
-
-当你修改：
-
-- image agent 调用格式
-- Hermes Agent 请求结构
-- ComfyUI 接口参数
-- 上传服务返回解析
-
-要先确认当前代码约定，不要凭空改协议。
-
-### 10.4 关注状态字段语义
-
-尤其是图片/视频/队列/历史相关模型，通常会有：
-
-- 任务状态
-- 重试次数
-- 存储状态
-- 错误信息
-- 归档状态
-
-这些字段不仅影响数据库，也影响前端展示和后台排查。
-
----
-
-## 11. 当前项目的现实情况
-
-基于仓库内容，可以做以下判断：
-
-1. 这是一个 **正在持续迭代的内部平台**，不是从零开始的模板项目
-2. 业务和 AI 能力已经混合在一起，存在较多外部系统耦合
-3. 图片/视频链路的复杂度高于普通 CRUD 功能
-4. README 之外，根目录和 `docs/` 下还有一些项目规划与架构材料，可作为背景理解
-5. 对智能体而言，最重要的不是“知道每个页面叫什么”，而是知道 **调用链在哪里、依赖边界在哪里、失败点在哪里**
-
----
-
-## 12. 建议后续补充的文档
-
-如果后续继续维护，建议补齐以下文档：
-
-1. `docs/env.md`：环境变量逐项说明
-2. `docs/api-map.md`：前后端接口映射表
-3. `docs/image-pipeline.md`：文生图链路排障 SOP
-4. `docs/video-pipeline.md`：视频链路排障 SOP
-5. `docs/data-models.md`：核心数据表与状态字段说明
-6. `docs/external-services.md`：所有上游服务地址、职责、超时策略与返回格式约定
-
----
-
-## 13. 一句话总结给 Codex
-
-> 这是一个以 `FastAPI + Vue 3` 为核心、强依赖外部 AI / 存储 / 业务服务的内部亚马逊 AI 工作台；接手时应优先建立“路由 -> service -> integration -> external service”的链路视角，尤其重点关注 **图片生成、视频生成、Listing/Agent 调用、持久化与归档** 这几条关键主线。
+- [接口导航](docs/api-map.md)
+- [外部服务说明](docs/external-services.md)
+- [对外访问配置](docs/external-access.md)
+- [Listing 工作台](docs/listing-workbench-hermes.md)
+- [选品市场调研集成](docs/market-product-selection-v11-integration.md)
+- [Hermes Skill 交接](docs/hermes-skills-handoff.md)
+- [异步智能体聊天](docs/agent-chat-async.md)
+- [模型与算力监控](docs/admin-compute.md)
+- [模型版本提醒](docs/model-version-monitor.md)
+- [COS 上传服务](services/cos-upload/README.md)
+
+本 README 是入口说明；具体限制、字段和安全门以对应文档及当前实现为准。历史验收只证明其记录的版本与范围，不能自动视为所有当前部署均已验收通过。
